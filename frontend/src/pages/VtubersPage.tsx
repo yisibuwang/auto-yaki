@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { VoiceprintRecord, Vtuber } from "../api/types";
+import type { BilibiliPartition, PublishTemplate, VoiceprintRecord, Vtuber } from "../api/types";
 import { Icon } from "../components/Icon";
 import { oshiTonalStyle } from "../theme/color";
 
@@ -13,13 +13,14 @@ interface Props {
 
 const EMPTY_FORM = {
   name: "",
+  channel_input: "",
   channel_id: "",
   channel_url: "",
   platform: "youtube",
   primary_color: "#FF7EB6",
   secondary_color: "#6B7280",
   knowledge_subject: "",
-  badge_text: "AI熟肉",
+  badge_text: "",
   bili_tid: 21,
   bili_tags_text: "VTuber, AI熟肉",
   max_auto_duration_min: 45,
@@ -27,6 +28,7 @@ const EMPTY_FORM = {
   allow_repost_confirmed: true,
   keep_forever: false,
   enabled: true,
+  publish_template_id: null as number | null,
 };
 
 export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) => {
@@ -34,12 +36,30 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const [voiceprints, setVoiceprints] = useState<VoiceprintRecord[]>([]);
   const [uploadingVp, setUploadingVp] = useState(false);
+  const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
+  const [templates, setTemplates] = useState<PublishTemplate[]>([]);
+
+  useEffect(() => {
+    Promise.all([api.getBilibiliPartitions(), api.listPublishTemplates()])
+      .then(([parts, tpls]) => {
+        setPartitions(parts);
+        setTemplates(tpls);
+      })
+      .catch(() => {});
+  }, []);
 
   const openCreate = () => {
+    const defTpl = templates.find((t) => t.is_default) || templates[0];
     setEditingId(null);
-    setForm(EMPTY_FORM);
+    setForm({
+      ...EMPTY_FORM,
+      bili_tid: defTpl ? defTpl.bili_tid : 21,
+      bili_tags_text: defTpl ? defTpl.bili_tags.join(", ") : "VTuber, AI熟肉",
+      publish_template_id: defTpl ? defTpl.id : null,
+    });
     setVoiceprints([]);
     setSheetOpen(true);
   };
@@ -48,6 +68,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
     setEditingId(v.id);
     setForm({
       name: v.name,
+      channel_input: v.channel_url,
       channel_id: v.channel_id,
       channel_url: v.channel_url,
       platform: v.platform,
@@ -62,12 +83,47 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       allow_repost_confirmed: v.allow_repost_confirmed,
       keep_forever: v.keep_forever,
       enabled: v.enabled,
+      publish_template_id: v.publish_template_id ?? null,
     });
     setSheetOpen(true);
     api
       .listVoiceprints(v.id)
       .then(setVoiceprints)
       .catch(() => setVoiceprints([]));
+  };
+
+  const handleResolveChannel = async () => {
+    const target = (form.channel_input || form.channel_url || form.channel_id).trim();
+    if (!target) {
+      onToast("请先粘贴 YouTube 频道链接或 @handle");
+      return;
+    }
+    setResolving(true);
+    try {
+      const res = await api.resolveYoutubeChannel(target);
+      setForm((prev) => ({
+        ...prev,
+        channel_id: res.channel_id,
+        channel_url: res.channel_url,
+        name: prev.name.trim() ? prev.name : res.name || prev.name,
+      }));
+      onToast(`解析成功：${res.name || res.channel_id}`);
+    } catch (err) {
+      onToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const handleSelectTemplate = (rawVal: string) => {
+    const tplId = rawVal ? Number(rawVal) : null;
+    const found = templates.find((t) => t.id === tplId);
+    setForm((prev) => ({
+      ...prev,
+      publish_template_id: tplId,
+      bili_tid: found ? found.bili_tid : prev.bili_tid,
+      bili_tags_text: found ? found.bili_tags.join(", ") : prev.bili_tags_text,
+    }));
   };
 
   const handleUploadVoiceprint = async (file: File) => {
@@ -100,54 +156,63 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const handleSave = async () => {
-    if (!form.name.trim() || !form.channel_id.trim()) {
-      onToast("请填写 VTB 名称和 YouTube Channel ID");
+    let cid = form.channel_id.trim();
+    let curl = form.channel_url.trim();
+    let vname = form.name.trim();
+
+    // Auto-resolve transparently if user pasted a URL/@handle and clicked Save directly
+    if (!cid && form.channel_input.trim()) {
+      setSaving(true);
+      try {
+        const res = await api.resolveYoutubeChannel(form.channel_input.trim());
+        cid = res.channel_id;
+        curl = res.channel_url;
+        if (!vname && res.name) vname = res.name;
+      } catch (err) {
+        setSaving(false);
+        onToast(`自动解析频道链接失败：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+
+    if (!vname || !cid) {
+      onToast("请填写 VTB 名称并粘贴 YouTube 频道链接（或点击自动解析）");
       return;
     }
+
     setSaving(true);
     try {
       const tags = form.bili_tags_text
         .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const url =
-        form.channel_url.trim() || `https://www.youtube.com/channel/${form.channel_id.trim()}`;
+      const url = curl || `https://www.youtube.com/channel/${cid}`;
+      const payloadCommon = {
+        name: vname,
+        channel_url: url,
+        primary_color: form.primary_color,
+        secondary_color: form.secondary_color,
+        knowledge_subject: form.knowledge_subject.trim(),
+        badge_text: form.badge_text.trim(), // 允许留空，不贴多余角标
+        bili_tid: Number(form.bili_tid) || 21,
+        bili_tags: tags,
+        max_auto_duration_sec: Math.max(60, Math.round(form.max_auto_duration_min * 60)),
+        long_video_policy: form.long_video_policy,
+        allow_repost_confirmed: form.allow_repost_confirmed,
+        keep_forever: form.keep_forever,
+        enabled: form.enabled,
+        publish_template_id: form.publish_template_id,
+      };
       if (editingId == null) {
         await api.createVtuber({
-          name: form.name.trim(),
-          channel_id: form.channel_id.trim(),
-          channel_url: url,
+          ...payloadCommon,
+          channel_id: cid,
           platform: "youtube",
-          primary_color: form.primary_color,
-          secondary_color: form.secondary_color,
-          knowledge_subject: form.knowledge_subject.trim(),
-          badge_text: form.badge_text.trim() || "AI熟肉",
-          bili_tid: Number(form.bili_tid) || 21,
-          bili_tags: tags,
-          max_auto_duration_sec: Math.max(60, Math.round(form.max_auto_duration_min * 60)),
-          long_video_policy: form.long_video_policy,
-          allow_repost_confirmed: form.allow_repost_confirmed,
-          keep_forever: form.keep_forever,
-          enabled: form.enabled,
         });
-        onToast(`已添加 VTB：${form.name}`);
+        onToast(`已添加 VTB：${vname}`);
       } else {
-        await api.updateVtuber(editingId, {
-          name: form.name.trim(),
-          channel_url: url,
-          primary_color: form.primary_color,
-          secondary_color: form.secondary_color,
-          knowledge_subject: form.knowledge_subject.trim(),
-          badge_text: form.badge_text.trim() || "AI熟肉",
-          bili_tid: Number(form.bili_tid) || 21,
-          bili_tags: tags,
-          max_auto_duration_sec: Math.max(60, Math.round(form.max_auto_duration_min * 60)),
-          long_video_policy: form.long_video_policy,
-          allow_repost_confirmed: form.allow_repost_confirmed,
-          keep_forever: form.keep_forever,
-          enabled: form.enabled,
-        });
-        onToast(`已更新档案：${form.name}`);
+        await api.updateVtuber(editingId, payloadCommon);
+        onToast(`已更新档案：${vname}`);
       }
       setSheetOpen(false);
       await onRefresh();
@@ -176,7 +241,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         <div>
           <h2 style={{ margin: 0, fontSize: 22 }}>VTB 监控与应援色档案</h2>
           <p className="md-card-subtitle">
-            配置 YouTube 频道、主/客场字幕应援色、Nonoka 知识库主题及长短视频分流策略。
+            直接粘贴 YouTube 频道主页链接或 `@handle` 自动识别频道，绑定专属应援色与 B 站发布模板。
           </p>
         </div>
         <button className="md-btn filled" onClick={openCreate}>
@@ -189,7 +254,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         <div className="md-card outlined" style={{ textAlign: "center", padding: 48 }}>
           <h3 className="md-card-title">还没有添加 VTB 频道</h3>
           <p className="md-card-subtitle" style={{ marginBottom: 16 }}>
-            点击右上角「添加 VTB」绑定 YouTube 频道与专属应援色，系统将按计划自动追更。
+            点击右上角「添加 VTB」粘贴 YouTube 频道主页链接，软件会自动解析频道 ID 与名称。
           </p>
           <button className="md-btn tonal" onClick={openCreate}>
             <Icon name="add" size={18} />
@@ -200,6 +265,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         <div className="md-grid-3">
           {vtubers.map((v, idx) => {
             const accent = oshiTonalStyle(v.primary_color);
+            const part = partitions.find((p) => p.tid === v.bili_tid);
             return (
               <div
                 key={v.id}
@@ -254,9 +320,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     <Icon name="palette" size={14} />
                     主色 {v.primary_color}
                   </span>
-                  <span className="md-status-pill neutral">角标：{v.badge_text}</span>
                   <span className="md-status-pill neutral">
-                    分流 ≤ {Math.round(v.max_auto_duration_sec / 60)}m ({v.long_video_policy})
+                    {v.badge_text ? `角标：${v.badge_text}` : "无封面角标"}
+                  </span>
+                  <span className="md-status-pill neutral">
+                    分区：{part ? part.name : `tid ${v.bili_tid}`}
                   </span>
                   {v.keep_forever && (
                     <span className="md-status-pill primary">
@@ -284,232 +352,262 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         createPortal(
           <div className="md-scrim" onClick={() => setSheetOpen(false)}>
             <div className="md-side-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="md-side-sheet-header">
-              <h3 style={{ margin: 0 }}>{editingId == null ? "添加 VTB 档案" : "编辑 VTB 档案"}</h3>
-              <button className="md-icon-btn" onClick={() => setSheetOpen(false)}>
-                <Icon name="close" />
-              </button>
-            </div>
-            <div className="md-side-sheet-body">
-              <label className="md-field">
-                <span className="md-field-label">VTB 名称 *</span>
-                <input
-                  className="md-input"
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="例如：星街彗星"
-                />
-              </label>
-
-              <label className="md-field">
-                <span className="md-field-label">YouTube Channel ID *</span>
-                <input
-                  className="md-input"
-                  disabled={editingId != null}
-                  value={form.channel_id}
-                  onChange={(e) => setForm({ ...form, channel_id: e.target.value })}
-                  placeholder="UC5CwaMl1eIgY8h02uZw7u8A"
-                />
-              </label>
-
-              <label className="md-field">
-                <span className="md-field-label">频道链接（可选，留空自动拼接）</span>
-                <input
-                  className="md-input"
-                  value={form.channel_url}
-                  onChange={(e) => setForm({ ...form, channel_url: e.target.value })}
-                  placeholder="https://www.youtube.com/channel/..."
-                />
-              </label>
-
-              <div className="md-row">
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">主说话人应援色</span>
-                  <div className="md-row">
-                    <input
-                      type="color"
-                      value={form.primary_color}
-                      onChange={(e) => setForm({ ...form, primary_color: e.target.value.toUpperCase() })}
-                      style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
-                    />
-                    <input
-                      className="md-input tabular-nums"
-                      value={form.primary_color}
-                      onChange={(e) => setForm({ ...form, primary_color: e.target.value })}
-                    />
-                  </div>
-                </label>
-
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">客串轨道副色</span>
-                  <div className="md-row">
-                    <input
-                      type="color"
-                      value={form.secondary_color}
-                      onChange={(e) => setForm({ ...form, secondary_color: e.target.value.toUpperCase() })}
-                      style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
-                    />
-                    <input
-                      className="md-input tabular-nums"
-                      value={form.secondary_color}
-                      onChange={(e) => setForm({ ...form, secondary_color: e.target.value })}
-                    />
-                  </div>
-                </label>
+              <div className="md-side-sheet-header">
+                <h3 style={{ margin: 0 }}>{editingId == null ? "添加 VTB 档案" : "编辑 VTB 档案"}</h3>
+                <button className="md-icon-btn" onClick={() => setSheetOpen(false)}>
+                  <Icon name="close" />
+                </button>
               </div>
-
-              <div className="md-row">
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">封面角标文案</span>
-                  <input
-                    className="md-input"
-                    value={form.badge_text}
-                    onChange={(e) => setForm({ ...form, badge_text: e.target.value })}
-                  />
-                </label>
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">Nonoka 术语知识库标签</span>
-                  <input
-                    className="md-input"
-                    value={form.knowledge_subject}
-                    onChange={(e) => setForm({ ...form, knowledge_subject: e.target.value })}
-                    placeholder="选填，如 hololive"
-                  />
-                </label>
-              </div>
-
-              <div className="md-row">
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">自动压制时长上限（分钟）</span>
-                  <input
-                    type="number"
-                    min={1}
-                    className="md-input tabular-nums"
-                    value={form.max_auto_duration_min}
-                    onChange={(e) => setForm({ ...form, max_auto_duration_min: Number(e.target.value) })}
-                  />
-                </label>
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">超长直播策略</span>
-                  <select
-                    className="md-select"
-                    value={form.long_video_policy}
-                    onChange={(e) =>
-                      setForm({ ...form, long_video_policy: e.target.value as "subtitle_only" | "skip" | "full" })
-                    }
-                  >
-                    <option value="subtitle_only">仅自动归档字幕</option>
-                    <option value="skip">直接跳过不下载</option>
-                    <option value="full">仍全自动压制</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="md-row">
-                <label className="md-field" style={{ width: 120 }}>
-                  <span className="md-field-label">B站分区 tid</span>
-                  <input
-                    type="number"
-                    className="md-input tabular-nums"
-                    value={form.bili_tid}
-                    onChange={(e) => setForm({ ...form, bili_tid: Number(e.target.value) })}
-                  />
-                </label>
-                <label className="md-field" style={{ flex: 1 }}>
-                  <span className="md-field-label">B站默认标签（逗号分隔）</span>
-                  <input
-                    className="md-input"
-                    value={form.bili_tags_text}
-                    onChange={(e) => setForm({ ...form, bili_tags_text: e.target.value })}
-                  />
-                </label>
-              </div>
-
-              <div className="md-row-between">
-                <div>
-                  <div style={{ fontWeight: 600 }}>该 VTB 视频永久保留</div>
-                  <div className="md-card-subtitle">开启后磁盘自动回收不会删除该频道的大体积缓存</div>
-                </div>
-                <button
-                  type="button"
-                  className={`md-switch ${form.keep_forever ? "checked" : ""}`}
-                  onClick={() => setForm({ ...form, keep_forever: !form.keep_forever })}
-                />
-              </div>
-
-              <div className="md-row-between">
-                <div>
-                  <div style={{ fontWeight: 600 }}>已核验二创/搬运规范</div>
-                  <div className="md-card-subtitle">确认目标 VTB/箱允许非营利 AI 熟肉搬运</div>
-                </div>
-                <button
-                  type="button"
-                  className={`md-switch ${form.allow_repost_confirmed ? "checked" : ""}`}
-                  onClick={() =>
-                    setForm({ ...form, allow_repost_confirmed: !form.allow_repost_confirmed })
-                  }
-                />
-              </div>
-
-              {editingId != null && (
-                <div
-                  className="md-card outlined"
-                  style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}
-                >
-                  <div className="md-row-between">
-                    <div>
-                      <div style={{ fontWeight: 600 }}>多人联动声纹样本（WeSpeaker 256 维）</div>
-                      <div className="md-card-subtitle">
-                        上传 10–30 秒纯人声 WAV/MP3，联动时自动识别该 VTB 并套用应援色
-                      </div>
+              <div className="md-side-sheet-body">
+                {editingId == null && (
+                  <label className="md-field">
+                    <span className="md-field-label">YouTube 频道链接 / @handle *（自动计算 Channel ID）</span>
+                    <div className="md-row" style={{ gap: 8 }}>
+                      <input
+                        className="md-input"
+                        value={form.channel_input}
+                        onChange={(e) => setForm({ ...form, channel_input: e.target.value })}
+                        placeholder="https://www.youtube.com/@SuiseiChannel"
+                      />
+                      <button
+                        type="button"
+                        className="md-btn tonal sm"
+                        disabled={resolving}
+                        onClick={handleResolveChannel}
+                      >
+                        {resolving ? "解析中..." : "自动解析"}
+                      </button>
                     </div>
-                  </div>
-                  <label className="md-btn tonal sm" style={{ width: "fit-content" }}>
-                    <Icon name="upload" size={16} />
-                    {uploadingVp ? "正在提取声纹..." : "上传人声样本"}
+                  </label>
+                )}
+
+                <label className="md-field">
+                  <span className="md-field-label">VTB 名称 *</span>
+                  <input
+                    className="md-input"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="自动解析后回填，也可手动修改"
+                  />
+                </label>
+
+                <label className="md-field">
+                  <span className="md-field-label">Channel ID（自动计算，一般无需手填）</span>
+                  <input
+                    className="md-input tabular-nums"
+                    disabled={editingId != null}
+                    value={form.channel_id}
+                    onChange={(e) => setForm({ ...form, channel_id: e.target.value })}
+                    placeholder="点击上方「自动解析」自动生成 UC..."
+                  />
+                </label>
+
+                <div className="md-row">
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">主说话人应援色</span>
+                    <div className="md-row">
+                      <input
+                        type="color"
+                        value={form.primary_color}
+                        onChange={(e) => setForm({ ...form, primary_color: e.target.value.toUpperCase() })}
+                        style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
+                      />
+                      <input
+                        className="md-input tabular-nums"
+                        value={form.primary_color}
+                        onChange={(e) => setForm({ ...form, primary_color: e.target.value })}
+                      />
+                    </div>
+                  </label>
+
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">客串轨道副色</span>
+                    <div className="md-row">
+                      <input
+                        type="color"
+                        value={form.secondary_color}
+                        onChange={(e) => setForm({ ...form, secondary_color: e.target.value.toUpperCase() })}
+                        style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
+                      />
+                      <input
+                        className="md-input tabular-nums"
+                        value={form.secondary_color}
+                        onChange={(e) => setForm({ ...form, secondary_color: e.target.value })}
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                <div className="md-row">
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">封面角标文案（留空则不贴任何东西）</span>
                     <input
-                      type="file"
-                      accept=".wav,.mp3,.m4a,.flac,.ogg"
-                      disabled={uploadingVp}
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) handleUploadVoiceprint(file);
-                        e.target.value = "";
-                      }}
+                      className="md-input"
+                      value={form.badge_text}
+                      onChange={(e) => setForm({ ...form, badge_text: e.target.value })}
+                      placeholder="留空保持干净原封面"
                     />
                   </label>
-                  {voiceprints.length === 0 ? (
-                    <span className="md-card-subtitle">尚未录入声纹样本（联动默认使用副色）</span>
-                  ) : (
-                    voiceprints.map((vp) => (
-                      <div key={vp.id} className="md-row-between" style={{ fontSize: 12 }}>
-                        <span className="tabular-nums">
-                          #{vp.id} · {vp.model_version} ({vp.dim}d)
-                        </span>
-                        <button
-                          type="button"
-                          className="md-btn text sm"
-                          onClick={() => handleDeleteVoiceprint(vp.id)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    ))
-                  )}
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">Nonoka 术语知识库标签</span>
+                    <input
+                      className="md-input"
+                      value={form.knowledge_subject}
+                      onChange={(e) => setForm({ ...form, knowledge_subject: e.target.value })}
+                      placeholder="选填，如 hololive"
+                    />
+                  </label>
                 </div>
-              )}
+
+                <div className="md-row">
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">自动压制时长上限（分钟）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      className="md-input tabular-nums"
+                      value={form.max_auto_duration_min}
+                      onChange={(e) => setForm({ ...form, max_auto_duration_min: Number(e.target.value) })}
+                    />
+                  </label>
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">超长直播策略</span>
+                    <select
+                      className="md-select"
+                      value={form.long_video_policy}
+                      onChange={(e) =>
+                        setForm({ ...form, long_video_policy: e.target.value as "subtitle_only" | "skip" | "full" })
+                      }
+                    >
+                      <option value="subtitle_only">仅自动归档字幕</option>
+                      <option value="skip">直接跳过不下载</option>
+                      <option value="full">仍全自动压制</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="md-field">
+                  <span className="md-field-label">绑定 B 站发布模板（自动套用简介/标题前缀/分区/标签）</span>
+                  <select
+                    className="md-select"
+                    value={form.publish_template_id ?? ""}
+                    onChange={(e) => handleSelectTemplate(e.target.value)}
+                  >
+                    <option value="">跟随系统默认发布模板</option>
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} {t.is_default ? "(默认)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="md-row">
+                  <label className="md-field" style={{ width: 170 }}>
+                    <span className="md-field-label">B 站投稿分区</span>
+                    <select
+                      className="md-select"
+                      value={form.bili_tid}
+                      onChange={(e) => setForm({ ...form, bili_tid: Number(e.target.value) })}
+                    >
+                      {partitions.map((p) => (
+                        <option key={p.tid} value={p.tid}>
+                          {p.name} ({p.tid})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="md-field" style={{ flex: 1 }}>
+                    <span className="md-field-label">B 站默认标签（逗号分隔）</span>
+                    <input
+                      className="md-input"
+                      value={form.bili_tags_text}
+                      onChange={(e) => setForm({ ...form, bili_tags_text: e.target.value })}
+                    />
+                  </label>
+                </div>
+
+                <div className="md-row-between">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>该 VTB 视频永久保留</div>
+                    <div className="md-card-subtitle">开启后磁盘自动回收不会删除该频道的大体积缓存</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`md-switch ${form.keep_forever ? "checked" : ""}`}
+                    onClick={() => setForm({ ...form, keep_forever: !form.keep_forever })}
+                  />
+                </div>
+
+                <div className="md-row-between">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>已核验二创/搬运规范</div>
+                    <div className="md-card-subtitle">确认目标 VTB/箱允许非营利 AI 熟肉搬运</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`md-switch ${form.allow_repost_confirmed ? "checked" : ""}`}
+                    onClick={() =>
+                      setForm({ ...form, allow_repost_confirmed: !form.allow_repost_confirmed })
+                    }
+                  />
+                </div>
+
+                {editingId != null && (
+                  <div
+                    className="md-card outlined"
+                    style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}
+                  >
+                    <div style={{ fontWeight: 600 }}>多人联动声纹样本（WeSpeaker 256 维）</div>
+                    <div className="md-card-subtitle">
+                      上传 10–30 秒纯人声 WAV/MP3，联动时自动识别该 VTB 并套用应援色
+                    </div>
+                    <label className="md-btn tonal sm" style={{ width: "fit-content" }}>
+                      <Icon name="upload" size={16} />
+                      {uploadingVp ? "正在提取声纹..." : "上传人声样本"}
+                      <input
+                        type="file"
+                        accept=".wav,.mp3,.m4a,.flac,.ogg"
+                        disabled={uploadingVp}
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleUploadVoiceprint(file);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                    {voiceprints.length === 0 ? (
+                      <span className="md-card-subtitle">尚未录入声纹样本（联动默认使用副色）</span>
+                    ) : (
+                      voiceprints.map((vp) => (
+                        <div key={vp.id} className="md-row-between" style={{ fontSize: 12 }}>
+                          <span className="tabular-nums">
+                            #{vp.id} · {vp.model_version} ({vp.dim}d)
+                          </span>
+                          <button
+                            type="button"
+                            className="md-btn text sm"
+                            onClick={() => handleDeleteVoiceprint(vp.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="md-side-sheet-footer">
+                <button className="md-btn text" onClick={() => setSheetOpen(false)}>
+                  取消
+                </button>
+                <button className="md-btn filled" disabled={saving} onClick={handleSave}>
+                  {saving ? "保存中..." : "保存档案"}
+                </button>
+              </div>
             </div>
-            <div className="md-side-sheet-footer">
-              <button className="md-btn text" onClick={() => setSheetOpen(false)}>
-                取消
-              </button>
-              <button className="md-btn filled" disabled={saving} onClick={handleSave}>
-                {saving ? "保存中..." : "保存档案"}
-              </button>
-            </div>
-          </div>
-        </div>,
+          </div>,
           document.body
         )}
     </div>

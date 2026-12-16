@@ -209,6 +209,9 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
     def get_settings(self) -> dict[str, Any]:
         return self._request("GET", "/v1/settings")
 
+    def update_settings_keys(self, keys: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PUT", "/v1/settings/keys", json_body={"keys": keys})
+
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": 1,

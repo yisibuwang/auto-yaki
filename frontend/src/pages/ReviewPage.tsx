@@ -1,10 +1,18 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { PublishMode, ReviewBundle, VideoRecord } from "../api/types";
+import type {
+  BilibiliPartition,
+  PublishMode,
+  PublishTemplate,
+  ReviewBundle,
+  SystemStatus,
+  VideoRecord,
+} from "../api/types";
 import { Icon } from "../components/Icon";
 
 interface Props {
   videos: VideoRecord[];
+  system: SystemStatus | null;
   selectedVideoId: number | null;
   onSelectVideo: (id: number) => void;
   onRefresh: () => Promise<void>;
@@ -13,6 +21,7 @@ interface Props {
 
 export const ReviewPage: React.FC<Props> = ({
   videos,
+  system,
   selectedVideoId,
   onSelectVideo,
   onRefresh,
@@ -24,13 +33,26 @@ export const ReviewPage: React.FC<Props> = ({
   const activeId = selectedVideoId ?? candidates[0]?.id ?? null;
 
   const [bundle, setBundle] = useState<ReviewBundle | null>(null);
+  const [templates, setTemplates] = useState<PublishTemplate[]>([]);
+  const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
   const [titleZh, setTitleZh] = useState("");
   const [descZh, setDescZh] = useState("");
+  const [biliTid, setBiliTid] = useState(21);
+  const [biliTagsText, setBiliTagsText] = useState("VTuber, AI熟肉");
   const [keepForever, setKeepForever] = useState(false);
   const [publishMode, setPublishMode] = useState<PublishMode>("private");
   const [delayHours, setDelayHours] = useState(8);
   const [busy, setBusy] = useState(false);
   const [dryRunCmd, setDryRunCmd] = useState<string>("");
+
+  useEffect(() => {
+    Promise.all([api.listPublishTemplates(), api.getBilibiliPartitions()])
+      .then(([tpls, parts]) => {
+        setTemplates(tpls);
+        setPartitions(parts);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (activeId == null) {
@@ -45,6 +67,8 @@ export const ReviewPage: React.FC<Props> = ({
         setBundle(data);
         setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
         setDescZh(data.video.desc_zh || "");
+        setBiliTid(data.vtuber?.bili_tid ?? 21);
+        setBiliTagsText((data.vtuber?.bili_tags || ["VTuber", "AI熟肉"]).join(", "));
         setKeepForever(data.video.keep_forever);
         setDryRunCmd("");
       })
@@ -53,6 +77,28 @@ export const ReviewPage: React.FC<Props> = ({
       cancelled = true;
     };
   }, [activeId]);
+
+  const applyTemplate = (tplId: number) => {
+    const tpl = templates.find((t) => t.id === tplId);
+    if (!tpl || !bundle) return;
+    const baseTitle = titleZh.replace(/^【[^】]+】/, "").trim() || bundle.video.title_orig;
+    const nextTitle = tpl.title_prefix ? `${tpl.title_prefix}${baseTitle}` : baseTitle;
+    const renderedDesc = tpl.desc_template
+      .replaceAll("{summary}", "")
+      .replaceAll("{orig_title}", bundle.video.title_orig || "")
+      .replaceAll("{author}", bundle.vtuber?.name || "")
+      .replaceAll("{vtuber_name}", bundle.vtuber?.name || "")
+      .replaceAll("{published_at}", bundle.video.published_at || "")
+      .replaceAll("{source_url}", bundle.video.source_url || "")
+      .trim();
+    setTitleZh(nextTitle.slice(0, 80));
+    setDescZh(renderedDesc);
+    setBiliTid(tpl.bili_tid);
+    setBiliTagsText(tpl.bili_tags.join(", "));
+    setPublishMode(tpl.publish_mode);
+    setDelayHours(tpl.delay_hours);
+    onToast(`已套用发布模板：${tpl.name}`);
+  };
 
   const handleSaveMeta = async () => {
     if (!bundle) return;
@@ -72,6 +118,19 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
+  const handleOpenInNonoka = async () => {
+    if (!bundle) return;
+    setBusy(true);
+    try {
+      const res = await api.openVideoInNonoka(bundle.video.id);
+      onToast(res.message);
+    } catch (err) {
+      onToast(`跳转 Nonoka 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleUpload = async (dryRun: boolean) => {
     if (!bundle) return;
     setBusy(true);
@@ -81,9 +140,15 @@ export const ReviewPage: React.FC<Props> = ({
         desc_zh: descZh,
         keep_forever: keepForever,
       });
+      const tags = biliTagsText
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await api.uploadVideo(bundle.video.id, {
         publish_mode: publishMode,
         delay_hours: delayHours,
+        tid: biliTid,
+        tags,
         dry_run: dryRun,
       });
       if (dryRun) {
@@ -105,12 +170,14 @@ export const ReviewPage: React.FC<Props> = ({
     setBusy(true);
     try {
       await api.recolorVideo(bundle.video.id);
-      onToast("已送回重配色压制（将读取 Nonoka 最新字幕文档）");
+      onToast("已送回重配色压制（将读取 Nonoka 最新精修字幕）");
       await onRefresh();
     } finally {
       setBusy(false);
     }
   };
+
+  const usingNonoka = (system?.engine_backend || "nonoka") === "nonoka";
 
   return (
     <div className="md-page-inner">
@@ -118,7 +185,7 @@ export const ReviewPage: React.FC<Props> = ({
         <div>
           <h2 style={{ margin: 0, fontSize: 22 }}>审片与投稿缓冲工作台</h2>
           <p className="md-card-subtitle">
-            核对封面角标、双语字幕与 B 站转载来源，确认无误后通过 biliup 缓冲投稿。
+            核对封面与成品硬字幕，支持一键跳转 Nonoka Sub X 精修、套用 B 站发布模板及缓冲投稿。
           </p>
         </div>
         {candidates.length > 0 && (
@@ -149,9 +216,22 @@ export const ReviewPage: React.FC<Props> = ({
           {/* Left: Visual Media & Sample Subtitles */}
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <div className="md-card outlined">
-              <h3 className="md-card-title" style={{ marginBottom: 10 }}>
-                封面角标与成品预览
-              </h3>
+              <div className="md-row-between" style={{ marginBottom: 10 }}>
+                <h3 className="md-card-title" style={{ margin: 0 }}>
+                  封面与成品预览
+                </h3>
+                {usingNonoka && (
+                  <button
+                    type="button"
+                    className="md-btn tonal sm"
+                    disabled={busy}
+                    onClick={handleOpenInNonoka}
+                  >
+                    <Icon name="open" size={15} />
+                    在 Nonoka Sub X 中打开编辑
+                  </button>
+                )}
+              </div>
               {bundle.files["cover_marked.jpg"] || bundle.files["source.jpg"] ? (
                 <img
                   src={`/api/videos/${bundle.video.id}/media/${
@@ -223,12 +303,34 @@ export const ReviewPage: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Right: Metadata & Upload Controls */}
-          <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="md-row-between">
-              <h3 className="md-card-title">B 站投稿表单（强制转载合规）</h3>
+          {/* Right: Metadata, Publish Template & Upload Controls */}
+          <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+              <h3 className="md-card-title" style={{ margin: 0 }}>
+                B 站投稿表单（强制转载合规）
+              </h3>
               <span className="md-status-pill primary">copyright = 2 转载</span>
             </div>
+
+            {templates.length > 0 && (
+              <label className="md-field">
+                <span className="md-field-label">一键套用发布模板</span>
+                <select
+                  className="md-select"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) applyTemplate(Number(e.target.value));
+                  }}
+                >
+                  <option value="">选择预设模板快速填充标题/简介/分区/标签...</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} {t.is_default ? "(默认)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <label className="md-field">
               <span className="md-field-label">投稿标题（{titleZh.length}/80）</span>
@@ -240,6 +342,31 @@ export const ReviewPage: React.FC<Props> = ({
               />
             </label>
 
+            <div className="md-row">
+              <label className="md-field" style={{ width: 175 }}>
+                <span className="md-field-label">投稿分区</span>
+                <select
+                  className="md-select"
+                  value={biliTid}
+                  onChange={(e) => setBiliTid(Number(e.target.value))}
+                >
+                  {partitions.map((p) => (
+                    <option key={p.tid} value={p.tid}>
+                      {p.name} ({p.tid})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="md-field" style={{ flex: 1 }}>
+                <span className="md-field-label">投稿标签（逗号分隔）</span>
+                <input
+                  className="md-input"
+                  value={biliTagsText}
+                  onChange={(e) => setBiliTagsText(e.target.value)}
+                />
+              </label>
+            </div>
+
             <label className="md-field">
               <span className="md-field-label">转载来源（强制原视频链接）</span>
               <input className="md-input" readOnly value={bundle.video.source_url} />
@@ -249,7 +376,7 @@ export const ReviewPage: React.FC<Props> = ({
               <span className="md-field-label">视频简介（含原链接与 AI 声明）</span>
               <textarea
                 className="md-textarea"
-                rows={7}
+                rows={6}
                 value={descZh}
                 onChange={(e) => setDescZh(e.target.value)}
               />
@@ -312,7 +439,7 @@ export const ReviewPage: React.FC<Props> = ({
 
             <div className="md-row" style={{ flexWrap: "wrap", justifyContent: "flex-end", marginTop: "auto" }}>
               <button className="md-btn text" disabled={busy} onClick={handleRecolor}>
-                在 Nonoka 精修后重压
+                精修后重配色压制
               </button>
               <button className="md-btn outlined" disabled={busy} onClick={handleSaveMeta}>
                 保存修改

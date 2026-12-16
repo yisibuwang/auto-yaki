@@ -54,18 +54,20 @@ def render_cover_badge(
     source_image: Path,
     output_image: Path,
     *,
-    badge_text: str = "AI熟肉",
+    badge_text: str = "",
     accent_hex: str = "#FF7EB6",
     position: str = "top-left",  # top-left | top-right | bottom-left | bottom-right
 ) -> Path:
-    """Composite a Material-styled rounded badge onto a 16:9 Bilibili cover image."""
+    """Normalize cover to 16:9 (1280x720) and optionally composite a rounded pill badge.
+
+    When `badge_text` is blank, outputs a clean 16:9 cover with zero extra stickers or text.
+    """
     if not source_image.is_file():
         raise FileNotFoundError(f"Source thumbnail not found: {source_image}")
     output_image.parent.mkdir(parents=True, exist_ok=True)
 
     with Image.open(source_image) as im:
         base = im.convert("RGBA")
-        # Normalize to 1280x720 (16:9) cover-crop if aspect ratio differs
         target_w, target_h = 1280, 720
         src_ratio = base.width / max(1, base.height)
         target_ratio = target_w / target_h
@@ -81,7 +83,11 @@ def render_cover_badge(
         if (base.width, base.height) != (target_w, target_h):
             base = base.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
-        label = (badge_text or "AI熟肉").strip()
+        label = (badge_text or "").strip()
+        if not label:
+            base.convert("RGB").save(output_image, format="JPEG", quality=92, optimize=True)
+            return output_image
+
         overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         font = _load_font(44)
@@ -153,7 +159,26 @@ def build_compliant_description(
     author: str,
     published_at: str,
     orig_title: str,
+    vtuber_name: str = "",
+    desc_template: str = "",
 ) -> str:
+    if desc_template.strip():
+        mapping = {
+            "summary": summary_zh.strip(),
+            "orig_title": orig_title,
+            "author": author or vtuber_name,
+            "published_at": published_at,
+            "source_url": source_url,
+            "vtuber_name": vtuber_name or author,
+        }
+        try:
+            rendered = desc_template.format_map(mapping).strip()
+            if source_url and source_url not in rendered:
+                rendered = f"{rendered}\n原链接：{source_url}"
+            return rendered[:2000]
+        except Exception:  # noqa: BLE001 - fall back to default template on bad format braces
+            pass
+
     lines = []
     if summary_zh.strip():
         lines.append(summary_zh.strip())
@@ -182,6 +207,7 @@ def translate_metadata(
     published_at: str,
     vtuber_name: str = "",
     title_prefix: str = "【AI熟肉】",
+    desc_template: str = "",
     adapter: SubtitleEngineAdapter | None = None,
 ) -> MetadataResult:
     """Translate YouTube title & description via Nonoka's LLM route, with safe fallback."""
@@ -229,5 +255,7 @@ def translate_metadata(
         author=author or vtuber_name,
         published_at=published_at,
         orig_title=orig_title,
+        vtuber_name=vtuber_name,
+        desc_template=desc_template,
     )
     return MetadataResult(title_zh=final_title, desc_zh=final_desc, used_llm=used_llm)

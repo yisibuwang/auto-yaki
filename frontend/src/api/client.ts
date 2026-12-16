@@ -1,8 +1,11 @@
 import type {
+  BilibiliPartition,
   CookieStatusItem,
   LiveEvent,
   NonokaCapabilities,
+  NonokaSettingsSnapshot,
   PublishMode,
+  PublishTemplate,
   ReviewBundle,
   StorageSummary,
   SystemStatus,
@@ -51,11 +54,34 @@ export const api = {
       method: "POST",
     }),
   recolorVideo: (id: number) => req<VideoRecord>(`/api/videos/${id}/recolor`, { method: "POST" }),
-  uploadVideo: (id: number, payload: { publish_mode: PublishMode; delay_hours: number; dry_run?: boolean }) =>
+  uploadVideo: (
+    id: number,
+    payload: { publish_mode: PublishMode; delay_hours: number; tid?: number; tags?: string[]; dry_run?: boolean }
+  ) =>
     req<{ bvid: string; stdout_tail: string; command: string[]; dry_run: boolean }>(
       `/api/videos/${id}/upload`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
+  openVideoInNonoka: (id: number) =>
+    req<{ registered: boolean; nonoka_media_id: string; launched: boolean; desktop_exe: string; message: string }>(
+      `/api/videos/${id}/open-in-nonoka`,
+      { method: "POST" }
+    ),
+
+  resolveYoutubeChannel: (input: string) =>
+    req<{ channel_id: string; channel_url: string; name: string }>("/api/youtube/resolve-channel", {
+      method: "POST",
+      body: JSON.stringify({ input }),
+    }),
+
+  getBilibiliPartitions: () => req<BilibiliPartition[]>("/api/bilibili/partitions"),
+  listPublishTemplates: () => req<PublishTemplate[]>("/api/publish-templates"),
+  createPublishTemplate: (payload: Omit<PublishTemplate, "id" | "created_at" | "updated_at">) =>
+    req<PublishTemplate>("/api/publish-templates", { method: "POST", body: JSON.stringify(payload) }),
+  updatePublishTemplate: (id: number, patch: Partial<PublishTemplate>) =>
+    req<PublishTemplate>(`/api/publish-templates/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deletePublishTemplate: (id: number) =>
+    req<{ deleted: boolean }>(`/api/publish-templates/${id}`, { method: "DELETE" }),
 
   pauseQueue: () => req("/api/queue/pause", { method: "POST" }),
   resumeQueue: () => req("/api/queue/resume", { method: "POST" }),
@@ -97,6 +123,12 @@ export const api = {
     }),
 
   getNonokaCapabilities: () => req<NonokaCapabilities>("/api/system/nonoka-capabilities"),
+  getNonokaSettings: () => req<NonokaSettingsSnapshot>("/api/system/nonoka-settings"),
+  updateNonokaSettings: (keys: Record<string, string | null>) =>
+    req<NonokaSettingsSnapshot>("/api/system/nonoka-settings", {
+      method: "PUT",
+      body: JSON.stringify({ keys }),
+    }),
 
   getToolsCatalog: () => req<ToolCatalogItem[]>("/api/tools/catalog"),
   installTool: (toolId: string) =>

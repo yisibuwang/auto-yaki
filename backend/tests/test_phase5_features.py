@@ -1,0 +1,450 @@
+"""Tests for Phase 5 features:
+1. Dual external AI backend (Nonoka Sub X vs standalone FineSub CLI)
+2. Nonoka Home Library (`library.json`) registration, fingerprint, and open-in-Nonoka API
+3. YouTube channel URL/@handle auto-resolver & monitor baseline/live-stream handling
+4. Optional blank cover badge (`badge_text=""`) producing clean 16:9 covers
+5. Nonoka global translation model bidirectional sync API (`GET/PUT /api/system/nonoka-settings`)
+6. Bilibili Publish Templates CRUD, placeholders, partitions, and upload overrides
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.adapters.finesub_adapter import FinesubDetector, parse_srt_to_edit_document
+from app.adapters.nonoka_library import (
+    compute_nonoka_fingerprint,
+    generate_nonoka_media_id,
+    is_valid_nonoka_media_id,
+    register_in_nonoka_library,
+)
+from app.config import AppConfig
+from app.db.models import NonokaStatus, VideoStatus, VtuberCreate
+from app.main import create_app
+from app.pipeline.metadata import build_compliant_description, render_cover_badge
+from app.pipeline.monitor import DiscoveredVideo, YouTubeMonitor, resolve_youtube_channel
+
+
+def test_finesub_detector_srt_parser_and_engine_switch(tmp_path: Path) -> None:
+    # 1) Missing CLI -> NOT_INSTALLED
+    det_missing = FinesubDetector(cli_override=str(tmp_path / "missing_finesub.exe")).detect()
+    assert det_missing.status == NonokaStatus.NOT_INSTALLED
+    assert det_missing.can_run_ai is False
+
+    # 2) Valid CLI in work_dir/.venv/Scripts/finesub.exe -> READY
+    fs_dir = tmp_path / "finesub_repo"
+    fake_cli = fs_dir / ".venv" / "Scripts" / "finesub.exe"
+    fake_cli.parent.mkdir(parents=True, exist_ok=True)
+    fake_cli.write_bytes(b"stub")
+    det_ok = FinesubDetector(work_dir_override=fs_dir).detect()
+    assert det_ok.status == NonokaStatus.READY
+    assert det_ok.can_run_ai is True
+    assert str(fake_cli) in det_ok.python_path
+
+    # 3) Bilingual + monolingual SRT parsing into unified EditDocument
+    srt_text = (
+        "1\n"
+        "00:00:01,500 --> 00:00:03,250\n"
+        "晚上好呀！\n"
+        "こんばんは！\n\n"
+        "2\n"
+        "00:00:04,000 --> 00:00:06,000\n"
+        "只有一行字幕\n"
+    )
+    doc = parse_srt_to_edit_document(srt_text, video_id="loc_0123456789ab", title="Test Clip")
+    assert doc["video_id"] == "loc_0123456789ab"
+    assert len(doc["subtitles"]) == 2
+    assert doc["subtitles"][0]["t0"] == pytest.approx(1.5)
+    assert doc["subtitles"][0]["t1"] == pytest.approx(3.25)
+    assert doc["subtitles"][0]["zh"] == "晚上好呀！"
+    assert doc["subtitles"][0]["ja"] == "こんばんは！"
+    assert doc["subtitles"][1]["zh"] == "只有一行字幕"
+    assert doc["subtitles"][1]["ja"] == ""
+
+    # 4) Switching engine_backend via /api/settings updates /api/system/status
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    res = client.put(
+        "/api/settings",
+        json={"values": {"engine_backend": "finesub", "finesub": {"work_dir": str(fs_dir)}}},
+    )
+    assert res.status_code == 200
+    st = client.get("/api/system/status").json()
+    assert st["engine_backend"] == "finesub"
+    assert st["can_run_ai"] is True
+    assert st["finesub_detection"]["status"] == "READY"
+    assert st["nonoka"]["status"] == "READY"
+
+
+def test_nonoka_library_registration_fingerprint_and_open_api(tmp_path: Path) -> None:
+    # 1) ID format validation (`loc_` + 12 hex chars)
+    mid = generate_nonoka_media_id()
+    assert is_valid_nonoka_media_id(mid) is True
+    assert len(mid) == 16
+    assert is_valid_nonoka_media_id("ay_youtube_abc") is False
+    assert is_valid_nonoka_media_id("loc_zzzzzzzzzzzz") is False
+
+    # 2) Fingerprint exact compatibility: sha256(ascii(size) + first_2MB + last_2MB)
+    media = tmp_path / "source.mp4"
+    payload = b"hello-nonoka-video-bytes"
+    media.write_bytes(payload)
+    expected_fp = hashlib.sha256(str(len(payload)).encode("ascii") + payload + payload).hexdigest()
+    assert compute_nonoka_fingerprint(media) == expected_fp
+
+    # 3) Register in library.json + resized thumbnail + deduplication on re-register
+    nonoka_data = tmp_path / "nonoka_data"
+    thumb_src = tmp_path / "source.jpg"
+    Image.new("RGB", (1920, 1080), (60, 120, 200)).save(thumb_src, format="JPEG")
+
+    entry1 = register_in_nonoka_library(
+        nonoka_data_dir=nonoka_data,
+        media_path=media,
+        media_id=mid,
+        title="原标题",
+        duration_sec=125.5,
+        thumbnail_source=thumb_src,
+        ffprobe_bin="nonexistent_ffprobe_binary",
+    )
+    assert entry1["id"] == mid
+    assert entry1["documentAvailable"] is True
+    assert entry1["thumbnailAvailable"] is True
+    thumb_dest = nonoka_data / "thumbnails" / f"{mid}.jpg"
+    assert thumb_dest.is_file()
+    with Image.open(thumb_dest) as im:
+        assert im.width <= 640 and im.height <= 360
+
+    # Re-registering with updated Chinese title deduplicates in place
+    entry2 = register_in_nonoka_library(
+        nonoka_data_dir=nonoka_data,
+        media_path=media,
+        media_id=mid,
+        title="【AI熟肉】更新后的中文标题",
+        duration_sec=125.5,
+        thumbnail_source=thumb_src,
+        ffprobe_bin="nonexistent_ffprobe_binary",
+    )
+    assert entry2["title"] == "【AI熟肉】更新后的中文标题"
+    entries = json.loads((nonoka_data / "library.json").read_text(encoding="utf-8"))
+    assert len(entries) == 1
+    assert entries[0]["title"] == "【AI熟肉】更新后的中文标题"
+
+    # 4) API endpoint POST /api/videos/{id}/open-in-nonoka syncs library.json
+    cfg = AppConfig(data_dir=tmp_path / "app_data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    repo.set_setting("nonoka", {"data_dir": str(nonoka_data), "desktop_exe": ""})
+
+    wdir = cfg.videos_dir / "youtube_demo99"
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / "source.mp4").write_bytes(b"video-content-99")
+    thumb_src.replace(wdir / "source.jpg")
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="demo99",
+        source_url="https://www.youtube.com/watch?v=demo99",
+        vtuber_id=None,
+        title_orig="Demo Stream",
+        status=VideoStatus.PENDING_REVIEW,
+    )
+    repo.update_video(rec.id, work_dir=str(wdir), title_zh="【AI熟肉】演示切片")
+
+    client = TestClient(app)
+    resp = client.post(f"/api/videos/{rec.id}/open-in-nonoka")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["registered"] is True
+    assert is_valid_nonoka_media_id(body["nonoka_media_id"])
+    assert repo.get_video(rec.id).nonoka_video_id == body["nonoka_media_id"]
+    lib = json.loads((nonoka_data / "library.json").read_text(encoding="utf-8"))
+    assert any(item["id"] == body["nonoka_media_id"] and item["title"] == "【AI熟肉】演示切片" for item in lib)
+
+
+def test_youtube_channel_resolver_and_monitor_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sample_cid = "UC5CwaMl1eIgY8h02uZw7u8A"
+
+    class _FakeResp:
+        def __init__(self, text: str, status_code: int = 200) -> None:
+            self.text = text
+            self.status_code = status_code
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def get(self, url: str) -> _FakeResp:
+            html_doc = (
+                f'<html><head><link rel="canonical" href="https://www.youtube.com/channel/{sample_cid}">'
+                f'<meta property="og:title" content="Suisei Channel"></head></html>'
+            )
+            return _FakeResp(html_doc, 200)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    # Direct /channel/UC... URL
+    r1 = resolve_youtube_channel(f"https://www.youtube.com/channel/{sample_cid}")
+    assert r1["channel_id"] == sample_cid
+    assert r1["name"] == "Suisei Channel"
+
+    # @handle URL resolved via canonical link
+    r2 = resolve_youtube_channel("https://www.youtube.com/@HoshimachiSuisei")
+    assert r2["channel_id"] == sample_cid
+    assert r2["channel_url"] == f"https://www.youtube.com/channel/{sample_cid}"
+    assert r2["name"] == "Suisei Channel"
+
+    # Monitor baseline protection & live stream deferral
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    vtb = repo.create_vtuber(
+        VtuberCreate(
+            name="Suisei",
+            channel_id=sample_cid,
+            channel_url=f"https://www.youtube.com/channel/{sample_cid}",
+        )
+    )
+    # Pin vtuber created_at to 2026-12-16T12:00:00Z
+    with repo.db.transaction() as conn:
+        conn.execute("UPDATE vtubers SET created_at = ? WHERE id = ?", ("2026-12-16T12:00:00Z", vtb.id))
+    vtb = repo.get_vtuber(vtb.id)
+    assert vtb is not None
+
+    monitor = YouTubeMonitor(repo, cooldown_minutes=0)
+    monkeypatch.setattr(
+        monitor,
+        "fetch_rss_candidates",
+        lambda cid: [
+            # Old video from months ago -> ignored by baseline protection
+            DiscoveredVideo(
+                video_id="old_vid_001",
+                title="Old Video",
+                source_url="https://www.youtube.com/watch?v=old_vid_001",
+                published_at="2026-06-01T00:00:00Z",
+            ),
+            # Currently live stream -> deferred (not inserted as SKIPPED!)
+            DiscoveredVideo(
+                video_id="live_vid_002",
+                title="Live Now",
+                source_url="https://www.youtube.com/watch?v=live_vid_002",
+                published_at="2026-12-16T12:30:00Z",
+            ),
+            # Fresh normal clip -> enqueued!
+            DiscoveredVideo(
+                video_id="new_vid_003",
+                title="New Clip",
+                source_url="https://www.youtube.com/watch?v=new_vid_003",
+                published_at="2026-12-16T12:45:00Z",
+            ),
+        ],
+    )
+    monkeypatch.setattr(
+        monitor,
+        "probe_video_metadata",
+        lambda url: (
+            {"live_status": "is_live", "availability": "public", "duration": 0}
+            if "live_vid_002" in url
+            else {"live_status": "not_live", "availability": "public", "duration": 180}
+        ),
+    )
+
+    inserted = monitor.poll_vtuber(vtb, probe_metadata=True)
+    assert inserted == ["new_vid_003"]
+    assert repo.get_video_by_external_id("youtube", "old_vid_001") is None
+    assert repo.get_video_by_external_id("youtube", "live_vid_002") is None
+    assert repo.get_video_by_external_id("youtube", "new_vid_003").status == VideoStatus.QUEUED_DOWNLOAD
+
+
+def test_blank_cover_badge_draws_nothing_and_vtuber_clearing_persists(tmp_path: Path) -> None:
+    # Solid blue 16:9 image
+    src = tmp_path / "solid.jpg"
+    Image.new("RGB", (1280, 720), (30, 90, 180)).save(src, format="JPEG", quality=98)
+
+    clean_out = tmp_path / "clean.jpg"
+    render_cover_badge(src, clean_out, badge_text="", accent_hex="#FF0055")
+    with Image.open(clean_out) as im:
+        assert im.size == (1280, 720)
+        # Pixel inside where top-left badge pill would normally sit stays pure blue (~30, 90, 180)
+        r, g, b = im.getpixel((90, 60))
+        assert abs(r - 30) < 10 and abs(g - 90) < 10 and abs(b - 180) < 10
+
+    badged_out = tmp_path / "badged.jpg"
+    render_cover_badge(src, badged_out, badge_text="AI熟肉", accent_hex="#FF0055")
+    with Image.open(badged_out) as im:
+        r2, g2, b2 = im.getpixel((90, 60))
+        assert r2 > 180  # Bright pink/red pill drawn over the blue background
+
+    # API default badge_text is "" and PATCH can explicitly clear an existing badge to ""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    v = client.post(
+        "/api/vtubers",
+        json={"name": "洁净封面VTB", "channel_id": "UC_CLEAN_001", "channel_url": "https://www.youtube.com/channel/UC_CLEAN_001"},
+    ).json()
+    assert v["badge_text"] == ""
+
+    v2 = client.patch(f"/api/vtubers/{v['id']}", json={"badge_text": "歌回"}).json()
+    assert v2["badge_text"] == "歌回"
+    v3 = client.patch(f"/api/vtubers/{v['id']}", json={"badge_text": ""}).json()
+    assert v3["badge_text"] == ""
+
+
+def test_publish_templates_crud_placeholders_and_upload_overrides(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # 1) Bilibili partitions & auto-seeded default publish template
+    parts = client.get("/api/bilibili/partitions")
+    assert parts.status_code == 200
+    tids = {p["tid"] for p in parts.json()}
+    assert {21, 27, 31}.issubset(tids)
+
+    tpls = client.get("/api/publish-templates").json()
+    assert len(tpls) == 1
+    assert tpls[0]["is_default"] is True
+
+    # 2) Create custom publish template and switch default
+    created = client.post(
+        "/api/publish-templates",
+        json={
+            "name": "歌回专用模板",
+            "title_prefix": "【AI熟肉/歌回】",
+            "desc_template": "{summary}\n主播：{vtuber_name}\n原标题：{orig_title}\n时间：{published_at}\n链接：{source_url}",
+            "bili_tid": 31,
+            "bili_tags": ["VTuber", "歌回", "翻唱"],
+            "publish_mode": "scheduled",
+            "delay_hours": 6,
+            "is_default": True,
+        },
+    )
+    assert created.status_code == 201
+    custom = created.json()
+    assert custom["bili_tid"] == 31
+    assert custom["is_default"] is True
+
+    # Previous default should now be non-default
+    all_tpls = client.get("/api/publish-templates").json()
+    defaults = [t for t in all_tpls if t["is_default"]]
+    assert len(defaults) == 1 and defaults[0]["id"] == custom["id"]
+
+    # 3) Description template placeholder rendering + mandatory source_url safeguard
+    rendered = build_compliant_description(
+        "超燃深夜歌回！",
+        source_url="https://www.youtube.com/watch?v=song1",
+        author="Suisei",
+        published_at="2026-12-16",
+        orig_title="【歌枠】Midnight",
+        vtuber_name="星街彗星",
+        desc_template=custom["desc_template"],
+    )
+    assert "超燃深夜歌回！" in rendered
+    assert "主播：星街彗星" in rendered
+    assert "https://www.youtube.com/watch?v=song1" in rendered
+
+    # Even if user omits {source_url} in template, compliance appends it automatically
+    safeguarded = build_compliant_description(
+        "简介",
+        source_url="https://www.youtube.com/watch?v=song2",
+        author="A",
+        published_at="2026-12-16",
+        orig_title="T",
+        desc_template="自定义无链接模板：{summary}",
+    )
+    assert "https://www.youtube.com/watch?v=song2" in safeguarded
+
+    # 4) Upload API accepts tid & tags overrides from selected template
+    repo = app.state.repo
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="tpl_vid_1",
+        source_url="https://www.youtube.com/watch?v=tpl_vid_1",
+        vtuber_id=None,
+        status=VideoStatus.PENDING_REVIEW,
+    )
+    up = client.post(
+        f"/api/videos/{rec.id}/upload",
+        json={"publish_mode": "private", "tid": 31, "tags": ["VTuber", "歌回"], "dry_run": True},
+    )
+    assert up.status_code == 200
+    cmd = up.json()["command"]
+    assert "--tid" in cmd and cmd[cmd.index("--tid") + 1] == "31"
+    assert "--tag" in cmd and "歌回" in cmd[cmd.index("--tag") + 1]
+
+    # 5) Delete custom template
+    assert client.delete(f"/api/publish-templates/{custom['id']}").status_code == 200
+
+
+def test_nonoka_settings_sync_api_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.adapters import nonoka_sidecar
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    saved_keys: dict[str, Any] = {}
+
+    def _fake_detect(self: Any) -> Any:
+        from app.adapters.base import EngineDetectionResult
+        return EngineDetectionResult(status=NonokaStatus.READY, message="Ready")
+
+    def _fake_start(self: Any) -> dict[str, Any]:
+        return {"schema": 1}
+
+    def _fake_stop(self: Any) -> None:
+        return None
+
+    def _fake_get_settings(self: Any) -> dict[str, Any]:
+        return {
+            "llmReady": True,
+            "modelRouting": {
+                "providers": [
+                    {
+                        "id": "local-agy",
+                        "label": "本地 Antigravity (本地 CLI)",
+                        "available": True,
+                        "models": [{"id": "gemini-4-neon", "label": "Gemini 4 Neon via agy · gemini-4-neon"}],
+                    }
+                ],
+                "defaultRoute": {"provider": "local-agy", "model": "gemini-4-neon"},
+                "taskRoutes": {},
+            },
+        }
+
+    def _fake_update_keys(self: Any, keys: dict[str, Any]) -> dict[str, Any]:
+        saved_keys.update(keys)
+        return {"llmReady": True, "updated": list(keys.keys())}
+
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "detect", _fake_detect)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "start_session", _fake_start)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "stop_session", _fake_stop)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "get_settings", _fake_get_settings)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "update_settings_keys", _fake_update_keys)
+
+    g = client.get("/api/system/nonoka-settings")
+    assert g.status_code == 200
+    assert g.json()["modelRouting"]["defaultRoute"]["provider"] == "local-agy"
+    assert g.json()["modelRouting"]["defaultRoute"]["model"] == "gemini-4-neon"
+
+    p = client.put(
+        "/api/system/nonoka-settings",
+        json={"keys": {"LLM_DEFAULT_PROVIDER": "gemini", "LLM_DEFAULT_MODEL": "gemini-2.5-pro"}},
+    )
+    assert p.status_code == 200
+    assert saved_keys["LLM_DEFAULT_PROVIDER"] == "gemini"
+    assert saved_keys["LLM_DEFAULT_MODEL"] == "gemini-2.5-pro"

@@ -24,15 +24,17 @@ export const VideoStatusPill: React.FC<{ status: VideoStatus }> = ({ status }) =
   return <span className={`md-status-pill ${meta.tone}`}>{meta.label}</span>;
 };
 
-export const NonokaStatusPill: React.FC<{ status: NonokaStatus; onClick?: () => void }> = ({
-  status,
-  onClick,
-}) => {
+export const NonokaStatusPill: React.FC<{
+  status: NonokaStatus;
+  backend?: "nonoka" | "finesub";
+  onClick?: () => void;
+}> = ({ status, backend = "nonoka", onClick }) => {
+  const engineLabel = backend === "finesub" ? "FineSub CLI" : "Nonoka Sub X";
   const map: Record<NonokaStatus, { label: string; tone: "success" | "warning" | "error" }> = {
-    READY: { label: "Nonoka 引擎就绪", tone: "success" },
+    READY: { label: `${engineLabel} 就绪`, tone: "success" },
     CONFLICT_DESKTOP_RUNNING: { label: "Nonoka 桌面端占用中", tone: "warning" },
-    RUNTIME_INCOMPLETE: { label: "Nonoka 运行时未初始化", tone: "warning" },
-    NOT_INSTALLED: { label: "未安装 Nonoka Sub X", tone: "error" },
+    RUNTIME_INCOMPLETE: { label: `${engineLabel} 运行时未初始化`, tone: "warning" },
+    NOT_INSTALLED: { label: `未安装 ${engineLabel}`, tone: "error" },
   };
   const item = map[status];
   return (

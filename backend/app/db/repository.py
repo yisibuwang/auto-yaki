@@ -8,6 +8,11 @@ from typing import Any
 
 from .database import Database
 from .models import (
+    DEFAULT_DESC_TEMPLATE,
+    PublishMode,
+    PublishTemplateCreate,
+    PublishTemplateRecord,
+    PublishTemplateUpdate,
     TaskRunRecord,
     VideoRecord,
     VideoStatus,
@@ -25,6 +30,24 @@ def utc_now_iso() -> str:
 class Repository:
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._ensure_default_publish_template()
+
+    def _ensure_default_publish_template(self) -> None:
+        with self.db.read() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM publish_templates").fetchone()[0]
+        if cnt == 0:
+            self.create_publish_template(
+                PublishTemplateCreate(
+                    name="标准 AI 熟肉搬运模板",
+                    title_prefix="【AI熟肉】",
+                    desc_template=DEFAULT_DESC_TEMPLATE,
+                    bili_tid=21,
+                    bili_tags=["VTuber", "AI熟肉"],
+                    publish_mode=PublishMode.PRIVATE,
+                    delay_hours=8,
+                    is_default=True,
+                )
+            )
 
     # ------------------------------------------------------------------
     # VTubers
@@ -48,6 +71,7 @@ class Repository:
             allow_repost_confirmed=bool(row["allow_repost_confirmed"]),
             keep_forever=bool(row["keep_forever"]),
             enabled=bool(row["enabled"]),
+            publish_template_id=row["publish_template_id"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -61,8 +85,8 @@ class Repository:
                     name, channel_id, channel_url, platform, primary_color, secondary_color,
                     knowledge_subject, badge_text, bili_tid, bili_tags_json,
                     max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
-                    keep_forever, enabled, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    keep_forever, enabled, publish_template_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -80,6 +104,7 @@ class Repository:
                     int(data.allow_repost_confirmed),
                     int(data.keep_forever),
                     int(data.enabled),
+                    data.publish_template_id,
                     now,
                     now,
                 ),
@@ -103,7 +128,7 @@ class Repository:
         return self._row_to_vtuber(row) if row else None
 
     def update_vtuber(self, vtuber_id: int, patch: VtuberUpdate) -> VtuberRecord | None:
-        fields = patch.model_dump(exclude_none=True)
+        fields = patch.model_dump(exclude_unset=True)
         if not fields:
             return self.get_vtuber(vtuber_id)
         assignments: list[str] = []
@@ -446,3 +471,100 @@ class Repository:
                 """
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Bilibili Publish Templates
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_template(row: Any) -> PublishTemplateRecord:
+        return PublishTemplateRecord(
+            id=row["id"],
+            name=row["name"],
+            title_prefix=row["title_prefix"],
+            desc_template=row["desc_template"],
+            bili_tid=row["bili_tid"],
+            bili_tags=json.loads(row["bili_tags_json"] or "[]"),
+            publish_mode=PublishMode(row["publish_mode"]),
+            delay_hours=row["delay_hours"],
+            is_default=bool(row["is_default"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_publish_template(self, data: PublishTemplateCreate) -> PublishTemplateRecord:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            if data.is_default:
+                conn.execute("UPDATE publish_templates SET is_default = 0")
+            cur = conn.execute(
+                """
+                INSERT INTO publish_templates (
+                    name, title_prefix, desc_template, bili_tid, bili_tags_json,
+                    publish_mode, delay_hours, is_default, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    data.name,
+                    data.title_prefix,
+                    data.desc_template,
+                    data.bili_tid,
+                    json.dumps(data.bili_tags, ensure_ascii=False),
+                    data.publish_mode.value,
+                    data.delay_hours,
+                    int(data.is_default),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM publish_templates WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._row_to_template(row)
+
+    def list_publish_templates(self) -> list[PublishTemplateRecord]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM publish_templates ORDER BY is_default DESC, id ASC").fetchall()
+        return [self._row_to_template(r) for r in rows]
+
+    def get_publish_template(self, template_id: int) -> PublishTemplateRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM publish_templates WHERE id = ?", (template_id,)).fetchone()
+        return self._row_to_template(row) if row else None
+
+    def get_default_publish_template(self) -> PublishTemplateRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM publish_templates ORDER BY is_default DESC, id ASC LIMIT 1").fetchone()
+        return self._row_to_template(row) if row else None
+
+    def update_publish_template(self, template_id: int, patch: PublishTemplateUpdate) -> PublishTemplateRecord | None:
+        fields = patch.model_dump(exclude_none=True)
+        if not fields:
+            return self.get_publish_template(template_id)
+        assignments: list[str] = []
+        values: list[Any] = []
+        with self.db.transaction() as conn:
+            if fields.get("is_default"):
+                conn.execute("UPDATE publish_templates SET is_default = 0")
+            for key, value in fields.items():
+                if key == "bili_tags":
+                    assignments.append("bili_tags_json = ?")
+                    values.append(json.dumps(value, ensure_ascii=False))
+                elif key == "publish_mode":
+                    assignments.append("publish_mode = ?")
+                    values.append(value.value if isinstance(value, PublishMode) else str(value))
+                elif key == "is_default":
+                    assignments.append("is_default = ?")
+                    values.append(int(bool(value)))
+                else:
+                    assignments.append(f"{key} = ?")
+                    values.append(value)
+            assignments.append("updated_at = ?")
+            values.append(utc_now_iso())
+            values.append(template_id)
+            conn.execute(f"UPDATE publish_templates SET {', '.join(assignments)} WHERE id = ?", tuple(values))
+            row = conn.execute("SELECT * FROM publish_templates WHERE id = ?", (template_id,)).fetchone()
+        return self._row_to_template(row) if row else None
+
+    def delete_publish_template(self, template_id: int) -> bool:
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE vtubers SET publish_template_id = NULL WHERE publish_template_id = ?", (template_id,))
+            cur = conn.execute("DELETE FROM publish_templates WHERE id = ?", (template_id,))
+            return cur.rowcount > 0

@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..adapters.base import SubtitleEngineAdapter, SubtitleTaskRequest
+from ..adapters.finesub_adapter import FinesubDetector, FinesubExternalAdapter
 from ..adapters.nonoka_detector import NonokaDetector
+from ..adapters.nonoka_library import (
+    generate_nonoka_media_id,
+    is_valid_nonoka_media_id,
+    register_in_nonoka_library,
+)
 from ..adapters.nonoka_sidecar import NonokaExternalAdapter
 from ..config import AppConfig
 from ..db.models import VideoRecord, VideoStatus, VtuberRecord
@@ -155,9 +161,22 @@ class SerialWorker:
             python_override=nonoka_cfg.get("python_path") or None,
         )
 
+    def _engine_backend(self) -> str:
+        val = str(self.repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+        return "finesub" if val == "finesub" else "nonoka"
+
     def _get_adapter(self) -> SubtitleEngineAdapter:
         if self._adapter_factory is not None:
             return self._adapter_factory()
+        if self._engine_backend() == "finesub":
+            fs_cfg = self.repo.get_setting("finesub", {}) or {}
+            return FinesubExternalAdapter(
+                FinesubDetector(
+                    cli_override=fs_cfg.get("cli_path") or None,
+                    work_dir_override=fs_cfg.get("work_dir") or None,
+                ),
+                extra_args=str(fs_cfg.get("extra_args") or ""),
+            )
         return NonokaExternalAdapter(self._build_detector())
 
     def _get_renderer(self) -> VideoRenderer:
@@ -317,7 +336,10 @@ class SerialWorker:
 
         vtuber = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
         ai_cfg = self.repo.get_setting("ai", {}) or {}
-        nonoka_vid = video.nonoka_video_id or f"ay_{video.platform}_{video.video_id}"
+        if video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
+            nonoka_vid = video.nonoka_video_id
+        else:
+            nonoka_vid = generate_nonoka_media_id()
 
         try:
             adapter.start_session()
@@ -467,12 +489,36 @@ class SerialWorker:
                 show_source_lane=bool(style_raw.get("show_source_lane", True)),
             )
 
-            # Write colorized document back to Nonoka so GUI preview matches rendered MP4
+            # Write colorized document back to Nonoka & register in Nonoka's Home Library (`library.json`)
             if session_started and video.nonoka_video_id:
                 try:
                     colored = adapter.save_document(video.nonoka_video_id, colored)
                 except Exception:  # noqa: BLE001 - non-fatal if rev changed; local ASS still exports
                     pass
+
+            if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
+                det = adapter.detect()
+                source_mp4 = work_dir / "source.mp4"
+                if not source_mp4.is_file():
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    source_mp4 = cands[0] if cands else source_mp4
+                thumb_src = work_dir / "source.jpg"
+                if det.data_dir and source_mp4.is_file():
+                    try:
+                        ffprobe_bin = resolve_tool_executable("ffmpeg", self.config.tools_dir)
+                        ffprobe_cand = Path(ffprobe_bin).with_name("ffprobe.exe") if ffprobe_bin else None
+                        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+                        register_in_nonoka_library(
+                            nonoka_data_dir=Path(det.data_dir),
+                            media_path=source_mp4,
+                            media_id=video.nonoka_video_id,
+                            title=video.title_zh or video.title_orig or video.video_id,
+                            duration_sec=float(video.duration_sec or 0),
+                            thumbnail_source=thumb_src if thumb_src.is_file() else None,
+                            ffprobe_bin=ffprobe_exec,
+                        )
+                    except Exception:  # noqa: BLE001 - non-fatal library sync
+                        pass
 
             work_dir.mkdir(parents=True, exist_ok=True)
             cached_doc_path.write_text(json.dumps(colored, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -591,6 +637,12 @@ class SerialWorker:
                 except Exception:  # noqa: BLE001
                     llm_adapter = None
 
+            tpl = (
+                self.repo.get_publish_template(vtuber.publish_template_id)
+                if vtuber and vtuber.publish_template_id
+                else self.repo.get_default_publish_template()
+            )
+
             meta = translate_metadata(
                 orig_title=orig_title,
                 orig_desc=orig_desc,
@@ -598,10 +650,12 @@ class SerialWorker:
                 author=author,
                 published_at=published,
                 vtuber_name=vtuber.name if vtuber else "",
+                title_prefix=tpl.title_prefix if tpl else "【AI熟肉】",
+                desc_template=tpl.desc_template if tpl else "",
                 adapter=llm_adapter,
             )
 
-            # Pillow cover badge compositing
+            # Pillow cover processing (empty badge_text keeps cover clean without any sticker)
             thumb = work_dir / "source.jpg"
             if not thumb.is_file():
                 thumbs = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
@@ -610,7 +664,7 @@ class SerialWorker:
                 render_cover_badge(
                     thumb,
                     work_dir / "cover_marked.jpg",
-                    badge_text=vtuber.badge_text if vtuber else "AI熟肉",
+                    badge_text=vtuber.badge_text if vtuber else "",
                     accent_hex=vtuber.primary_color if vtuber else "#FF7EB6",
                 )
 
@@ -621,6 +675,30 @@ class SerialWorker:
                 status=VideoStatus.PENDING_REVIEW,
                 error_msg="",
             )
+
+            # Refresh Nonoka Home Library entry with the newly translated Chinese title
+            if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
+                det = adapter.detect()
+                src_mp4 = work_dir / "source.mp4"
+                if not src_mp4.is_file():
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    src_mp4 = cands[0] if cands else src_mp4
+                if det.data_dir and src_mp4.is_file():
+                    try:
+                        ffprobe_bin = resolve_tool_executable("ffmpeg", self.config.tools_dir)
+                        ffprobe_cand = Path(ffprobe_bin).with_name("ffprobe.exe") if ffprobe_bin else None
+                        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+                        register_in_nonoka_library(
+                            nonoka_data_dir=Path(det.data_dir),
+                            media_path=src_mp4,
+                            media_id=video.nonoka_video_id,
+                            title=meta.title_zh or orig_title,
+                            duration_sec=float(video.duration_sec or 0),
+                            thumbnail_source=thumb if thumb.is_file() else None,
+                            ffprobe_bin=ffprobe_exec,
+                        )
+                    except Exception:  # noqa: BLE001 - non-fatal library sync
+                        pass
 
             # Send review notification if configured
             notify_raw = self.repo.get_setting("notify", {}) or {}

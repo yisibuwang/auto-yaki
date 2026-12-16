@@ -16,12 +16,23 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from ..adapters.finesub_adapter import FinesubDetector
 from ..adapters.nonoka_detector import NonokaDetector
+from ..adapters.nonoka_library import (
+    find_nonoka_desktop_exe,
+    generate_nonoka_media_id,
+    is_valid_nonoka_media_id,
+    launch_nonoka_desktop,
+    register_in_nonoka_library,
+)
 from ..adapters.nonoka_sidecar import NonokaExternalAdapter
 from ..config import AppConfig
 from ..db.models import (
+    BILIBILI_PARTITIONS,
     CleanupPolicy,
     PublishMode,
+    PublishTemplateCreate,
+    PublishTemplateUpdate,
     SettingsPayload,
     VideoStatus,
     VtuberCreate,
@@ -29,6 +40,7 @@ from ..db.models import (
 )
 from ..db.repository import Repository
 from ..pipeline.cleaner import DiskCleaner
+from ..pipeline.monitor import resolve_youtube_channel
 from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
 from ..pipeline.uploader import BiliupUploader, UploadRequest
@@ -60,7 +72,17 @@ class VideoReviewUpdate(BaseModel):
 class ManualUploadPayload(BaseModel):
     publish_mode: PublishMode = PublishMode.PRIVATE
     delay_hours: int = 8
+    tid: int | None = None
+    tags: list[str] | None = None
     dry_run: bool = False
+
+
+class ResolveChannelPayload(BaseModel):
+    input: str
+
+
+class NonokaSettingsUpdatePayload(BaseModel):
+    keys: dict[str, Any]
 
 
 class ManualCleanupPayload(BaseModel):
@@ -133,9 +155,28 @@ def create_router(
     # ------------------------------------------------------------------
     # System & External Dependency Gatekeeper
     # ------------------------------------------------------------------
+    def _build_finesub_detector() -> FinesubDetector:
+        fs_cfg = repo.get_setting("finesub", {}) or {}
+        return FinesubDetector(
+            cli_override=fs_cfg.get("cli_path") or None,
+            work_dir_override=fs_cfg.get("work_dir") or None,
+        )
+
     @router.get("/api/system/status")
     def system_status() -> dict[str, Any]:
-        detection = _build_detector().detect()
+        engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+        if engine_backend not in {"nonoka", "finesub"}:
+            engine_backend = "nonoka"
+        nonoka_det = _build_detector().detect()
+        finesub_det = _build_finesub_detector().detect()
+        active_det = finesub_det if engine_backend == "finesub" else nonoka_det
+
+        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
+        desktop_exe = find_nonoka_desktop_exe(
+            str(nonoka_cfg.get("desktop_exe") or ""),
+            nonoka_det.data_dir,
+        )
+
         upload_cfg = repo.get_setting("upload", {}) or {}
         dl_cfg = repo.get_setting("download", {}) or {}
         render_cfg = repo.get_setting("render", {}) or {}
@@ -154,8 +195,12 @@ def create_router(
         cleanup_policy = CleanupPolicy(**cleanup_raw) if isinstance(cleanup_raw, dict) else CleanupPolicy()
 
         return {
-            "nonoka": detection.model_dump(),
-            "can_run_ai": detection.can_run_ai,
+            "engine_backend": engine_backend,
+            "nonoka": active_det.model_dump(),
+            "nonoka_detection": nonoka_det.model_dump(),
+            "finesub_detection": finesub_det.model_dump(),
+            "nonoka_desktop_exe": str(desktop_exe) if desktop_exe else "",
+            "can_run_ai": active_det.can_run_ai,
             "worker": worker.snapshot(),
             "tools": {
                 "yt_dlp": yt_dlp_path,
@@ -172,6 +217,36 @@ def create_router(
             "cleanup_policy": cleanup_policy.model_dump(),
             "data_dir": str(config.data_dir),
         }
+
+    @router.get("/api/system/nonoka-settings")
+    def get_nonoka_settings() -> dict[str, Any]:
+        """Strictly read Nonoka Sub X live global LLM provider/model routing settings."""
+        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
+        det = adapter.detect()
+        if not det.can_run_ai:
+            raise HTTPException(status_code=503, detail=det.message)
+        try:
+            adapter.start_session()
+            return adapter.get_settings()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            adapter.stop_session()
+
+    @router.put("/api/system/nonoka-settings")
+    def update_nonoka_settings(payload: NonokaSettingsUpdatePayload) -> dict[str, Any]:
+        """Strictly write LLM provider/model route & key changes back to Nonoka Sub X."""
+        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
+        det = adapter.detect()
+        if not det.can_run_ai:
+            raise HTTPException(status_code=503, detail=det.message)
+        try:
+            adapter.start_session()
+            return adapter.update_settings_keys(payload.keys)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            adapter.stop_session()
 
     @router.get("/api/system/nonoka-capabilities")
     def nonoka_capabilities() -> dict[str, Any]:
@@ -347,6 +422,101 @@ def create_router(
         dest = config.cookies_dir / "biliup_cookies.json"
         dest.unlink(missing_ok=True)
         return _cookie_file_status(dest, is_json=True)
+
+    @router.post("/api/youtube/resolve-channel")
+    def resolve_channel(payload: ResolveChannelPayload) -> dict[str, str]:
+        proxy = str(repo.get_setting("proxy", "") or "")
+        dl_cfg = repo.get_setting("download", {}) or {}
+        yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")) or "yt-dlp"
+        try:
+            return resolve_youtube_channel(payload.input, proxy=proxy, yt_dlp_bin=yt_dlp_bin)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Bilibili Partitions & Publish Templates
+    # ------------------------------------------------------------------
+    @router.get("/api/bilibili/partitions")
+    def get_bilibili_partitions() -> list[dict[str, object]]:
+        return BILIBILI_PARTITIONS
+
+    @router.get("/api/publish-templates")
+    def list_publish_templates() -> list[dict[str, Any]]:
+        return [t.model_dump() for t in repo.list_publish_templates()]
+
+    @router.post("/api/publish-templates", status_code=201)
+    def create_publish_template(payload: PublishTemplateCreate) -> dict[str, Any]:
+        try:
+            return repo.create_publish_template(payload).model_dump()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="模板名称已存在") from exc
+
+    @router.patch("/api/publish-templates/{template_id}")
+    def update_publish_template(template_id: int, payload: PublishTemplateUpdate) -> dict[str, Any]:
+        updated = repo.update_publish_template(template_id, payload)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="发布模板不存在")
+        return updated.model_dump()
+
+    @router.delete("/api/publish-templates/{template_id}")
+    def delete_publish_template(template_id: int) -> dict[str, bool]:
+        if not repo.delete_publish_template(template_id):
+            raise HTTPException(status_code=404, detail="发布模板不存在")
+        return {"deleted": True}
+
+    @router.post("/api/videos/{video_row_id}/open-in-nonoka")
+    def open_video_in_nonoka(video_row_id: int) -> dict[str, Any]:
+        """Ensure the video is synced into Nonoka's Home Library and launch Nonoka Sub X desktop."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        det = _build_detector().detect()
+        if not det.data_dir:
+            raise HTTPException(status_code=400, detail="未检测到 Nonoka Sub X 数据目录")
+
+        work_dir = _video_work_dir(video)
+        source_mp4 = work_dir / "source.mp4"
+        if not source_mp4.is_file():
+            cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            source_mp4 = cands[0] if cands else source_mp4
+        if not source_mp4.is_file():
+            raise HTTPException(status_code=404, detail="原视频文件不存在（可能已被清理）")
+
+        media_id = video.nonoka_video_id if is_valid_nonoka_media_id(video.nonoka_video_id) else generate_nonoka_media_id()
+        thumb_src = work_dir / "source.jpg"
+        ffmpeg_bin = resolve_tool_executable("ffmpeg", config.tools_dir)
+        ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+        entry = register_in_nonoka_library(
+            nonoka_data_dir=Path(det.data_dir),
+            media_path=source_mp4,
+            media_id=media_id,
+            title=video.title_zh or video.title_orig or video.video_id,
+            duration_sec=float(video.duration_sec or 0),
+            thumbnail_source=thumb_src if thumb_src.is_file() else None,
+            ffprobe_bin=ffprobe_exec,
+        )
+        if entry["id"] != video.nonoka_video_id:
+            repo.update_video(video.id, nonoka_video_id=entry["id"])
+
+        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
+        exe_path = find_nonoka_desktop_exe(str(nonoka_cfg.get("desktop_exe") or ""), det.data_dir)
+        launched = False
+        if exe_path is not None:
+            launch_nonoka_desktop(exe_path)
+            launched = True
+
+        return {
+            "registered": True,
+            "nonoka_media_id": entry["id"],
+            "launched": launched,
+            "desktop_exe": str(exe_path) if exe_path else "",
+            "message": (
+                "已同步至 Nonoka 首页媒体库并拉起 Nonoka Sub X"
+                if launched
+                else "已写入 Nonoka 首页媒体库；未自动定位到 Nonoka 桌面程序，请在「环境设置」填写 Nonoka Sub X.exe 路径后即可一键拉起。"
+            ),
+        }
 
     # ------------------------------------------------------------------
     # VTubers CRUD
@@ -547,14 +717,22 @@ def create_router(
             f"发布时间：{video.published_at}\n"
             "本视频字幕由 AI 辅助听译生成，仅供学习交流，如有错漏欢迎指正。"
         )
+        tpl = (
+            repo.get_publish_template(vtuber.publish_template_id)
+            if vtuber and vtuber.publish_template_id
+            else repo.get_default_publish_template()
+        )
+        effective_tid = payload.tid if payload.tid is not None else (vtuber.bili_tid if vtuber else (tpl.bili_tid if tpl else 21))
+        effective_tags = payload.tags if payload.tags is not None else (vtuber.bili_tags if vtuber else (tpl.bili_tags if tpl else ["VTuber", "AI熟肉"]))
+
         req = UploadRequest(
             video_path=candidate_mp4,
             cover_path=cover_path if cover_path.is_file() else None,
             title=title[:80],
             desc=desc[:2000],
             source_url=video.source_url,
-            tid=vtuber.bili_tid if vtuber else 21,
-            tags=vtuber.bili_tags if vtuber else ["VTuber", "AI熟肉"],
+            tid=effective_tid,
+            tags=effective_tags,
             publish_mode=payload.publish_mode,
             delay_hours=payload.delay_hours,
         )

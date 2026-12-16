@@ -173,7 +173,11 @@ export const App: React.FC = () => {
           <h1 className="md-top-bar-title">{activeNav.label}</h1>
           <div className="md-top-bar-actions">
             {system && (
-              <NonokaStatusPill status={system.nonoka.status} onClick={() => setTab("settings")} />
+              <NonokaStatusPill
+                status={system.nonoka.status}
+                backend={system.engine_backend || "nonoka"}
+                onClick={() => setTab("settings")}
+              />
             )}
             <button className="md-btn tonal sm" disabled={polling} onClick={handlePollNow}>
               <Icon name="refresh" size={16} className={polling ? "md-spin" : undefined} />
@@ -199,8 +203,10 @@ export const App: React.FC = () => {
                   <div>
                     <div style={{ fontWeight: 700 }}>
                       {system.nonoka.status === "NOT_INSTALLED"
-                        ? "未检测到外部软件 Nonoka Sub X —— AI 听译与分轨已锁定"
-                        : "Nonoka Sub X 暂不可用"}
+                        ? `未检测到外部依赖 ${
+                            system.engine_backend === "finesub" ? "FineSub CLI" : "Nonoka Sub X"
+                          } —— AI 听译与分轨已锁定`
+                        : `${system.engine_backend === "finesub" ? "FineSub CLI" : "Nonoka Sub X"} 暂不可用`}
                     </div>
                     <div style={{ fontSize: 13, opacity: 0.92 }}>{system.nonoka.message}</div>
                   </div>
@@ -248,6 +254,7 @@ export const App: React.FC = () => {
             {tab === "review" && (
               <ReviewPage
                 videos={videos}
+                system={system}
                 selectedVideoId={reviewVideoId}
                 onSelectVideo={setReviewVideoId}
                 onRefresh={refreshAll}

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,132 @@ from pydantic import BaseModel
 from ..db.models import VideoStatus, VtuberRecord
 from ..db.repository import Repository
 from ..system.process import hidden_subprocess_kwargs
+
+_CHANNEL_ID_RE = re.compile(r"\b(UC[0-9A-Za-z_-]{22})\b")
+_HTML_CHANNEL_PATTERNS = (
+    re.compile(r'<link\s+rel="canonical"\s+href="https://www\.youtube\.com/channel/(UC[0-9A-Za-z_-]{22})"'),
+    re.compile(r'"externalId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"'),
+    re.compile(r'"channelId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"'),
+    re.compile(r'"browseId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"'),
+)
+_OG_TITLE_RE = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"')
+_TITLE_TAG_RE = re.compile(r"<title>([^<]+)</title>")
+
+
+def resolve_youtube_channel(
+    url_or_handle: str,
+    *,
+    proxy: str = "",
+    yt_dlp_bin: str = "yt-dlp",
+    timeout: float = 15.0,
+) -> dict[str, str]:
+    """Resolve any YouTube channel URL / @handle / video URL into `{channel_id, channel_url, name}`."""
+    raw = url_or_handle.strip()
+    if not raw:
+        raise ValueError("请输入 YouTube 频道链接或 @handle")
+
+    # 1) Direct UC... channel ID or /channel/UC... URL
+    direct = _CHANNEL_ID_RE.search(raw)
+    if direct and ("/channel/" in raw or raw == direct.group(1)):
+        cid = direct.group(1)
+        url = f"https://www.youtube.com/channel/{cid}"
+        name = _fetch_channel_title(url, proxy=proxy, timeout=min(8.0, timeout))
+        return {"channel_id": cid, "channel_url": url, "name": name}
+
+    # Normalize @handle or bare path
+    if raw.startswith("@"):
+        target_url = f"https://www.youtube.com/{raw}"
+    elif not raw.startswith(("http://", "https://")):
+        target_url = f"https://www.youtube.com/@{raw.lstrip('@')}"
+    else:
+        target_url = raw
+
+    # 2) Fast HTML scrape for canonical channelId & og:title
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": True,
+        "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(target_url)
+            if resp.status_code < 400 and resp.text:
+                body = resp.text
+                cid = ""
+                for pat in _HTML_CHANNEL_PATTERNS:
+                    m = pat.search(body)
+                    if m:
+                        cid = m.group(1)
+                        break
+                if cid:
+                    name = _extract_title_from_html(body)
+                    return {
+                        "channel_id": cid,
+                        "channel_url": f"https://www.youtube.com/channel/{cid}",
+                        "name": name,
+                    }
+    except Exception:  # noqa: BLE001 - fall back to yt-dlp below
+        pass
+
+    # 3) Fallback via yt-dlp single JSON probe
+    cmd = [yt_dlp_bin, "--dump-single-json", "--playlist-items", "1", "--skip-download", "--no-warnings"]
+    if proxy:
+        cmd.extend(["--proxy", proxy])
+    cmd.append(target_url)
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=max(20.0, timeout),
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
+    if completed.returncode == 0 and completed.stdout.strip():
+        try:
+            meta = json.loads(completed.stdout.splitlines()[0])
+            cid = str(meta.get("channel_id") or meta.get("uploader_id") or "")
+            if cid.startswith("UC"):
+                name = str(meta.get("channel") or meta.get("uploader") or "")
+                return {
+                    "channel_id": cid,
+                    "channel_url": f"https://www.youtube.com/channel/{cid}",
+                    "name": name,
+                }
+        except (json.JSONDecodeError, IndexError):
+            pass
+
+    raise ValueError("未能从该链接解析出 YouTube Channel ID，请检查网络/代理或确认链接正确")
+
+
+def _extract_title_from_html(body: str) -> str:
+    m = _OG_TITLE_RE.search(body)
+    if m:
+        return html.unescape(m.group(1)).strip()
+    m2 = _TITLE_TAG_RE.search(body)
+    if m2:
+        t = html.unescape(m2.group(1)).strip()
+        if t.endswith(" - YouTube"):
+            t = t[: -len(" - YouTube")].strip()
+        return t
+    return ""
+
+
+def _fetch_channel_title(url: str, *, proxy: str = "", timeout: float = 8.0) -> str:
+    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+    if proxy:
+        kwargs["proxy"] = proxy
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(url)
+            if resp.status_code < 400:
+                return _extract_title_from_html(resp.text)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 _ATOM_NS = {
     "atom": "http://www.w3.org/2005/Atom",
@@ -163,9 +291,25 @@ class YouTubeMonitor:
         """Poll a single VTuber channel and return newly inserted video IDs."""
         candidates = self.fetch_rss_candidates(vtuber.channel_id)
         inserted: list[str] = []
+        vtb_created: datetime | None = None
+        if vtuber.created_at:
+            try:
+                vtb_created = datetime.fromisoformat(vtuber.created_at.replace("Z", "+00:00"))
+            except ValueError:
+                vtb_created = None
+
         for candidate in candidates:
             if self.repo.get_video_by_external_id("youtube", candidate.video_id) is not None:
                 continue
+
+            # Baseline protection: ignore ancient videos published before the channel was added
+            if vtb_created is not None and candidate.published_at:
+                try:
+                    pub_dt = datetime.fromisoformat(candidate.published_at.replace("Z", "+00:00"))
+                    if pub_dt < vtb_created - timedelta(hours=1):
+                        continue
+                except ValueError:
+                    pass
 
             if probe_metadata:
                 meta = self.probe_video_metadata(candidate.source_url)
@@ -177,6 +321,11 @@ class YouTubeMonitor:
                     candidate.description = str(meta.get("description") or "")
                     if meta.get("title"):
                         candidate.title = str(meta["title"])
+
+            # Do NOT permanently record currently live / upcoming streams as SKIPPED,
+            # so they are cleanly picked up on a future poll once the stream ends (`was_live`).
+            if candidate.live_status in _SKIP_LIVE_STATUSES:
+                continue
 
             status, cooldown_until, skip_reason = decide_initial_status(
                 candidate,

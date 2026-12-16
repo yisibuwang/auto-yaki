@@ -23,6 +23,69 @@ export type VideoStatus =
 
 export type CleanupMode = "keep_forever" | "max_size_gb" | "max_age_days" | "hybrid";
 export type PublishMode = "private" | "scheduled";
+export type EngineBackend = "nonoka" | "finesub";
+
+export interface BilibiliPartition {
+  tid: number;
+  name: string;
+}
+
+export interface PublishTemplate {
+  id: number;
+  name: string;
+  title_prefix: string;
+  desc_template: string;
+  bili_tid: number;
+  bili_tags: string[];
+  publish_mode: PublishMode;
+  delay_hours: number;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NonokaModelOption {
+  id: string;
+  label: string;
+  capability?: string;
+}
+
+export interface NonokaModelProvider {
+  id: string;
+  kind: "cloud" | "api" | "local";
+  label: string;
+  mode: "select" | "input";
+  models: NonokaModelOption[];
+  defaultModel: string;
+  requiresKey: boolean;
+  available: boolean;
+  keyName: string;
+  baseUrlName: string;
+  customEndpoint: boolean;
+  keyConfigured: boolean;
+  groupId?: string;
+  groupLabel?: string;
+  tierLabel?: string;
+  note?: string;
+}
+
+export interface NonokaSettingsSnapshot {
+  schema: number;
+  llmReady: boolean;
+  llmKeyConfigured: boolean;
+  retrievalKeyConfigured: boolean;
+  modelRouting: {
+    providers: NonokaModelProvider[];
+    defaultRoute: { provider: string; model: string };
+    taskRoutes: Array<{
+      id: string;
+      label: string;
+      route: { provider: string; model: string };
+    }>;
+  };
+  keys: Array<{ name: string; label: string; configured: boolean; count: number }>;
+  baseUrls: Array<{ name: string; label: string; value: string; defaultValue: string }>;
+}
 
 export interface CleanupPolicy {
   mode: CleanupMode;
@@ -89,7 +152,11 @@ export interface NonokaCapabilities {
 }
 
 export interface SystemStatus {
+  engine_backend?: EngineBackend;
   nonoka: NonokaDetection;
+  nonoka_detection?: NonokaDetection;
+  finesub_detection?: NonokaDetection;
+  nonoka_desktop_exe?: string;
   can_run_ai: boolean;
   worker: WorkerSnapshot;
   tools: {
@@ -125,6 +192,7 @@ export interface Vtuber {
   allow_repost_confirmed: boolean;
   keep_forever: boolean;
   enabled: boolean;
+  publish_template_id?: number | null;
   created_at: string;
   updated_at: string;
 }
