@@ -681,4 +681,105 @@ def test_github_update_checker_and_downloader_cookies_ffmpeg_location(
     assert "--ffmpeg-location" in cmd and cmd[cmd.index("--ffmpeg-location") + 1] == str(fake_ffmpeg.parent)
 
 
+def test_bilibili_tv_qr_login_flow_and_biliup_cookies_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.pipeline import bilibili_auth
+
+    # 1) Parameter signing matches alphabetical md5(urlencode + appsec)
+    sig = bilibili_auth.sign_bili_params({"ts": "1700000000", "appkey": "abc", "local_id": "0"}, appsec="sec")
+    assert len(sig) == 32
+
+    # 2) Crisp SVG data URI rendered locally via segno
+    uri = bilibili_auth.render_qr_svg_data_uri("https://passport.bilibili.com/h5-app/passport/login/scan?test=1")
+    assert uri.startswith("data:image/svg+xml;")
+
+    # 3) Full start + poll (waiting -> scanned -> confirmed) via API writes exact biliup-rs JSON
+    poll_step = {"idx": 0}
+
+    class _FakeResp:
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, data: dict[str, Any] | None = None) -> _FakeResp:
+            if "auth_code" in url:
+                return _FakeResp(
+                    {
+                        "code": 0,
+                        "data": {
+                            "auth_code": "mock_auth_code_123",
+                            "url": "https://passport.bilibili.com/h5-app/passport/login/scan?auth_code=mock_auth_code_123",
+                        },
+                    }
+                )
+            poll_step["idx"] += 1
+            if poll_step["idx"] == 1:
+                return _FakeResp({"code": 86039, "message": "waiting"})
+            if poll_step["idx"] == 2:
+                return _FakeResp({"code": 86090, "message": "scanned"})
+            return _FakeResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "cookie_info": {"cookies": [{"name": "SESSDATA", "value": "sess_demo"}]},
+                        "sso": ["https://passport.bilibili.com/api/v2/sso"],
+                        "token_info": {
+                            "access_token": "acc_demo",
+                            "refresh_token": "ref_demo",
+                            "expires_in": 2592000,
+                            "mid": 12345678,
+                        },
+                    },
+                }
+            )
+
+    monkeypatch.setattr(bilibili_auth, "_build_client", lambda **kwargs: _FakeClient())
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    start_resp = client.post("/api/bilibili/qr/start")
+    assert start_resp.status_code == 200
+    started = start_resp.json()
+    assert started["auth_code"] == "mock_auth_code_123"
+    assert started["qr_image_data_url"].startswith("data:image/svg+xml;")
+
+    p1 = client.post("/api/bilibili/qr/poll", json={"auth_code": "mock_auth_code_123"}).json()
+    assert p1["status"] == "waiting"
+
+    p2 = client.post("/api/bilibili/qr/poll", json={"auth_code": "mock_auth_code_123"}).json()
+    assert p2["status"] == "scanned"
+
+    p3 = client.post("/api/bilibili/qr/poll", json={"auth_code": "mock_auth_code_123"}).json()
+    assert p3["status"] == "confirmed"
+    assert p3["mid"] == 12345678
+    assert p3["cookie_status"]["configured"] is True
+    assert p3["cookie_status"]["mid"] == 12345678
+
+    saved_file = cfg.cookies_dir / "biliup_cookies.json"
+    assert saved_file.is_file()
+    saved_json = json.loads(saved_file.read_text(encoding="utf-8"))
+    assert saved_json["platform"] == "BiliTV"
+    assert saved_json["token_info"]["mid"] == 12345678
+    assert saved_json["cookie_info"]["cookies"][0]["name"] == "SESSDATA"
+
+
+
 

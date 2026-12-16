@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
+  BiliQrStartResult,
   BilibiliPartition,
   CookieStatusItem,
   PublishMode,
@@ -40,10 +41,16 @@ export const BilibiliPage: React.FC<Props> = ({
   onGoEnvironment,
   onToast,
 }) => {
-  // Bilibili account cookies
+  // Bilibili account login (QR code + manual cookies.json)
+  const [loginMethod, setLoginMethod] = useState<"qr" | "manual">("qr");
   const [biliCookieStatus, setBiliCookieStatus] = useState<CookieStatusItem | null>(null);
   const [biliCookieDraft, setBiliCookieDraft] = useState("");
   const [savingCookie, setSavingCookie] = useState(false);
+  const [qrSession, setQrSession] = useState<BiliQrStartResult | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrStatus, setQrStatus] = useState<string>("");
+  const [qrStateKind, setQrStateKind] = useState<"idle" | "waiting" | "scanned" | "expired" | "confirmed" | "error">("idle");
+  const pollTimerRef = useRef<number | null>(null);
 
   // Publish templates & partitions
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
@@ -76,6 +83,66 @@ export const BilibiliPage: React.FC<Props> = ({
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const stopQrPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => stopQrPolling();
+  }, [stopQrPolling]);
+
+  const handleStartQrLogin = async () => {
+    stopQrPolling();
+    setQrLoading(true);
+    setQrStatus("正在向 B 站申请登录二维码...");
+    setQrStateKind("idle");
+    try {
+      const started = await api.startBiliQrLogin();
+      setQrSession(started);
+      setQrStateKind("waiting");
+      setQrStatus("请打开手机哔哩哔哩 App 扫描下方二维码");
+
+      pollTimerRef.current = window.setInterval(async () => {
+        try {
+          const polled = await api.pollBiliQrLogin(started.auth_code);
+          setQrStateKind(polled.status);
+          setQrStatus(polled.message);
+          if (polled.status === "confirmed") {
+            stopQrPolling();
+            setQrSession(null);
+            if (polled.cookie_status) {
+              setBiliCookieStatus(polled.cookie_status);
+            }
+            await onRefreshSystem();
+            onToast(polled.message);
+          } else if (polled.status === "expired" || polled.status === "error") {
+            stopQrPolling();
+          }
+        } catch (err) {
+          stopQrPolling();
+          setQrStateKind("error");
+          setQrStatus(`轮询失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }, 2000);
+    } catch (err) {
+      setQrStateKind("error");
+      setQrStatus(`生成二维码失败：${err instanceof Error ? err.message : String(err)}`);
+      onToast(`申请 B 站二维码失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setQrLoading(false);
+    }
+  };
+
+  const handleCancelQr = () => {
+    stopQrPolling();
+    setQrSession(null);
+    setQrStateKind("idle");
+    setQrStatus("");
+  };
 
   const handleSaveBiliCookies = async () => {
     setSavingCookie(true);
@@ -394,53 +461,169 @@ export const BilibiliPage: React.FC<Props> = ({
       {/* 2. Bilibili Account Login (Cookies) & Upload Queue/History */}
       <div className="md-grid-2">
         <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="md-row-between">
+          <div className="md-row-between" style={{ flexWrap: "wrap" }}>
             <div>
-              <h3 className="md-card-title">2. B 站投稿账号（biliup Cookies）</h3>
+              <h3 className="md-card-title">2. B 站投稿账号登录</h3>
               <p className="md-card-subtitle">
-                粘贴或导入 `biliup login` 生成的 `cookies.json`，仅保存至本机 `data/cookies/` 且不回显明文。
+                支持手机哔哩哔哩 App 直接扫码登录，或手动粘贴/导入 `biliup cookies.json`；凭据仅保存在本机 `data/cookies/`。
               </p>
             </div>
             <span className={`md-status-pill ${biliCookieStatus?.configured ? "success" : "warning"}`}>
-              {biliCookieStatus?.configured ? "已登录就绪" : "未登录"}
+              {biliCookieStatus?.configured
+                ? biliCookieStatus.mid
+                  ? `已登录 · UID ${biliCookieStatus.mid}`
+                  : "已登录就绪"
+                : "未登录"}
             </span>
           </div>
-          <textarea
-            className="md-textarea"
-            rows={5}
-            style={{ fontFamily: "var(--md-sys-font-mono)", fontSize: 12 }}
-            value={biliCookieDraft}
-            onChange={(e) => setBiliCookieDraft(e.target.value)}
-            placeholder='{"cookie_info": {"cookies": [...]}, "token_info": {...}}'
-          />
-          <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+
+          <div className="md-segmented" style={{ alignSelf: "flex-start" }}>
             <button
               type="button"
-              className="md-btn filled sm"
-              disabled={savingCookie || !biliCookieDraft.trim()}
-              onClick={handleSaveBiliCookies}
+              className={`md-segmented-item ${loginMethod === "qr" ? "active" : ""}`}
+              onClick={() => setLoginMethod("qr")}
             >
-              保存 B 站 Cookies
+              手机扫码登录
             </button>
-            <label className="md-btn tonal sm">
-              导入 cookies.json
-              <input
-                type="file"
-                accept=".json"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) readFileInto(f, setBiliCookieDraft);
-                  e.target.value = "";
-                }}
-              />
-            </label>
-            {biliCookieStatus?.configured && (
-              <button type="button" className="md-btn text sm" onClick={handleClearBiliCookies}>
-                清除凭据
-              </button>
-            )}
+            <button
+              type="button"
+              className={`md-segmented-item ${loginMethod === "manual" ? "active" : ""}`}
+              onClick={() => {
+                handleCancelQr();
+                setLoginMethod("manual");
+              }}
+            >
+              手动导入 cookies.json
+            </button>
           </div>
+
+          {loginMethod === "qr" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {qrSession ? (
+                <div className="md-row" style={{ gap: 18, flexWrap: "wrap", alignItems: "center" }}>
+                  <div
+                    style={{
+                      background: "#ffffff",
+                      padding: 10,
+                      borderRadius: 16,
+                      boxShadow: "var(--md-sys-elevation-1)",
+                      display: "inline-flex",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <img
+                      src={qrSession.qr_image_data_url}
+                      alt="B站登录二维码"
+                      style={{ width: 176, height: 176, display: "block" }}
+                    />
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minWidth: 180 }}>
+                    <span
+                      className={`md-status-pill ${
+                        qrStateKind === "scanned"
+                          ? "primary"
+                          : qrStateKind === "expired" || qrStateKind === "error"
+                            ? "error"
+                            : "neutral"
+                      }`}
+                      style={{ alignSelf: "flex-start" }}
+                    >
+                      {qrStateKind === "scanned"
+                        ? "已扫码 · 等待手机确认"
+                        : qrStateKind === "expired"
+                          ? "二维码已过期"
+                          : qrStateKind === "error"
+                            ? "登录异常"
+                            : "等待扫码中"}
+                    </span>
+                    <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{qrStatus}</div>
+                    <div className="md-row" style={{ gap: 8 }}>
+                      <button
+                        type="button"
+                        className="md-btn tonal sm"
+                        disabled={qrLoading}
+                        onClick={handleStartQrLogin}
+                      >
+                        <Icon name="refresh" size={15} className={qrLoading ? "md-spin" : undefined} />
+                        刷新二维码
+                      </button>
+                      <button type="button" className="md-btn text sm" onClick={handleCancelQr}>
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="md-card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="md-card-subtitle" style={{ lineHeight: 1.6 }}>
+                    {qrStateKind === "confirmed"
+                      ? qrStatus
+                      : biliCookieStatus?.configured
+                        ? "当前账号已处于登录状态，可直接用于审片台自动投稿；如需切换账号可重新扫码覆盖。"
+                        : "点击下方按钮生成 B 站官方 TV 登录二维码，手机扫码确认后会自动生成与 biliup-rs 完全兼容的登录凭据（支持自动刷新 Token）。"}
+                  </div>
+                  {qrStateKind === "error" && qrStatus && (
+                    <div style={{ color: "var(--md-sys-color-error)", fontSize: 12.5 }}>{qrStatus}</div>
+                  )}
+                  <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="md-btn filled sm"
+                      disabled={qrLoading}
+                      onClick={handleStartQrLogin}
+                    >
+                      <Icon name="refresh" size={15} className={qrLoading ? "md-spin" : undefined} />
+                      {qrLoading ? "申请二维码中..." : biliCookieStatus?.configured ? "重新扫码切换账号" : "获取登录二维码"}
+                    </button>
+                    {biliCookieStatus?.configured && (
+                      <button type="button" className="md-btn text sm" onClick={handleClearBiliCookies}>
+                        退出登录（清除凭据）
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <textarea
+                className="md-textarea"
+                rows={4}
+                style={{ fontFamily: "var(--md-sys-font-mono)", fontSize: 12 }}
+                value={biliCookieDraft}
+                onChange={(e) => setBiliCookieDraft(e.target.value)}
+                placeholder='{"cookie_info": {"cookies": [...]}, "token_info": {...}}'
+              />
+              <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="md-btn filled sm"
+                  disabled={savingCookie || !biliCookieDraft.trim()}
+                  onClick={handleSaveBiliCookies}
+                >
+                  保存 B 站 Cookies
+                </button>
+                <label className="md-btn tonal sm">
+                  导入 cookies.json
+                  <input
+                    type="file"
+                    accept=".json"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) readFileInto(f, setBiliCookieDraft);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                {biliCookieStatus?.configured && (
+                  <button type="button" className="md-btn text sm" onClick={handleClearBiliCookies}>
+                    清除凭据
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

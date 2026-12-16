@@ -43,6 +43,7 @@ from ..db.models import (
     VtuberUpdate,
 )
 from ..db.repository import Repository
+from ..pipeline.bilibili_auth import poll_tv_qrcode, request_tv_qrcode
 from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.monitor import (
     parse_youtube_video_id,
@@ -117,6 +118,10 @@ class CookieTextPayload(BaseModel):
     content: str
 
 
+class BiliQrPollPayload(BaseModel):
+    auth_code: str
+
+
 class ToolInstallPayload(BaseModel):
     tool_id: str
 
@@ -142,18 +147,21 @@ class EnqueueVideoUrlPayload(BaseModel):
 
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
     if not path.is_file():
-        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": ""}
+        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": "", "mid": 0}
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
         mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        mid = 0
         if is_json:
             parsed = json.loads(text)
             count = len(parsed) if isinstance(parsed, (dict, list)) else 1
+            if isinstance(parsed, dict) and isinstance(parsed.get("token_info"), dict):
+                mid = int(parsed["token_info"].get("mid") or 0)
         else:
             count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
-        return {"configured": count > 0, "line_count": count, "path": str(path), "updated_at": mtime}
+        return {"configured": count > 0, "line_count": count, "path": str(path), "updated_at": mtime, "mid": mid}
     except Exception:  # noqa: BLE001
-        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": ""}
+        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": "", "mid": 0}
 
 
 def create_router(
@@ -460,6 +468,26 @@ def create_router(
         dest = config.cookies_dir / "biliup_cookies.json"
         dest.unlink(missing_ok=True)
         return _cookie_file_status(dest, is_json=True)
+
+    @router.post("/api/bilibili/qr/start")
+    def start_bilibili_qr() -> dict[str, str]:
+        proxy = str(repo.get_setting("proxy", "") or "")
+        try:
+            return request_tv_qrcode(proxy=proxy)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.post("/api/bilibili/qr/poll")
+    def poll_bilibili_qr(payload: BiliQrPollPayload) -> dict[str, Any]:
+        proxy = str(repo.get_setting("proxy", "") or "")
+        dest = config.cookies_dir / "biliup_cookies.json"
+        try:
+            res = poll_tv_qrcode(payload.auth_code, dest, proxy=proxy)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if res.get("status") == "confirmed":
+            res["cookie_status"] = _cookie_file_status(dest, is_json=True)
+        return res
 
     @router.post("/api/youtube/resolve-channel")
     def resolve_channel(payload: ResolveChannelPayload) -> dict[str, str]:

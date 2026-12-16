@@ -120,6 +120,21 @@ export interface CookieStatusItem {
   line_count: number;
   path: string;
   updated_at: string;
+  mid?: number;
+}
+
+export interface BiliQrStartResult {
+  auth_code: string;
+  qr_url: string;
+  qr_image_data_url: string;
+}
+
+export interface BiliQrPollResult {
+  status: "waiting" | "scanned" | "confirmed" | "expired" | "error";
+  code: number;
+  mid: number;
+  message: string;
+  cookie_status?: CookieStatusItem;
 }
 
 export interface ToolCatalogItem {

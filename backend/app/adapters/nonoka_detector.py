@@ -261,7 +261,7 @@ class NonokaDetector:
         if desktop_running:
             return EngineDetectionResult(
                 status=NonokaStatus.CONFLICT_DESKTOP_RUNNING,
-                message="检测到 Nonoka Sub X 桌面端正在运行。为防止 4GB 显存冲突，AI 队列已自动暂停等待。",
+                message="检测到 Nonoka Sub X 桌面端正在运行。为防止显卡资源冲突，AI 队列已自动暂停等待。",
                 data_dir=str(data_dir),
                 install_dir=str(install_dir),
                 python_path=str(python_path),

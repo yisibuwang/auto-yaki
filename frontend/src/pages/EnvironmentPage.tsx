@@ -195,7 +195,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
                 onClick={() => setEngineBackend("nonoka")}
               >
                 {engineBackend === "nonoka" && <Icon name="check" size={16} />}
-                Nonoka Sub X（推荐）
+                Nonoka Sub X（桌面工作站）
               </button>
               <button
                 type="button"
@@ -219,7 +219,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
             }}
           >
             <div className="md-row-between" style={{ marginBottom: 6 }}>
-              <strong>Nonoka Sub X（完整桌面工作站 · 推荐）</strong>
+              <strong>Nonoka Sub X（完整桌面工作站）</strong>
               <a
                 href="https://github.com/Ricori/nonoka-sub-x/releases"
                 target="_blank"
@@ -281,7 +281,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
                 className="md-input"
                 value={nonokaDesktopExe}
                 onChange={(e) => setNonokaDesktopExe(e.target.value)}
-                placeholder={system?.nonoka_desktop_exe || "如 E:\\Nonoka-Sub-X\\Nonoka Sub X.exe"}
+                placeholder={system?.nonoka_desktop_exe || "如 C:\\Program Files\\Nonoka Sub X\\Nonoka Sub X.exe"}
               />
             </label>
             <label className="md-field">
@@ -352,7 +352,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               style={{ width: 220, padding: "6px 12px" }}
               value={proxy}
               onChange={(e) => setProxy(e.target.value)}
-              placeholder="http://127.0.0.1:7898"
+              placeholder="http://127.0.0.1:7890"
             />
           </label>
         </div>

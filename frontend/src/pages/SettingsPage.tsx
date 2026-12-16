@@ -16,7 +16,7 @@ interface Props {
 }
 
 const DEFAULT_ASR_ENGINES = [
-  { id: "finesub", label: "FineSub 本地 Whisper 工程（推荐 / 4GB 显存支持）" },
+  { id: "finesub", label: "FineSub 本地 Whisper 工程" },
   { id: "moss-local", label: "MOSS Local 本地语音模型（0.9B）" },
   { id: "gemini-35t", label: "Gemini 3.5 Transcribe（云端 API）" },
   { id: "mai2", label: "MAI-Transcribe-2.5（云端 API）" },
@@ -537,7 +537,7 @@ export const SettingsPage: React.FC<Props> = ({
           <label className="md-field">
             <span className="md-field-label">流水线目标阶段</span>
             <select className="md-select" value={aiTarget} onChange={(e) => setAiTarget(e.target.value)}>
-              <option value="final-srt">final-srt（听译 + 纠错润色成品，推荐）</option>
+              <option value="final-srt">final-srt（听译 + 纠错润色成品）</option>
               <option value="translated-srt">translated-srt（初版听译）</option>
               <option value="raw-srt">raw-srt（仅原文转写不翻译）</option>
             </select>
@@ -560,9 +560,9 @@ export const SettingsPage: React.FC<Props> = ({
               value={correctionMedia}
               onChange={(e) => setCorrectionMedia(e.target.value)}
             >
-              <option value="audio">audio（音频多模态听译纠错，推荐）</option>
-              <option value="text">text（纯文本纠错，更省额度）</option>
-              <option value="video">video（视频画面多模态，最高精度）</option>
+              <option value="audio">audio（音频多模态听译纠错）</option>
+              <option value="text">text（纯文本纠错）</option>
+              <option value="video">video（视频画面多模态）</option>
             </select>
           </label>
 
@@ -586,7 +586,7 @@ export const SettingsPage: React.FC<Props> = ({
               value={aiDiarization}
               onChange={(e) => setAiDiarization(e.target.value)}
             >
-              <option value="acoustics">acoustics（声学声纹分轨，推荐）</option>
+              <option value="acoustics">acoustics（声学声纹分轨）</option>
               <option value="judge-text">judge-text（文本语义辅助分轨）</option>
               <option value="judge-audio">judge-audio（音频多模态校对分轨）</option>
               <option value="off">off（关闭分轨）</option>
@@ -594,17 +594,17 @@ export const SettingsPage: React.FC<Props> = ({
           </label>
 
           <label className="md-field">
-            <span className="md-field-label">推理设备与显存档位</span>
+            <span className="md-field-label">推理设备与性能档位</span>
             <div className="md-row" style={{ gap: 8 }}>
               <select className="md-select" value={aiDevice} onChange={(e) => setAiDevice(e.target.value)}>
                 <option value="cuda">CUDA GPU</option>
                 <option value="cpu">CPU</option>
               </select>
               <select className="md-select" value={aiGpuTier} onChange={(e) => setAiGpuTier(e.target.value)}>
-                <option value="auto">auto</option>
-                <option value="entry">entry (4GB)</option>
-                <option value="standard">standard (8GB+)</option>
-                <option value="high">high</option>
+                <option value="auto">auto（自动检测）</option>
+                <option value="entry">entry（轻量）</option>
+                <option value="standard">standard（标准）</option>
+                <option value="high">high（高性能）</option>
                 <option value="cpu">cpu</option>
               </select>
             </div>
@@ -613,7 +613,7 @@ export const SettingsPage: React.FC<Props> = ({
           <label className="md-field">
             <span className="md-field-label">VTB 术语知识库模式</span>
             <select className="md-select" value={aiKnowledge} onChange={(e) => setAiKnowledge(e.target.value)}>
-              <option value="read">read（只读术语库，推荐）</option>
+              <option value="read">read（只读术语库）</option>
               <option value="update">update（自动沉淀新梗/人名）</option>
               <option value="none">none（关闭）</option>
             </select>

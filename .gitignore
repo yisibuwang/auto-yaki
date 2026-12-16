@@ -37,8 +37,9 @@ data/
 *.flac
 *.ogg
 
-# Reference-only upstream repo (strictly excluded from packaging & git)
+# Reference-only upstream repo & internal dev plan (never push to GitHub)
 vendor/
+docs/DEVELOPMENT_PLAN.md
 
 # OS & IDE
 .DS_Store

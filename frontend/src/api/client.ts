@@ -1,4 +1,6 @@
 import type {
+  BiliQrPollResult,
+  BiliQrStartResult,
   BilibiliPartition,
   CookieStatusItem,
   LiveEvent,
@@ -165,6 +167,13 @@ export const api = {
     }),
   clearBilibiliCookies: () =>
     req<CookieStatusItem>("/api/settings/cookies/bilibili", { method: "DELETE" }),
+  startBiliQrLogin: () =>
+    req<BiliQrStartResult>("/api/bilibili/qr/start", { method: "POST" }),
+  pollBiliQrLogin: (auth_code: string) =>
+    req<BiliQrPollResult>("/api/bilibili/qr/poll", {
+      method: "POST",
+      body: JSON.stringify({ auth_code }),
+    }),
 
   devPickLocalFile: (kind: "video" | "image" = "video") =>
     req<{ path: string }>("/api/dev/pick-local-file", {
