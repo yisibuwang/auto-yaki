@@ -1,0 +1,162 @@
+export type NonokaStatus =
+  | "READY"
+  | "NOT_INSTALLED"
+  | "RUNTIME_INCOMPLETE"
+  | "CONFLICT_DESKTOP_RUNNING";
+
+export type VideoStatus =
+  | "DISCOVERED"
+  | "SKIPPED"
+  | "WAITING_COOLDOWN"
+  | "QUEUED_DOWNLOAD"
+  | "DOWNLOADING"
+  | "QUEUED_AI"
+  | "PROCESSING_AI"
+  | "COLORING_ASS"
+  | "RENDERING"
+  | "POST_PROCESSING"
+  | "PENDING_REVIEW"
+  | "UPLOADING"
+  | "UPLOADED"
+  | "CLEANED"
+  | "FAILED";
+
+export type CleanupMode = "keep_forever" | "max_size_gb" | "max_age_days" | "hybrid";
+export type PublishMode = "private" | "scheduled";
+
+export interface CleanupPolicy {
+  mode: CleanupMode;
+  max_size_gb: number;
+  target_watermark_ratio: number;
+  max_age_days: number;
+}
+
+export interface NonokaDetection {
+  status: NonokaStatus;
+  message: string;
+  data_dir: string;
+  install_dir: string;
+  python_path: string;
+  sidecar_script: string;
+  engines_dir: string;
+  desktop_running: boolean;
+  details: Record<string, unknown>;
+}
+
+export interface WorkerSnapshot {
+  running: boolean;
+  paused: boolean;
+  concurrency: number;
+  active_video_id: number | null;
+  active_stage: string;
+  active_progress?: number;
+}
+
+export interface SystemStatus {
+  nonoka: NonokaDetection;
+  can_run_ai: boolean;
+  worker: WorkerSnapshot;
+  tools: {
+    yt_dlp: string;
+    ffmpeg: string;
+    node: string;
+    biliup_available: boolean;
+    biliup_logged_in: boolean;
+  };
+  cleanup_policy: CleanupPolicy;
+  data_dir: string;
+}
+
+export interface Vtuber {
+  id: number;
+  name: string;
+  channel_id: string;
+  channel_url: string;
+  platform: string;
+  primary_color: string;
+  secondary_color: string;
+  knowledge_subject: string;
+  badge_text: string;
+  bili_tid: number;
+  bili_tags: string[];
+  max_auto_duration_sec: number;
+  long_video_policy: "subtitle_only" | "skip" | "full";
+  allow_repost_confirmed: boolean;
+  keep_forever: boolean;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VideoRecord {
+  id: number;
+  platform: string;
+  video_id: string;
+  vtuber_id: number | null;
+  title_orig: string;
+  title_zh: string;
+  desc_orig: string;
+  desc_zh: string;
+  source_url: string;
+  published_at: string;
+  duration_sec: number;
+  live_status: string;
+  status: VideoStatus;
+  work_dir: string;
+  nonoka_video_id: string;
+  bvid: string;
+  keep_forever: boolean;
+  cooldown_until: string;
+  error_msg: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewBundle {
+  video: VideoRecord;
+  vtuber: Vtuber | null;
+  samples: Array<{ time: string; ja: string; zh: string }>;
+  files: {
+    "cover_marked.jpg": boolean;
+    "source.jpg": boolean;
+    "output.mp4": boolean;
+    "final.ass": boolean;
+    "final.srt": boolean;
+  };
+}
+
+export interface StorageSummary {
+  total_bytes: number;
+  raw_media_bytes: number;
+  rendered_bytes: number;
+  archive_bytes: number;
+  reclaimable_bytes: number;
+  policy: CleanupPolicy;
+  items: Array<{
+    video_row_id: number;
+    video_id: string;
+    title: string;
+    status: VideoStatus;
+    keep_forever: boolean;
+    vtuber_keep_forever: boolean;
+    reclaimable_bytes: number;
+    archive_bytes: number;
+    updated_at: string;
+  }>;
+}
+
+export interface LiveEvent {
+  type: string;
+  timestamp: string;
+  payload: Record<string, unknown>;
+}
+
+export interface VoiceprintRecord {
+  id: number;
+  vtuber_id: number;
+  sample_path: string;
+  model_version: string;
+  dim: number;
+  created_at: string;
+}
+

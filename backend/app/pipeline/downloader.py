@@ -1,0 +1,155 @@
+"""yt-dlp download wrapper incorporating YouTube 4-gate anti-SABR support."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Callable
+
+from pydantic import BaseModel
+
+from ..system.process import hidden_subprocess_kwargs
+
+_PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+
+class DownloadConfig(BaseModel):
+    yt_dlp_bin: str = "yt-dlp"
+    proxy: str = ""
+    cookies_file: str = ""
+    pot_server_home: str = ""
+    pot_plugin_dir: str = ""
+    node_bin: str = ""
+    max_height: int = 1080
+    concurrent_fragments: int = 4
+    timeout_sec: int = 1800
+
+
+class DownloadResult(BaseModel):
+    video_path: Path
+    info_json_path: Path | None = None
+    thumbnail_path: Path | None = None
+    used_four_gates: bool = False
+
+
+class YouTubeDownloader:
+    """Downloads video, thumbnail, and info.json into an isolated work directory."""
+
+    def __init__(self, config: DownloadConfig) -> None:
+        self.config = config
+
+    def _has_four_gates(self) -> tuple[bool, str]:
+        """Check whether YouTube's 4 gates are all satisfied (cookies + PO token + Node + mweb,default)."""
+        has_cookies = bool(self.config.cookies_file and Path(self.config.cookies_file).is_file())
+        has_pot = bool(
+            self.config.pot_server_home
+            and (Path(self.config.pot_server_home) / "build" / "generate_once.js").is_file()
+        )
+        node_exec = self.config.node_bin or shutil.which("node") or ""
+        has_node = bool(node_exec and Path(node_exec).is_file())
+        return (has_cookies and has_pot and has_node), node_exec
+
+    def build_command(self, url: str, work_dir: Path) -> tuple[list[str], dict[str, str], bool]:
+        output_template = str(work_dir / "source.%(ext)s")
+        cmd = [
+            self.config.yt_dlp_bin,
+            "--no-playlist",
+            "--newline",
+            "--write-info-json",
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
+            "--merge-output-format",
+            "mp4",
+            "-f",
+            "bv*+ba/b",
+            "-S",
+            f"res:{self.config.max_height}",
+            "-N",
+            str(self.config.concurrent_fragments),
+            "-o",
+            output_template,
+        ]
+        if self.config.proxy:
+            cmd.extend(["--proxy", self.config.proxy])
+
+        env = dict(os.environ)
+        four_gates_ready, node_exec = self._has_four_gates()
+        if four_gates_ready:
+            cmd.extend(["--cookies", self.config.cookies_file])
+            cmd.extend(["--js-runtimes", f"node:{node_exec}"])
+            cmd.extend(["--remote-components", "ejs:github"])
+            cmd.extend(
+                [
+                    "--extractor-args",
+                    f"youtube:player_client=mweb,default;youtubepot-bgutilscript:server_home={self.config.pot_server_home}",
+                ]
+            )
+            if self.config.pot_plugin_dir:
+                existing_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = (
+                    f"{self.config.pot_plugin_dir}{os.pathsep}{existing_pp}"
+                    if existing_pp
+                    else self.config.pot_plugin_dir
+                )
+
+        cmd.append(url)
+        return cmd, env, four_gates_ready
+
+    def download(
+        self,
+        url: str,
+        work_dir: Path,
+        *,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> DownloadResult:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        cmd, env, four_gates = self.build_command(url, work_dir)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            **hidden_subprocess_kwargs(),
+        )
+        lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip()
+            lines.append(line)
+            if on_progress is not None:
+                match = _PROGRESS_RE.search(line)
+                if match:
+                    on_progress(float(match.group(1)), line)
+
+        returncode = proc.wait(timeout=self.config.timeout_sec)
+        if returncode != 0:
+            tail = "\n".join(lines[-15:])
+            raise RuntimeError(f"yt-dlp failed (exit {returncode}):\n{tail}")
+
+        video_path = work_dir / "source.mp4"
+        if not video_path.is_file():
+            candidates = sorted(work_dir.glob("source.*"))
+            media = [p for p in candidates if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            if not media:
+                raise FileNotFoundError(f"Downloaded video file not found in {work_dir}")
+            video_path = media[0]
+
+        info_json = work_dir / "source.info.json"
+        thumb = work_dir / "source.jpg"
+        if not thumb.is_file():
+            thumbs = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
+            thumb = thumbs[0] if thumbs else None  # type: ignore[assignment]
+
+        return DownloadResult(
+            video_path=video_path,
+            info_json_path=info_json if info_json.is_file() else None,
+            thumbnail_path=thumb if thumb and thumb.is_file() else None,
+            used_four_gates=four_gates,
+        )

@@ -1,0 +1,127 @@
+import type {
+  LiveEvent,
+  PublishMode,
+  ReviewBundle,
+  StorageSummary,
+  SystemStatus,
+  VideoRecord,
+  VideoStatus,
+  VoiceprintRecord,
+  Vtuber,
+} from "./types";
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const body = await resp.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return (await resp.json()) as T;
+}
+
+export const api = {
+  getSystemStatus: () => req<SystemStatus>("/api/system/status"),
+
+  listVtubers: () => req<Vtuber[]>("/api/vtubers"),
+  createVtuber: (payload: Omit<Vtuber, "id" | "created_at" | "updated_at">) =>
+    req<Vtuber>("/api/vtubers", { method: "POST", body: JSON.stringify(payload) }),
+  updateVtuber: (id: number, patch: Partial<Vtuber>) =>
+    req<Vtuber>(`/api/vtubers/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteVtuber: (id: number) => req<{ deleted: boolean }>(`/api/vtubers/${id}`, { method: "DELETE" }),
+
+  listVideos: (status?: VideoStatus) =>
+    req<VideoRecord[]>(status ? `/api/videos?status=${encodeURIComponent(status)}` : "/api/videos"),
+  getReviewBundle: (id: number) => req<ReviewBundle>(`/api/videos/${id}/review`),
+  patchVideo: (id: number, patch: { title_zh?: string; desc_zh?: string; keep_forever?: boolean }) =>
+    req<VideoRecord>(`/api/videos/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  retryVideo: (id: number, targetStatus: VideoStatus = "QUEUED_DOWNLOAD") =>
+    req<VideoRecord>(`/api/videos/${id}/retry?target_status=${encodeURIComponent(targetStatus)}`, {
+      method: "POST",
+    }),
+  recolorVideo: (id: number) => req<VideoRecord>(`/api/videos/${id}/recolor`, { method: "POST" }),
+  uploadVideo: (id: number, payload: { publish_mode: PublishMode; delay_hours: number; dry_run?: boolean }) =>
+    req<{ bvid: string; stdout_tail: string; command: string[]; dry_run: boolean }>(
+      `/api/videos/${id}/upload`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  pauseQueue: () => req("/api/queue/pause", { method: "POST" }),
+  resumeQueue: () => req("/api/queue/resume", { method: "POST" }),
+  pollNow: () => req<{ discovered: Record<string, string[]> }>("/api/monitor/poll", { method: "POST" }),
+
+  getStorage: () => req<StorageSummary>("/api/storage"),
+  runCleanup: (videoRowIds?: number[]) =>
+    req<{ cleaned_video_ids: number[]; freed_bytes: number; remaining_bytes: number }>(
+      "/api/storage/cleanup",
+      {
+        method: "POST",
+        body: JSON.stringify(videoRowIds ? { video_row_ids: videoRowIds, force: true } : {}),
+      }
+    ),
+
+  getSettings: () => req<Record<string, unknown>>("/api/settings"),
+  saveSettings: (values: Record<string, unknown>) =>
+    req<Record<string, unknown>>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ values }),
+    }),
+  testNotify: () => req<{ delivered: string[] }>("/api/settings/test-notify", { method: "POST" }),
+
+  listVoiceprints: (vtuberId: number) =>
+    req<VoiceprintRecord[]>(`/api/vtubers/${vtuberId}/voiceprints`),
+  enrollVoiceprint: (vtuberId: number, payload: { filename: string; content_base64: string }) =>
+    req<VoiceprintRecord>(`/api/vtubers/${vtuberId}/voiceprints`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteVoiceprint: (id: number) =>
+    req<{ deleted: boolean }>(`/api/voiceprints/${id}`, { method: "DELETE" }),
+
+  getAutostart: () => req<{ supported: boolean; enabled: boolean }>("/api/system/autostart"),
+  setAutostart: (enabled: boolean) =>
+    req<{ supported: boolean; enabled: boolean }>("/api/system/autostart", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
+};
+
+export function connectEventStream(onEvent: (ev: LiveEvent) => void): () => void {
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  const url = `${proto}://${window.location.host}/ws/events`;
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let retryTimer: number | undefined;
+
+  const open = () => {
+    if (closed) return;
+    ws = new WebSocket(url);
+    ws.onmessage = (msg) => {
+      try {
+        onEvent(JSON.parse(msg.data) as LiveEvent);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    ws.onclose = () => {
+      if (!closed) {
+        retryTimer = window.setTimeout(open, 2500);
+      }
+    };
+  };
+
+  open();
+  return () => {
+    closed = true;
+    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    ws?.close();
+  };
+}

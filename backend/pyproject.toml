@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-yaki-backend"
+version = "0.1.0"
+description = "Auto-Yaki VTB auto-subtitling and Bilibili upload daemon (decoupled from external Nonoka Sub X)"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.32,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.9,<3",
+  "pydantic-settings>=2.6,<3",
+  "apscheduler>=3.10,<4",
+  "pillow>=10.4",
+  "pyyaml>=6.0,<7",
+  "psutil>=6.0,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<9",
+]
+desktop = [
+  "pywebview>=5.3",
+  "pystray>=0.19",
+  "pyinstaller>=6.11",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

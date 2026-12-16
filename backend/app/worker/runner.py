@@ -1,0 +1,650 @@
+"""Strict Concurrency=1 serial pipeline runner with full AI, colorizing, rendering, and post-processing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from ..adapters.base import SubtitleEngineAdapter, SubtitleTaskRequest
+from ..adapters.nonoka_detector import NonokaDetector
+from ..adapters.nonoka_sidecar import NonokaExternalAdapter
+from ..config import AppConfig
+from ..db.models import VideoRecord, VideoStatus, VtuberRecord
+from ..db.repository import Repository, utc_now_iso
+from ..pipeline.ass_colorizer import (
+    StyleProfile,
+    colorize_document,
+    render_document_to_ass,
+    render_document_to_srt,
+    sample_subtitle_lines,
+)
+from ..pipeline.downloader import DownloadConfig, YouTubeDownloader
+from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
+from ..pipeline.notifier import NotificationConfig, Notifier
+from ..pipeline.renderer import RenderConfig, VideoRenderer
+from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
+
+
+class EventHub:
+    """Thread-safe event broadcaster feeding FastAPI WebSocket subscribers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._recent: list[dict[str, Any]] = []
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+        with self._lock:
+            self._subscribers.append((loop, queue))
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers = [(lp, q) for lp, q in self._subscribers if q is not queue]
+
+    def recent_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._recent)
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        event = {"type": event_type, "timestamp": utc_now_iso(), "payload": payload}
+        with self._lock:
+            self._recent.append(event)
+            if len(self._recent) > 200:
+                self._recent = self._recent[-200:]
+            subscribers = list(self._subscribers)
+        for loop, queue in subscribers:
+            try:
+                loop.call_soon_threadsafe(self._enqueue_nonblocking, queue, event)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _enqueue_nonblocking(queue: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+
+class SerialWorker:
+    """Single-worker serial loop guaranteeing Concurrency = 1 across GPU & disk stages."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        repo: Repository,
+        events: EventHub,
+        *,
+        poll_sleep_sec: float = 2.0,
+        ai_poll_interval_sec: float = 2.0,
+        adapter_factory: Callable[[], SubtitleEngineAdapter] | None = None,
+        renderer_factory: Callable[[], VideoRenderer] | None = None,
+        embedding_extractor: Callable[[Path, float, float], list[float]] | None = None,
+    ) -> None:
+        self.config = config
+        self.repo = repo
+        self.events = events
+        self._poll_sleep_sec = poll_sleep_sec
+        self._ai_poll_interval_sec = ai_poll_interval_sec
+        self._adapter_factory = adapter_factory
+        self._renderer_factory = renderer_factory
+        self._embedding_extractor = embedding_extractor
+        self._stop_event = threading.Event()
+        self._paused = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active_video_id: int | None = None
+        self._active_stage: str = ""
+        self._active_progress: float = 0.0
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="auto-yaki-serial-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def pause(self) -> None:
+        self._paused.set()
+        self.events.publish("worker.state", {"paused": True})
+
+    def resume(self) -> None:
+        self._paused.clear()
+        self.events.publish("worker.state", {"paused": False})
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self._thread is not None and self._thread.is_alive(),
+                "paused": self._paused.is_set(),
+                "concurrency": 1,
+                "active_video_id": self._active_video_id,
+                "active_stage": self._active_stage,
+                "active_progress": self._active_progress,
+            }
+
+    def _set_active(self, video_id: int | None, stage: str = "", progress: float = 0.0) -> None:
+        with self._lock:
+            self._active_video_id = video_id
+            self._active_stage = stage
+            self._active_progress = progress
+
+    def _build_detector(self) -> NonokaDetector:
+        nonoka_cfg = self.repo.get_setting("nonoka", {}) or {}
+        return NonokaDetector(
+            data_dir_override=nonoka_cfg.get("data_dir") or None,
+            source_dir_override=nonoka_cfg.get("source_dir") or None,
+            python_override=nonoka_cfg.get("python_path") or None,
+        )
+
+    def _get_adapter(self) -> SubtitleEngineAdapter:
+        if self._adapter_factory is not None:
+            return self._adapter_factory()
+        return NonokaExternalAdapter(self._build_detector())
+
+    def _get_renderer(self) -> VideoRenderer:
+        if self._renderer_factory is not None:
+            return self._renderer_factory()
+        render_raw = self.repo.get_setting("render", {}) or {}
+        return VideoRenderer(
+            RenderConfig(
+                ffmpeg_bin=str(render_raw.get("ffmpeg_bin") or "ffmpeg"),
+                prefer_nvenc=bool(render_raw.get("prefer_nvenc", True)),
+                crf=int(render_raw.get("crf") or 21),
+                preset=str(render_raw.get("preset") or "medium"),
+                audio_bitrate=str(render_raw.get("audio_bitrate") or "192k"),
+                scale_height=int(render_raw.get("scale_height") or 0),
+            )
+        )
+
+    def _work_dir(self, video: VideoRecord) -> Path:
+        if video.work_dir:
+            return Path(video.work_dir)
+        return self.config.videos_dir / f"{video.platform}_{video.video_id}"
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self._paused.is_set():
+                time.sleep(self._poll_sleep_sec)
+                continue
+            try:
+                self.repo.promote_ready_cooldowns()
+                processed = self.run_once()
+                if not processed:
+                    time.sleep(self._poll_sleep_sec)
+            except Exception as exc:  # noqa: BLE001
+                self.events.publish("worker.error", {"message": str(exc)})
+                time.sleep(self._poll_sleep_sec)
+
+    def run_once(self) -> bool:
+        """Execute at most one pipeline stage strictly serially; returns True if work was done."""
+        # Prioritize advancing in-flight items so disk clears quickly
+        for status, handler in (
+            (VideoStatus.POST_PROCESSING, self._run_post_processing),
+            (VideoStatus.RENDERING, self._run_render),
+            (VideoStatus.COLORING_ASS, self._run_colorize),
+            (VideoStatus.QUEUED_AI, self._run_ai_stage),
+            (VideoStatus.QUEUED_DOWNLOAD, self._run_download),
+        ):
+            video = self.repo.next_queued_video((status,))
+            if video is not None:
+                return handler(video)
+        return False
+
+    # ------------------------------------------------------------------
+    # Stage 1: Download
+    # ------------------------------------------------------------------
+    def _run_download(self, video: VideoRecord) -> bool:
+        self._set_active(video.id, "download", 0.0)
+        run = self.repo.create_task_run(video.id, "download")
+        self.repo.update_video(video.id, status=VideoStatus.DOWNLOADING, error_msg="")
+        self.events.publish(
+            "task.started",
+            {"video_id": video.id, "external_id": video.video_id, "stage": "download"},
+        )
+        work_dir = self._work_dir(video)
+        dl_cfg_raw = self.repo.get_setting("download", {}) or {}
+        dl_cfg = DownloadConfig(
+            yt_dlp_bin=str(dl_cfg_raw.get("yt_dlp_bin") or "yt-dlp"),
+            proxy=str(self.repo.get_setting("proxy", "") or ""),
+            cookies_file=str(dl_cfg_raw.get("cookies_file") or ""),
+            pot_server_home=str(dl_cfg_raw.get("pot_server_home") or ""),
+            pot_plugin_dir=str(dl_cfg_raw.get("pot_plugin_dir") or ""),
+            node_bin=str(dl_cfg_raw.get("node_bin") or ""),
+            max_height=int(dl_cfg_raw.get("max_height") or 1080),
+        )
+        downloader = YouTubeDownloader(dl_cfg)
+        try:
+            def _progress(pct: float, line: str) -> None:
+                self._set_active(video.id, "download", pct)
+                self.events.publish(
+                    "task.progress",
+                    {"video_id": video.id, "stage": "download", "progress_pct": pct, "line": line},
+                )
+
+            result = downloader.download(video.source_url, work_dir, on_progress=_progress)
+            self.repo.update_video(
+                video.id,
+                status=VideoStatus.QUEUED_AI,
+                work_dir=str(Path(result.video_path).parent),
+                error_msg="",
+            )
+            self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
+            self.events.publish(
+                "task.completed",
+                {
+                    "video_id": video.id,
+                    "stage": "download",
+                    "work_dir": str(work_dir),
+                    "used_four_gates": result.used_four_gates,
+                },
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "download", "error": str(exc)})
+            return True
+        finally:
+            self._set_active(None, "", 0.0)
+
+    # ------------------------------------------------------------------
+    # Stage 2: External Nonoka Sub X AI Transcription & Diarization
+    # ------------------------------------------------------------------
+    def _run_ai_stage(self, video: VideoRecord) -> bool:
+        adapter = self._get_adapter()
+        detection = adapter.detect()
+        if not detection.can_run_ai:
+            # Gatekeeper: keep video queued until Nonoka is installed/ready/closed.
+            self.events.publish(
+                "worker.blocked",
+                {
+                    "video_id": video.id,
+                    "stage": "ai",
+                    "status": detection.status.value,
+                    "message": detection.message,
+                },
+            )
+            return False
+
+        self._set_active(video.id, "ai", 0.0)
+        run = self.repo.create_task_run(video.id, "ai")
+        self.repo.update_video(video.id, status=VideoStatus.PROCESSING_AI, error_msg="")
+        self.events.publish("task.started", {"video_id": video.id, "stage": "ai"})
+
+        work_dir = self._work_dir(video)
+        source_mp4 = work_dir / "source.mp4"
+        if not source_mp4.is_file():
+            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            if not candidates:
+                msg = f"Downloaded media file not found in {work_dir}"
+                self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=msg)
+                self.repo.finish_task_run(run.id, status="failed", error_detail=msg)
+                self._set_active(None, "", 0.0)
+                return True
+            source_mp4 = candidates[0]
+
+        vtuber = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+        ai_cfg = self.repo.get_setting("ai", {}) or {}
+        nonoka_vid = video.nonoka_video_id or f"ay_{video.platform}_{video.video_id}"
+
+        try:
+            adapter.start_session()
+            task_req = SubtitleTaskRequest(
+                media_path=source_mp4,
+                video_id=nonoka_vid,
+                target=str(ai_cfg.get("target") or "final-srt"),
+                language=str(ai_cfg.get("language") or "ja"),
+                device=str(ai_cfg.get("device") or "cuda"),
+                gpu_tier=str(ai_cfg.get("gpu_tier") or "auto"),
+                separate=bool(ai_cfg.get("separate", True)),
+                diarization=str(ai_cfg.get("diarization") or "acoustics"),
+                projection="document",
+                knowledge=str(ai_cfg.get("knowledge") or ("read" if vtuber and vtuber.knowledge_subject else "none")),
+                knowledge_subjects=[vtuber.knowledge_subject] if vtuber and vtuber.knowledge_subject else [],
+                transcription_engine=ai_cfg.get("transcription_engine") or None,
+            )
+            snapshot = adapter.start_task(task_req)
+            task_id = str(snapshot.get("task_id") or "")
+            cursor = 0
+
+            while True:
+                if self._stop_event.is_set():
+                    raise RuntimeError("Worker stopped while AI task was running")
+                snap = adapter.get_task_status(task_id)
+                state = str(snap.get("state") or "")
+                stage_name = str(snap.get("stage") or "")
+                prog_raw = snap.get("progress")
+                pct = float(prog_raw) * 100.0 if isinstance(prog_raw, (int, float)) and prog_raw <= 1.0 else float(prog_raw or 0.0)
+                self._set_active(video.id, f"ai:{stage_name or state}", pct)
+
+                ev_resp = adapter.get_task_events(task_id, after=cursor)
+                for ev in ev_resp.get("events") or []:
+                    cursor = max(cursor, int(ev.get("cursor") or cursor))
+                    self.events.publish(
+                        "task.log",
+                        {"video_id": video.id, "stage": "ai", "event": ev},
+                    )
+                self.events.publish(
+                    "task.progress",
+                    {"video_id": video.id, "stage": "ai", "substage": stage_name, "progress_pct": pct},
+                )
+
+                if state == "completed":
+                    break
+                if state in {"failed", "cancelled", "interrupted"}:
+                    err_obj = snap.get("error") or {}
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise RuntimeError(f"Nonoka task {state}: {err_msg or 'unknown error'}")
+                time.sleep(self._ai_poll_interval_sec)
+
+            # Fetch projected document & cache locally so subsequent stages work even if Nonoka closes.
+            doc = adapter.get_document(nonoka_vid)
+            (work_dir / "nonoka_document.json").write_text(
+                json.dumps(doc, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            self.repo.update_video(
+                video.id,
+                nonoka_video_id=nonoka_vid,
+                status=VideoStatus.COLORING_ASS,
+                error_msg="",
+            )
+            self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0, nonoka_task_id=task_id)
+            self.events.publish("task.completed", {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id})
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "ai", "error": str(exc)})
+            return True
+        finally:
+            adapter.stop_session()
+            self._set_active(None, "", 0.0)
+
+    # ------------------------------------------------------------------
+    # Stage 3: Multi-Speaker Colorization & ASS/SRT Export
+    # ------------------------------------------------------------------
+    def _run_colorize(self, video: VideoRecord) -> bool:
+        self._set_active(video.id, "colorize", 0.0)
+        run = self.repo.create_task_run(video.id, "colorize")
+        work_dir = self._work_dir(video)
+        vtuber: VtuberRecord | None = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+
+        adapter = self._get_adapter()
+        session_started = False
+        try:
+            doc: dict[str, Any] | None = None
+            # Prefer fresh document from Nonoka (in case user refined subtitles in Nonoka GUI!)
+            if video.nonoka_video_id and adapter.detect().can_run_ai:
+                try:
+                    adapter.start_session()
+                    session_started = True
+                    doc = adapter.get_document(video.nonoka_video_id)
+                except Exception:  # noqa: BLE001
+                    doc = None
+
+            cached_doc_path = work_dir / "nonoka_document.json"
+            if doc is None and cached_doc_path.is_file():
+                doc = json.loads(cached_doc_path.read_text(encoding="utf-8"))
+            if doc is None:
+                raise FileNotFoundError("Subtitle EditDocument not found in Nonoka or local cache")
+
+            style_raw = self.repo.get_setting("subtitle_style", {}) or {}
+            profile = StyleProfile(**style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
+
+            # Optional Phase 4 multi-VTB voiceprint matching for collab tracks
+            track_speaker_colors: dict[str, tuple[str, str]] = {}
+            vp_rows = self.repo.load_voiceprint_rows()
+            if vp_rows and doc.get("tracks"):
+                source_mp4 = work_dir / "source.mp4"
+                if not source_mp4.is_file():
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    source_mp4 = cands[0] if cands else source_mp4
+                bank = [
+                    VoiceprintEntry(
+                        vtuber_id=row["vtuber_id"],
+                        vtuber_name=row["vtuber_name"],
+                        primary_color=row["primary_color"],
+                        embedding=unpack_embedding(row["embedding_blob"]),
+                    )
+                    for row in vp_rows
+                ]
+                info = load_info_json(work_dir / "source.info.json")
+                hint_text = f"{video.title_orig} {info.get('title', '')} {info.get('description', '')}"
+                track_speaker_colors = resolve_collab_track_colors(
+                    document=doc,
+                    media_path=source_mp4,
+                    voiceprint_bank=bank,
+                    detection=adapter.detect(),
+                    mentioned_text=hint_text,
+                    adapter=adapter if session_started else None,
+                    embedding_extractor=self._embedding_extractor,
+                )
+
+            colored = colorize_document(
+                doc,
+                main_speaker_name=vtuber.name if vtuber else "主说话人",
+                primary_color=vtuber.primary_color if vtuber else "#FF7EB6",
+                secondary_color=vtuber.secondary_color if vtuber else "#6B7280",
+                track_speaker_colors=track_speaker_colors or None,
+                profile=profile,
+                show_source_lane=bool(style_raw.get("show_source_lane", True)),
+            )
+
+            # Write colorized document back to Nonoka so GUI preview matches rendered MP4
+            if session_started and video.nonoka_video_id:
+                try:
+                    colored = adapter.save_document(video.nonoka_video_id, colored)
+                except Exception:  # noqa: BLE001 - non-fatal if rev changed; local ASS still exports
+                    pass
+
+            work_dir.mkdir(parents=True, exist_ok=True)
+            cached_doc_path.write_text(json.dumps(colored, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            ass_text = render_document_to_ass(colored, title=video.title_orig or video.video_id, profile=profile)
+            (work_dir / "final.ass").write_text(ass_text, encoding="utf-8-sig")
+
+            srt_text = render_document_to_srt(colored, bilingual=True)
+            (work_dir / "final.srt").write_text(srt_text, encoding="utf-8")
+
+            samples = sample_subtitle_lines(colored, max_samples=8)
+            (work_dir / "samples.json").write_text(json.dumps(samples, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Long-video routing: if policy is `subtitle_only` and video exceeds threshold, skip burning MP4
+            subtitle_only = bool(
+                vtuber
+                and video.duration_sec > 0
+                and video.duration_sec > vtuber.max_auto_duration_sec
+                and vtuber.long_video_policy == "subtitle_only"
+            )
+            next_status = VideoStatus.POST_PROCESSING if subtitle_only else VideoStatus.RENDERING
+            self.repo.update_video(video.id, status=next_status, error_msg="")
+            self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
+            self.events.publish(
+                "task.completed",
+                {"video_id": video.id, "stage": "colorize", "subtitle_only": subtitle_only},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "colorize", "error": str(exc)})
+            return True
+        finally:
+            if session_started:
+                adapter.stop_session()
+            self._set_active(None, "", 0.0)
+
+    # ------------------------------------------------------------------
+    # Stage 4: FFmpeg Hard-Subtitle Render
+    # ------------------------------------------------------------------
+    def _run_render(self, video: VideoRecord) -> bool:
+        self._set_active(video.id, "render", 0.0)
+        run = self.repo.create_task_run(video.id, "render")
+        self.events.publish("task.started", {"video_id": video.id, "stage": "render"})
+        work_dir = self._work_dir(video)
+
+        source_mp4 = work_dir / "source.mp4"
+        if not source_mp4.is_file():
+            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            source_mp4 = candidates[0] if candidates else source_mp4
+
+        ass_path = work_dir / "final.ass"
+        output_mp4 = work_dir / "output.mp4"
+        renderer = self._get_renderer()
+        try:
+            def _progress(pct: float, line: str) -> None:
+                self._set_active(video.id, "render", pct)
+                self.events.publish(
+                    "task.progress",
+                    {"video_id": video.id, "stage": "render", "progress_pct": pct, "line": line},
+                )
+
+            res = renderer.render(
+                source_mp4,
+                ass_path,
+                output_mp4,
+                duration_sec=float(video.duration_sec or 0),
+                on_progress=_progress,
+            )
+            self.repo.update_video(video.id, status=VideoStatus.POST_PROCESSING, error_msg="")
+            self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
+            self.events.publish(
+                "task.completed",
+                {
+                    "video_id": video.id,
+                    "stage": "render",
+                    "encoder": res.encoder_used,
+                    "size_bytes": res.size_bytes,
+                },
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "render", "error": str(exc)})
+            return True
+        finally:
+            self._set_active(None, "", 0.0)
+
+    # ------------------------------------------------------------------
+    # Stage 5: Post-Processing (LLM Metadata + Pillow Cover Badge + Push Notify)
+    # ------------------------------------------------------------------
+    def _run_post_processing(self, video: VideoRecord) -> bool:
+        self._set_active(video.id, "post_process", 0.0)
+        run = self.repo.create_task_run(video.id, "post_process")
+        self.events.publish("task.started", {"video_id": video.id, "stage": "post_process"})
+        work_dir = self._work_dir(video)
+        vtuber = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+
+        adapter = self._get_adapter()
+        session_started = False
+        try:
+            info = load_info_json(work_dir / "source.info.json")
+            orig_title = video.title_orig or str(info.get("title") or video.video_id)
+            orig_desc = video.desc_orig or str(info.get("description") or "")
+            author = str(info.get("uploader") or info.get("channel") or (vtuber.name if vtuber else ""))
+            published = video.published_at or str(info.get("upload_date") or "")
+
+            llm_adapter: SubtitleEngineAdapter | None = None
+            if adapter.detect().can_run_ai:
+                try:
+                    adapter.start_session()
+                    session_started = True
+                    llm_adapter = adapter
+                except Exception:  # noqa: BLE001
+                    llm_adapter = None
+
+            meta = translate_metadata(
+                orig_title=orig_title,
+                orig_desc=orig_desc,
+                source_url=video.source_url,
+                author=author,
+                published_at=published,
+                vtuber_name=vtuber.name if vtuber else "",
+                adapter=llm_adapter,
+            )
+
+            # Pillow cover badge compositing
+            thumb = work_dir / "source.jpg"
+            if not thumb.is_file():
+                thumbs = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
+                thumb = thumbs[0] if thumbs else thumb
+            if thumb.is_file():
+                render_cover_badge(
+                    thumb,
+                    work_dir / "cover_marked.jpg",
+                    badge_text=vtuber.badge_text if vtuber else "AI熟肉",
+                    accent_hex=vtuber.primary_color if vtuber else "#FF7EB6",
+                )
+
+            self.repo.update_video(
+                video.id,
+                title_zh=meta.title_zh,
+                desc_zh=meta.desc_zh,
+                status=VideoStatus.PENDING_REVIEW,
+                error_msg="",
+            )
+
+            # Send review notification if configured
+            notify_raw = self.repo.get_setting("notify", {}) or {}
+            if notify_raw:
+                samples_path = work_dir / "samples.json"
+                sample_preview = ""
+                if samples_path.is_file():
+                    try:
+                        rows = json.loads(samples_path.read_text(encoding="utf-8"))[:4]
+                        sample_preview = "\n".join(f"[{r['time']}] {r['zh']}" for r in rows)
+                    except (OSError, json.JSONDecodeError, KeyError):
+                        pass
+                notifier = Notifier(
+                    NotificationConfig(
+                        telegram_bot_token=str(notify_raw.get("telegram_bot_token") or ""),
+                        telegram_chat_id=str(notify_raw.get("telegram_chat_id") or ""),
+                        discord_webhook_url=str(notify_raw.get("discord_webhook_url") or ""),
+                        generic_webhook_url=str(notify_raw.get("generic_webhook_url") or ""),
+                        proxy=str(self.repo.get_setting("proxy", "") or ""),
+                    )
+                )
+                try:
+                    notifier.send(
+                        f"熟肉已就绪待审：{meta.title_zh}",
+                        f"原链接：{video.source_url}\n\n抽样字幕：\n{sample_preview or '(无)'}",
+                        extra={"video_row_id": video.id},
+                    )
+                except Exception:  # noqa: BLE001 - notification failure never fails the pipeline
+                    pass
+
+            self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
+            self.events.publish(
+                "task.completed",
+                {"video_id": video.id, "stage": "post_process", "used_llm": meta.used_llm},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "post_process", "error": str(exc)})
+            return True
+        finally:
+            if session_started:
+                adapter.stop_session()
+            self._set_active(None, "", 0.0)

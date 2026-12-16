@@ -1,0 +1,119 @@
+"""FastAPI Core Daemon application factory, SPA static serving, and CLI entrypoint."""
+
+from __future__ import annotations
+
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncIterator
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from .api.routes import create_router
+from .config import AppConfig
+from .db.database import Database
+from .db.repository import Repository
+from .system.autostart import AutostartManager
+from .worker.recovery import recover_interrupted_tasks
+from .worker.runner import EventHub, SerialWorker
+from .worker.scheduler import PollScheduler
+
+
+def resolve_frontend_dist() -> Path | None:
+    """Locate compiled MD3 frontend bundle (both dev checkout and PyInstaller frozen build)."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "frontend_dist")
+    candidates.append(Path(__file__).resolve().parents[2] / "frontend" / "dist")
+    for path in candidates:
+        if (path / "index.html").is_file():
+            return path
+    return None
+
+
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    start_background: bool = True,
+    frontend_dist: Path | None = None,
+) -> FastAPI:
+    cfg = config or AppConfig()
+    cfg.ensure_dirs()
+    db = Database(cfg.db_path)
+    repo = Repository(db)
+    events = EventHub()
+    worker = SerialWorker(cfg, repo, events)
+    scheduler = PollScheduler(cfg, repo, events)
+    autostart = AutostartManager()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        recovered = recover_interrupted_tasks(repo)
+        if recovered:
+            events.publish("worker.recovered", recovered)
+        if start_background:
+            worker.start()
+            scheduler.start()
+        try:
+            yield
+        finally:
+            scheduler.stop()
+            worker.stop()
+
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(create_router(cfg, repo, worker, scheduler, events, autostart=autostart))
+    app.state.config = cfg
+    app.state.repo = repo
+    app.state.worker = worker
+    app.state.scheduler = scheduler
+    app.state.events = events
+    app.state.autostart = autostart
+
+    dist_dir = frontend_dist if frontend_dist is not None else resolve_frontend_dist()
+    if dist_dir is not None and (dist_dir / "index.html").is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+        index_html = dist_dir / "index.html"
+
+        @app.get("/", include_in_schema=False)
+        def serve_root() -> FileResponse:
+            return FileResponse(index_html)
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith(("api/", "ws/")):
+                raise HTTPException(status_code=404, detail="Not Found")
+            candidate = dist_dir / full_path
+            if candidate.is_file() and dist_dir in candidate.resolve().parents:
+                return FileResponse(candidate)
+            return FileResponse(index_html)
+
+    return app
+
+
+def main() -> None:
+    cfg = AppConfig()
+    uvicorn.run(
+        create_app(cfg, start_background=True),
+        host=cfg.host,
+        port=cfg.port,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

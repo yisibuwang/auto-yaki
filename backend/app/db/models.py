@@ -1,0 +1,141 @@
+"""Domain models, enums, and API schemas."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any
+from pydantic import BaseModel, Field
+
+
+class NonokaStatus(StrEnum):
+    READY = "READY"
+    NOT_INSTALLED = "NOT_INSTALLED"
+    RUNTIME_INCOMPLETE = "RUNTIME_INCOMPLETE"
+    CONFLICT_DESKTOP_RUNNING = "CONFLICT_DESKTOP_RUNNING"
+
+
+class VideoStatus(StrEnum):
+    DISCOVERED = "DISCOVERED"
+    SKIPPED = "SKIPPED"
+    WAITING_COOLDOWN = "WAITING_COOLDOWN"
+    QUEUED_DOWNLOAD = "QUEUED_DOWNLOAD"
+    DOWNLOADING = "DOWNLOADING"
+    QUEUED_AI = "QUEUED_AI"
+    PROCESSING_AI = "PROCESSING_AI"
+    COLORING_ASS = "COLORING_ASS"
+    RENDERING = "RENDERING"
+    POST_PROCESSING = "POST_PROCESSING"
+    PENDING_REVIEW = "PENDING_REVIEW"
+    UPLOADING = "UPLOADING"
+    UPLOADED = "UPLOADED"
+    CLEANED = "CLEANED"
+    FAILED = "FAILED"
+
+
+class CleanupMode(StrEnum):
+    KEEP_FOREVER = "keep_forever"
+    MAX_SIZE_GB = "max_size_gb"
+    MAX_AGE_DAYS = "max_age_days"
+    HYBRID = "hybrid"
+
+
+class PublishMode(StrEnum):
+    PRIVATE = "private"
+    SCHEDULED = "scheduled"
+
+
+class CleanupPolicy(BaseModel):
+    mode: CleanupMode = CleanupMode.KEEP_FOREVER
+    max_size_gb: float = Field(default=100.0, gt=0)
+    target_watermark_ratio: float = Field(default=0.85, gt=0.1, le=0.99)
+    max_age_days: int = Field(default=7, ge=1)
+
+
+class VtuberCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    channel_id: str = Field(min_length=1, max_length=128)
+    channel_url: str = Field(min_length=1, max_length=512)
+    platform: str = Field(default="youtube", max_length=32)
+    primary_color: str = Field(default="#FF7EB6", pattern=r"^#[0-9A-Fa-f]{6}$")
+    secondary_color: str = Field(default="#E0E0E0", pattern=r"^#[0-9A-Fa-f]{6}$")
+    knowledge_subject: str = Field(default="")
+    badge_text: str = Field(default="AI熟肉", max_length=24)
+    bili_tid: int = Field(default=21)  # 日常/虚拟UP主分区可由用户按需修改
+    bili_tags: list[str] = Field(default_factory=lambda: ["VTuber", "AI熟肉"])
+    max_auto_duration_sec: int = Field(default=2700, ge=60)  # 默认 45 分钟
+    long_video_policy: str = Field(default="subtitle_only")  # subtitle_only | skip | full
+    allow_repost_confirmed: bool = Field(default=False)
+    keep_forever: bool = Field(default=False)
+    enabled: bool = Field(default=True)
+
+
+class VtuberUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    channel_url: str | None = Field(default=None, min_length=1, max_length=512)
+    primary_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    secondary_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    knowledge_subject: str | None = None
+    badge_text: str | None = Field(default=None, max_length=24)
+    bili_tid: int | None = None
+    bili_tags: list[str] | None = None
+    max_auto_duration_sec: int | None = Field(default=None, ge=60)
+    long_video_policy: str | None = None
+    allow_repost_confirmed: bool | None = None
+    keep_forever: bool | None = None
+    enabled: bool | None = None
+
+
+class VtuberRecord(VtuberCreate):
+    id: int
+    created_at: str
+    updated_at: str
+
+
+class VideoRecord(BaseModel):
+    id: int
+    platform: str
+    video_id: str
+    vtuber_id: int | None = None
+    title_orig: str = ""
+    title_zh: str = ""
+    desc_orig: str = ""
+    desc_zh: str = ""
+    source_url: str
+    published_at: str = ""
+    duration_sec: int = 0
+    live_status: str = ""
+    status: VideoStatus = VideoStatus.DISCOVERED
+    work_dir: str = ""
+    nonoka_video_id: str = ""
+    bvid: str = ""
+    keep_forever: bool = False
+    cooldown_until: str = ""
+    error_msg: str = ""
+    created_at: str
+    updated_at: str
+
+
+class TaskRunRecord(BaseModel):
+    id: int
+    video_row_id: int
+    stage: str
+    status: str
+    progress_pct: float = 0.0
+    nonoka_task_id: str = ""
+    started_at: str
+    finished_at: str = ""
+    log_path: str = ""
+    error_detail: str = ""
+
+
+class VoiceprintRecord(BaseModel):
+    id: int
+    vtuber_id: int
+    sample_path: str
+    model_version: str = "wespeaker-resnet34"
+    dim: int = 256
+    created_at: str
+
+
+class SettingsPayload(BaseModel):
+    values: dict[str, Any]

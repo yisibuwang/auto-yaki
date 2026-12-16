@@ -1,0 +1,448 @@
+"""Data access repository for vtubers, videos, task runs, and settings."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from .database import Database
+from .models import (
+    TaskRunRecord,
+    VideoRecord,
+    VideoStatus,
+    VoiceprintRecord,
+    VtuberCreate,
+    VtuberRecord,
+    VtuberUpdate,
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class Repository:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------
+    # VTubers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_vtuber(row: Any) -> VtuberRecord:
+        return VtuberRecord(
+            id=row["id"],
+            name=row["name"],
+            channel_id=row["channel_id"],
+            channel_url=row["channel_url"],
+            platform=row["platform"],
+            primary_color=row["primary_color"],
+            secondary_color=row["secondary_color"],
+            knowledge_subject=row["knowledge_subject"],
+            badge_text=row["badge_text"],
+            bili_tid=row["bili_tid"],
+            bili_tags=json.loads(row["bili_tags_json"] or "[]"),
+            max_auto_duration_sec=row["max_auto_duration_sec"],
+            long_video_policy=row["long_video_policy"],
+            allow_repost_confirmed=bool(row["allow_repost_confirmed"]),
+            keep_forever=bool(row["keep_forever"]),
+            enabled=bool(row["enabled"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_vtuber(self, data: VtuberCreate) -> VtuberRecord:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO vtubers (
+                    name, channel_id, channel_url, platform, primary_color, secondary_color,
+                    knowledge_subject, badge_text, bili_tid, bili_tags_json,
+                    max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
+                    keep_forever, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    data.name,
+                    data.channel_id,
+                    data.channel_url,
+                    data.platform,
+                    data.primary_color,
+                    data.secondary_color,
+                    data.knowledge_subject,
+                    data.badge_text,
+                    data.bili_tid,
+                    json.dumps(data.bili_tags, ensure_ascii=False),
+                    data.max_auto_duration_sec,
+                    data.long_video_policy,
+                    int(data.allow_repost_confirmed),
+                    int(data.keep_forever),
+                    int(data.enabled),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM vtubers WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_vtuber(row)
+
+    def list_vtubers(self, enabled_only: bool = False) -> list[VtuberRecord]:
+        sql = "SELECT * FROM vtubers"
+        params: tuple[Any, ...] = ()
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY id ASC"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_vtuber(r) for r in rows]
+
+    def get_vtuber(self, vtuber_id: int) -> VtuberRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM vtubers WHERE id = ?", (vtuber_id,)).fetchone()
+        return self._row_to_vtuber(row) if row else None
+
+    def update_vtuber(self, vtuber_id: int, patch: VtuberUpdate) -> VtuberRecord | None:
+        fields = patch.model_dump(exclude_none=True)
+        if not fields:
+            return self.get_vtuber(vtuber_id)
+        assignments: list[str] = []
+        values: list[Any] = []
+        for key, value in fields.items():
+            if key == "bili_tags":
+                assignments.append("bili_tags_json = ?")
+                values.append(json.dumps(value, ensure_ascii=False))
+            elif key in {"allow_repost_confirmed", "keep_forever", "enabled"}:
+                assignments.append(f"{key} = ?")
+                values.append(int(bool(value)))
+            else:
+                assignments.append(f"{key} = ?")
+                values.append(value)
+        assignments.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(vtuber_id)
+        with self.db.transaction() as conn:
+            conn.execute(f"UPDATE vtubers SET {', '.join(assignments)} WHERE id = ?", tuple(values))
+            row = conn.execute("SELECT * FROM vtubers WHERE id = ?", (vtuber_id,)).fetchone()
+        return self._row_to_vtuber(row) if row else None
+
+    def delete_vtuber(self, vtuber_id: int) -> bool:
+        with self.db.transaction() as conn:
+            cur = conn.execute("DELETE FROM vtubers WHERE id = ?", (vtuber_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Videos (platform + video_id deduplication)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_video(row: Any) -> VideoRecord:
+        return VideoRecord(
+            id=row["id"],
+            platform=row["platform"],
+            video_id=row["video_id"],
+            vtuber_id=row["vtuber_id"],
+            title_orig=row["title_orig"],
+            title_zh=row["title_zh"],
+            desc_orig=row["desc_orig"],
+            desc_zh=row["desc_zh"],
+            source_url=row["source_url"],
+            published_at=row["published_at"],
+            duration_sec=row["duration_sec"],
+            live_status=row["live_status"],
+            status=VideoStatus(row["status"]),
+            work_dir=row["work_dir"],
+            nonoka_video_id=row["nonoka_video_id"],
+            bvid=row["bvid"],
+            keep_forever=bool(row["keep_forever"]),
+            cooldown_until=row["cooldown_until"],
+            error_msg=row["error_msg"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_video_by_external_id(self, platform: str, video_id: str) -> VideoRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM videos WHERE platform = ? AND video_id = ?",
+                (platform, video_id),
+            ).fetchone()
+        return self._row_to_video(row) if row else None
+
+    def get_video(self, row_id: int) -> VideoRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (row_id,)).fetchone()
+        return self._row_to_video(row) if row else None
+
+    def upsert_discovered_video(
+        self,
+        *,
+        platform: str,
+        video_id: str,
+        source_url: str,
+        vtuber_id: int | None,
+        title_orig: str = "",
+        desc_orig: str = "",
+        published_at: str = "",
+        duration_sec: int = 0,
+        live_status: str = "",
+        status: VideoStatus = VideoStatus.DISCOVERED,
+        cooldown_until: str = "",
+        keep_forever: bool = False,
+        error_msg: str = "",
+    ) -> tuple[VideoRecord, bool]:
+        """Insert a video if not already tracked; returns (record, created)."""
+        existing = self.get_video_by_external_id(platform, video_id)
+        if existing is not None:
+            return existing, False
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO videos (
+                    platform, video_id, vtuber_id, title_orig, desc_orig, source_url,
+                    published_at, duration_sec, live_status, status, cooldown_until,
+                    keep_forever, error_msg, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    platform,
+                    video_id,
+                    vtuber_id,
+                    title_orig,
+                    desc_orig,
+                    source_url,
+                    published_at,
+                    duration_sec,
+                    live_status,
+                    status.value,
+                    cooldown_until,
+                    int(keep_forever),
+                    error_msg,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._row_to_video(row), True
+
+    def list_videos(self, status: VideoStatus | None = None, limit: int = 100) -> list[VideoRecord]:
+        sql = "SELECT * FROM videos"
+        params: list[Any] = []
+        if status is not None:
+            sql += " WHERE status = ?"
+            params.append(status.value)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self.db.read() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_video(r) for r in rows]
+
+    def next_queued_video(self, statuses: tuple[VideoStatus, ...]) -> VideoRecord | None:
+        placeholders = ",".join("?" for _ in statuses)
+        with self.db.read() as conn:
+            row = conn.execute(
+                f"SELECT * FROM videos WHERE status IN ({placeholders}) ORDER BY id ASC LIMIT 1",
+                tuple(s.value for s in statuses),
+            ).fetchone()
+        return self._row_to_video(row) if row else None
+
+    def promote_ready_cooldowns(self, now_iso: str | None = None) -> int:
+        now = now_iso or utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE videos
+                SET status = ?, updated_at = ?
+                WHERE status = ? AND cooldown_until != '' AND cooldown_until <= ?
+                """,
+                (VideoStatus.QUEUED_DOWNLOAD.value, now, VideoStatus.WAITING_COOLDOWN.value, now),
+            )
+            return cur.rowcount
+
+    def update_video(self, row_id: int, **fields: Any) -> VideoRecord | None:
+        if not fields:
+            return self.get_video(row_id)
+        allowed = {
+            "title_orig",
+            "title_zh",
+            "desc_orig",
+            "desc_zh",
+            "duration_sec",
+            "live_status",
+            "status",
+            "work_dir",
+            "nonoka_video_id",
+            "bvid",
+            "keep_forever",
+            "cooldown_until",
+            "error_msg",
+        }
+        assignments: list[str] = []
+        values: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"Unsupported video field: {key}")
+            if key == "status" and isinstance(value, VideoStatus):
+                value = value.value
+            elif key == "keep_forever":
+                value = int(bool(value))
+            assignments.append(f"{key} = ?")
+            values.append(value)
+        assignments.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(row_id)
+        with self.db.transaction() as conn:
+            conn.execute(f"UPDATE videos SET {', '.join(assignments)} WHERE id = ?", tuple(values))
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (row_id,)).fetchone()
+        return self._row_to_video(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Task Runs
+    # ------------------------------------------------------------------
+    def create_task_run(self, video_row_id: int, stage: str, log_path: str = "") -> TaskRunRecord:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO task_runs (video_row_id, stage, status, progress_pct, started_at, log_path)
+                VALUES (?, ?, 'running', 0.0, ?, ?)
+                """,
+                (video_row_id, stage, now, log_path),
+            )
+            row = conn.execute("SELECT * FROM task_runs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return TaskRunRecord(**dict(row))
+
+    def finish_task_run(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        progress_pct: float = 100.0,
+        nonoka_task_id: str | None = None,
+        error_detail: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            if nonoka_task_id is not None:
+                conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = ?, progress_pct = ?, nonoka_task_id = ?, finished_at = ?, error_detail = ?
+                    WHERE id = ?
+                    """,
+                    (status, progress_pct, nonoka_task_id, now, error_detail, run_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = ?, progress_pct = ?, finished_at = ?, error_detail = ?
+                    WHERE id = ?
+                    """,
+                    (status, progress_pct, now, error_detail, run_id),
+                )
+
+    def list_task_runs(self, video_row_id: int) -> list[TaskRunRecord]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_runs WHERE video_row_id = ? ORDER BY id DESC",
+                (video_row_id,),
+            ).fetchall()
+        return [TaskRunRecord(**dict(r)) for r in rows]
+
+    # ------------------------------------------------------------------
+    # App Settings (Key-Value JSON)
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        return json.loads(row["value_json"])
+
+    def set_setting(self, key: str, value: Any) -> None:
+        now = utc_now_iso()
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (key, encoded, now),
+            )
+
+    def get_all_settings(self) -> dict[str, Any]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT key, value_json FROM app_settings ORDER BY key ASC").fetchall()
+        return {r["key"]: json.loads(r["value_json"]) for r in rows}
+
+    # ------------------------------------------------------------------
+    # Voiceprints (256-dim WeSpeaker ResNet34 float32 BLOBs)
+    # ------------------------------------------------------------------
+    def create_voiceprint(
+        self,
+        *,
+        vtuber_id: int,
+        sample_path: str,
+        embedding_blob: bytes,
+        model_version: str = "wespeaker-resnet34",
+    ) -> VoiceprintRecord:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO voiceprints (vtuber_id, sample_path, embedding_blob, model_version, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (vtuber_id, sample_path, embedding_blob, model_version, now),
+            )
+            row = conn.execute("SELECT * FROM voiceprints WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return VoiceprintRecord(
+            id=row["id"],
+            vtuber_id=row["vtuber_id"],
+            sample_path=row["sample_path"],
+            model_version=row["model_version"],
+            dim=len(row["embedding_blob"]) // 4,
+            created_at=row["created_at"],
+        )
+
+    def list_voiceprints(self, vtuber_id: int | None = None) -> list[VoiceprintRecord]:
+        sql = "SELECT id, vtuber_id, sample_path, length(embedding_blob) AS blob_len, model_version, created_at FROM voiceprints"
+        params: tuple[Any, ...] = ()
+        if vtuber_id is not None:
+            sql += " WHERE vtuber_id = ?"
+            params = (vtuber_id,)
+        sql += " ORDER BY id DESC"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            VoiceprintRecord(
+                id=r["id"],
+                vtuber_id=r["vtuber_id"],
+                sample_path=r["sample_path"],
+                model_version=r["model_version"],
+                dim=int(r["blob_len"] or 0) // 4,
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def delete_voiceprint(self, voiceprint_id: int) -> bool:
+        with self.db.transaction() as conn:
+            cur = conn.execute("DELETE FROM voiceprints WHERE id = ?", (voiceprint_id,))
+            return cur.rowcount > 0
+
+    def load_voiceprint_rows(self) -> list[dict[str, Any]]:
+        """Load voiceprint BLOBs joined with VTuber names & primary colors."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT vp.vtuber_id, v.name AS vtuber_name, v.primary_color, vp.embedding_blob
+                FROM voiceprints vp
+                JOIN vtubers v ON v.id = vp.vtuber_id
+                ORDER BY vp.id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
