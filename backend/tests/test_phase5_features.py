@@ -594,3 +594,91 @@ def test_enqueue_single_video_url_validation_auto_match_dedup_and_requeue(
     assert requeued.json()["video"]["error_msg"] == ""
 
 
+def test_github_update_checker_and_downloader_cookies_ffmpeg_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.pipeline.downloader import DownloadConfig, YouTubeDownloader
+    from app.system.updater import check_github_update, is_newer_version, parse_version_tuple
+
+    # 1) Version normalization & comparison
+    assert parse_version_tuple("V1.0") == (1,)
+    assert parse_version_tuple("v1.0.0") == (1,)
+    assert is_newer_version("v1.0.0", "V1.0") is False
+    assert is_newer_version("V1.1", "V1.0") is True
+    assert is_newer_version("v1.0.1", "V1.0") is True
+    assert is_newer_version("v0.9.9", "V1.0") is False
+
+    # 2) Mock GitHub API responses (update available & 404 up-to-date)
+    class _Resp:
+        def __init__(self, status_code: int, payload: dict[str, Any] | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    state = {"mode": "update"}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_Client":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def get(self, url: str) -> _Resp:
+            if state["mode"] == "404":
+                return _Resp(404)
+            return _Resp(
+                200,
+                {
+                    "tag_name": "v1.2.0",
+                    "name": "Auto-Yaki V1.2",
+                    "body": "- 新增多项改进",
+                    "html_url": "https://github.com/yisibuwang/auto-yaki/releases/tag/v1.2.0",
+                    "published_at": "2026-12-20T00:00:00Z",
+                },
+            )
+
+    monkeypatch.setattr(httpx, "Client", _Client)
+
+    r_upd = check_github_update(current_version="V1.0")
+    assert r_upd["status"] == "update_available"
+    assert r_upd["has_update"] is True
+    assert r_upd["latest_version"] == "v1.2.0"
+
+    state["mode"] = "404"
+    r_404 = check_github_update(current_version="V1.0")
+    assert r_404["status"] == "up_to_date"
+    assert r_404["has_update"] is False
+
+    # Endpoint wiring check
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    api_resp = client.get("/api/system/check-update")
+    assert api_resp.status_code == 200
+    assert api_resp.json()["current_version"] == "V1.0"
+
+    # 3) Verify downloader bugfix: standalone cookies & managed ffmpeg_bin pass flags even without PO token
+    fake_cookies = tmp_path / "youtube_cookies.txt"
+    fake_cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    fake_ffmpeg = tmp_path / "tools" / "ffmpeg" / "ffmpeg.exe"
+    fake_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    fake_ffmpeg.write_bytes(b"stub")
+    dl = YouTubeDownloader(
+        DownloadConfig(
+            cookies_file=str(fake_cookies),
+            ffmpeg_bin=str(fake_ffmpeg),
+        )
+    )
+    cmd, _, used_four_gates = dl.build_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ", tmp_path / "work")
+    assert used_four_gates is False
+    assert "--cookies" in cmd and cmd[cmd.index("--cookies") + 1] == str(fake_cookies)
+    assert "--ffmpeg-location" in cmd and cmd[cmd.index("--ffmpeg-location") + 1] == str(fake_ffmpeg.parent)
+
+
+

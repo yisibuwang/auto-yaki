@@ -94,16 +94,21 @@ def _stream_download(
 
 def _extract_selected_from_zip(zip_path: Path, target_dir: Path, wanted_names: set[str] | None = None) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = target_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         if wanted_names is None:
-            zf.extractall(target_dir)
+            for member in zf.infolist():
+                dest = (resolved_root / member.filename).resolve()
+                if resolved_root != dest and resolved_root not in dest.parents:
+                    raise RuntimeError(f"Unsafe zip entry blocked: {member.filename}")
+            zf.extractall(resolved_root)
             return
         for member in zf.infolist():
             if member.is_dir():
                 continue
             base = Path(member.filename).name.lower()
             if base in wanted_names:
-                out_path = target_dir / Path(member.filename).name
+                out_path = resolved_root / Path(member.filename).name
                 with zf.open(member, "r") as src, open(out_path, "wb") as dst:
                     shutil.copyfileobj(src, dst)
 
@@ -118,7 +123,7 @@ def install_tool(
     """Download and install an official Windows x64 tool into `data/tools/<tool_id>/`."""
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(60.0, read=600.0),
-        "headers": {"User-Agent": "Auto-Yaki/0.1.0"},
+        "headers": {"User-Agent": "Auto-Yaki/1.0.0"},
     }
     if proxy:
         client_kwargs["proxy"] = proxy

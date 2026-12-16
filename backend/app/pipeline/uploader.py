@@ -32,7 +32,7 @@ class UploadRequest(BaseModel):
     @classmethod
     def _validate_source_url(cls, value: str) -> str:
         if not value.startswith(("http://", "https://")):
-            raise ValueError("source_url must be a valid HTTP(S) URL for repost compliance")
+            raise ValueError("B 站强制转载投稿需要有效的 http(s) 原视频链接（本地测试视频请在导入时填写模拟链接）")
         return value
 
 

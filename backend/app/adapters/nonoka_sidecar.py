@@ -97,6 +97,7 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
             self._proc = proc
             self._base_url = f"http://{host}:{port}"
             self._token = token
+            self._start_pipe_drains(proc)
             self._client = httpx.Client(
                 base_url=self._base_url,
                 headers={"Authorization": f"Bearer {self._token}"},
@@ -104,6 +105,27 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                 trust_env=False,
             )
             return self.get_capabilities()
+
+    @staticmethod
+    def _start_pipe_drains(proc: subprocess.Popen[str]) -> None:
+        """Continuously drain stdout/stderr after handshake so long AI tasks never deadlock OS pipes."""
+        def _drain(stream: Any) -> None:
+            if stream is None:
+                return
+            try:
+                for _ in stream:
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if stream is not None:
+                threading.Thread(
+                    target=_drain,
+                    args=(stream,),
+                    name=f"nonoka-sidecar-drain-{name}",
+                    daemon=True,
+                ).start()
 
     def _read_handshake(self, proc: subprocess.Popen[str]) -> str:
         assert proc.stdout is not None

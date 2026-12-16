@@ -18,6 +18,7 @@ _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 
 class DownloadConfig(BaseModel):
     yt_dlp_bin: str = "yt-dlp"
+    ffmpeg_bin: str = ""
     proxy: str = ""
     cookies_file: str = ""
     pot_server_home: str = ""
@@ -75,12 +76,20 @@ class YouTubeDownloader:
         ]
         if self.config.proxy:
             cmd.extend(["--proxy", self.config.proxy])
+        if self.config.ffmpeg_bin and Path(self.config.ffmpeg_bin).is_file():
+            cmd.extend(["--ffmpeg-location", str(Path(self.config.ffmpeg_bin).parent)])
 
         env = dict(os.environ)
+        has_cookies = bool(self.config.cookies_file and Path(self.config.cookies_file).is_file())
         four_gates_ready, node_exec = self._has_four_gates()
-        if four_gates_ready:
+
+        # Always apply configured YouTube cookies and Node.js runtime even without bgutil PO token
+        if has_cookies:
             cmd.extend(["--cookies", self.config.cookies_file])
+        if node_exec and Path(node_exec).is_file():
             cmd.extend(["--js-runtimes", f"node:{node_exec}"])
+
+        if four_gates_ready:
             cmd.extend(["--remote-components", "ejs:github"])
             cmd.extend(
                 [

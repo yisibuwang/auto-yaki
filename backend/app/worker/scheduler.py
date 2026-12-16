@@ -53,10 +53,15 @@ class PollScheduler:
         yt_dlp_bin = resolve_tool_executable(
             "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
         ) or "yt-dlp"
+        in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
+        cookies_file = str(dl_cfg.get("cookies_file") or "")
+        if not cookies_file and in_app_cookies.is_file():
+            cookies_file = str(in_app_cookies)
         monitor = YouTubeMonitor(
             self.repo,
             yt_dlp_bin=yt_dlp_bin,
             proxy=proxy,
+            cookies_file=cookies_file,
             cooldown_minutes=self.config.post_stream_cooldown_minutes,
         )
         summary = monitor.poll_all()

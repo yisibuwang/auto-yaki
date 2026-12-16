@@ -251,11 +251,16 @@ class SerialWorker:
         yt_dlp_bin = resolve_tool_executable(
             "yt-dlp", self.config.tools_dir, str(dl_cfg_raw.get("yt_dlp_bin") or "")
         ) or "yt-dlp"
+        render_raw = self.repo.get_setting("render", {}) or {}
+        ffmpeg_bin = resolve_tool_executable(
+            "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+        )
         node_bin = resolve_tool_executable(
             "node", self.config.tools_dir, str(dl_cfg_raw.get("node_bin") or "")
         )
         dl_cfg = DownloadConfig(
             yt_dlp_bin=yt_dlp_bin,
+            ffmpeg_bin=ffmpeg_bin,
             proxy=str(self.repo.get_setting("proxy", "") or ""),
             cookies_file=cookies_file,
             pot_server_home=str(dl_cfg_raw.get("pot_server_home") or ""),

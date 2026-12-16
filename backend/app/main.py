@@ -65,7 +65,7 @@ def create_app(
             scheduler.stop()
             worker.stop()
 
-    app = FastAPI(title="Auto-Yaki Core Daemon", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.0.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -93,12 +93,14 @@ def create_app(
         def serve_root() -> FileResponse:
             return FileResponse(index_html)
 
+        resolved_dist = dist_dir.resolve()
+
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str) -> FileResponse:
             if full_path.startswith(("api/", "ws/")):
                 raise HTTPException(status_code=404, detail="Not Found")
-            candidate = dist_dir / full_path
-            if candidate.is_file() and dist_dir in candidate.resolve().parents:
+            candidate = (resolved_dist / full_path).resolve()
+            if candidate.is_file() and resolved_dist in candidate.parents:
                 return FileResponse(candidate)
             return FileResponse(index_html)
 

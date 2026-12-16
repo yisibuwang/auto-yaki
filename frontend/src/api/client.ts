@@ -10,6 +10,7 @@ import type {
   StorageSummary,
   SystemStatus,
   ToolCatalogItem,
+  UpdateCheckResult,
   VideoRecord,
   VideoStatus,
   VoiceprintRecord,
@@ -36,6 +37,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
+  checkUpdate: () => req<UpdateCheckResult>("/api/system/check-update"),
 
   listVtubers: () => req<Vtuber[]>("/api/vtubers"),
   createVtuber: (payload: Omit<Vtuber, "id" | "created_at" | "updated_at">) =>

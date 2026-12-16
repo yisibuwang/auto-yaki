@@ -81,7 +81,7 @@ export const DashboardPage: React.FC<Props> = ({
           style={{ ["--stagger" as string]: 1 }}
         >
           <div className="md-row-between">
-            <p className="md-card-subtitle">串行处理队列（1/1）</p>
+            <p className="md-card-subtitle">串行处理队列（单并发）</p>
             <button
               className="md-btn text sm"
               style={{ height: 26, padding: "0 8px" }}

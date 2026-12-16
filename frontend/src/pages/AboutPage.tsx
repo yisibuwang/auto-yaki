@@ -1,13 +1,16 @@
 import React, { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { SystemStatus, Vtuber } from "../api/types";
+import type { SystemStatus, UpdateCheckResult, Vtuber } from "../api/types";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
 
 interface Props {
   system: SystemStatus | null;
   vtubers: Vtuber[];
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => Promise<void>;
   onRefreshSystem: () => Promise<void>;
   onGoQueue: () => void;
   onToast: (msg: string) => void;
@@ -82,6 +85,9 @@ const UNLOCK_TAPS = 10;
 export const AboutPage: React.FC<Props> = ({
   system,
   vtubers,
+  updateInfo,
+  checkingUpdate,
+  onCheckUpdate,
   onRefreshSystem,
   onGoQueue,
   onToast,
@@ -190,12 +196,85 @@ export const AboutPage: React.FC<Props> = ({
           </div>
         </div>
 
-        {developerMode && (
-          <button type="button" className="md-btn outlined sm" onClick={handleDisableDeveloperMode}>
-            退出开发者模式
+        <div className="md-row" style={{ flexWrap: "wrap", gap: 8 }}>
+          <button
+            type="button"
+            className="md-btn filled sm"
+            disabled={checkingUpdate}
+            onClick={onCheckUpdate}
+          >
+            <Icon name="refresh" size={16} className={checkingUpdate ? "md-spin" : undefined} />
+            {checkingUpdate ? "检查中..." : "检查更新"}
           </button>
-        )}
+          <a
+            href="https://github.com/yisibuwang/auto-yaki"
+            target="_blank"
+            rel="noreferrer"
+            className="md-btn tonal sm"
+            style={{ textDecoration: "none" }}
+          >
+            GitHub 仓库 <Icon name="open" size={14} />
+          </a>
+          {developerMode && (
+            <button type="button" className="md-btn outlined sm" onClick={handleDisableDeveloperMode}>
+              退出开发者模式
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Update Check Result Banner */}
+      {updateInfo && (
+        <div
+          className="md-card outlined md-card-reveal"
+          style={{
+            borderColor: updateInfo.has_update
+              ? "var(--md-sys-color-primary)"
+              : updateInfo.status === "error"
+                ? "var(--md-sys-color-warning)"
+                : "var(--md-sys-color-outline-variant)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+            <div className="md-row" style={{ gap: 10 }}>
+              <span
+                className={`md-status-pill ${
+                  updateInfo.has_update ? "primary" : updateInfo.status === "error" ? "warning" : "success"
+                }`}
+              >
+                {updateInfo.has_update
+                  ? `新版本 ${updateInfo.latest_version}`
+                  : updateInfo.status === "error"
+                    ? "检查失败"
+                    : "已是最新"}
+              </span>
+              <span style={{ fontSize: 13.5 }}>{updateInfo.message}</span>
+            </div>
+            {updateInfo.has_update && (
+              <a
+                href={updateInfo.release_url}
+                target="_blank"
+                rel="noreferrer"
+                className="md-btn filled sm"
+                style={{ textDecoration: "none" }}
+              >
+                前往 GitHub 下载 <Icon name="open" size={14} />
+              </a>
+            )}
+          </div>
+          {updateInfo.has_update && updateInfo.release_notes && (
+            <pre
+              className="md-log-box"
+              style={{ margin: 0, whiteSpace: "pre-wrap", maxHeight: 160, fontFamily: "inherit" }}
+            >
+              {updateInfo.release_notes}
+            </pre>
+          )}
+        </div>
+      )}
 
       {/* Developer Mode Panel (visible once unlocked via 10 consecutive taps on the icon) */}
       {developerMode && (

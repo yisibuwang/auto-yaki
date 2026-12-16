@@ -298,11 +298,13 @@ class YouTubeMonitor:
         *,
         yt_dlp_bin: str = "yt-dlp",
         proxy: str = "",
+        cookies_file: str = "",
         cooldown_minutes: int = 20,
     ) -> None:
         self.repo = repo
         self.yt_dlp_bin = yt_dlp_bin
         self.proxy = proxy
+        self.cookies_file = cookies_file
         self.cooldown_minutes = cooldown_minutes
 
     def fetch_rss_candidates(self, channel_id: str, timeout: float = 15.0) -> list[DiscoveredVideo]:
@@ -320,6 +322,8 @@ class YouTubeMonitor:
         cmd = [self.yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
         if self.proxy:
             cmd.extend(["--proxy", self.proxy])
+        if self.cookies_file:
+            cmd.extend(["--cookies", self.cookies_file])
         cmd.append(video_url)
         completed = subprocess.run(
             cmd,
@@ -408,5 +412,8 @@ class YouTubeMonitor:
         for vtuber in self.repo.list_vtubers(enabled_only=True):
             if vtuber.platform != "youtube":
                 continue
-            summary[vtuber.name] = self.poll_vtuber(vtuber, probe_metadata=probe_metadata)
+            try:
+                summary[vtuber.name] = self.poll_vtuber(vtuber, probe_metadata=probe_metadata)
+            except Exception:  # noqa: BLE001 - isolate single-channel network/RSS failures
+                summary[vtuber.name] = []
         return summary

@@ -1,4 +1,8 @@
-# Build standalone Windows package for Auto-Yaki (strictly decoupled from Nonoka Sub X)
+# Build standalone Windows package for Auto-Yaki (strictly decoupled from Nonoka Sub X & FineSub)
+param(
+    [switch]$Release,
+    [string]$Version = "V1.0"
+)
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -21,7 +25,7 @@ $UserDataDir = Join-Path $OutDir "AutoYaki\data"
 $DataBackup = Join-Path $Root "build\data_backup_tmp"
 
 if (Test-Path $UserDataDir) {
-    Write-Host "==> Preserving existing portable user data..." -ForegroundColor DarkCyan
+    Write-Host "==> Preserving existing local portable user data..." -ForegroundColor DarkCyan
     if (Test-Path $DataBackup) { Remove-Item -Recurse -Force $DataBackup }
     Move-Item -Path $UserDataDir -Destination $DataBackup
 }
@@ -67,15 +71,41 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
 
-if (Test-Path $DataBackup) {
-    Move-Item -Path $DataBackup -Destination $UserDataDir
-}
-
-Write-Host "==> 3. Verifying zero Nonoka Sub X code bundled..." -ForegroundColor Cyan
+Write-Host "==> 3. Verifying zero Nonoka Sub X / FineSub code bundled..." -ForegroundColor Cyan
 $Leaked = Get-ChildItem -Path (Join-Path $OutDir "AutoYaki") -Recurse -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match "nonoka_x|finesub" }
 if ($Leaked) {
-    throw "Packaging guard failed: found Nonoka Sub X artifacts inside dist/AutoYaki!"
+    throw "Packaging guard failed: found upstream AI engine artifacts inside dist/AutoYaki!"
+}
+
+if ($Release) {
+    Write-Host "==> 4. Exporting clean zero-user-data Release archive..." -ForegroundColor Cyan
+    $ReleaseDir = Join-Path $Root "release"
+    $StageRoot = Join-Path $Root "build\release_stage"
+    $StageApp = Join-Path $StageRoot "AutoYaki"
+    $ZipPath = Join-Path $ReleaseDir "AutoYaki-$Version-win64.zip"
+
+    New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+    if (Test-Path $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
+    Copy-Item -Path (Join-Path $OutDir "AutoYaki") -Destination $StageApp -Recurse
+
+    # Guarantee zero private user data, cookies, logs, or databases exist in the release zip
+    $StageData = Join-Path $StageApp "data"
+    if (Test-Path $StageData) { Remove-Item -Recurse -Force $StageData }
+    $BadFiles = Get-ChildItem -Path $StageApp -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "(\.db$|\.log$|cookies|nonoka_x|finesub)" }
+    if ($BadFiles) {
+        throw "Release privacy guard failed: found disallowed files: $($BadFiles.FullName -join ', ')"
+    }
+
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    Compress-Archive -Path $StageApp -DestinationPath $ZipPath -CompressionLevel Optimal
+    Remove-Item -Recurse -Force $StageRoot
+    Write-Host "==> Clean Release archive ready: $ZipPath" -ForegroundColor Green
+}
+
+if (Test-Path $DataBackup) {
+    Move-Item -Path $DataBackup -Destination $UserDataDir
 }
 
 Write-Host "==> Build complete: $OutDir\AutoYaki\AutoYaki.exe" -ForegroundColor Green

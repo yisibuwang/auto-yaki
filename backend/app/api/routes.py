@@ -60,6 +60,7 @@ from ..pipeline.voiceprint import (
 from ..system.autostart import AutostartManager
 from ..system.file_dialog import pick_local_file
 from ..system.process import hidden_subprocess_kwargs
+from ..system.updater import APP_VERSION, check_github_update
 from ..worker.runner import EventHub, SerialWorker
 from ..worker.scheduler import PollScheduler
 
@@ -225,7 +226,7 @@ def create_router(
         cleanup_policy = CleanupPolicy(**cleanup_raw) if isinstance(cleanup_raw, dict) else CleanupPolicy()
 
         return {
-            "app_version": "V1.0",
+            "app_version": APP_VERSION,
             "developer_mode": bool(repo.get_setting("developer_mode", False)),
             "engine_backend": engine_backend,
             "nonoka": active_det.model_dump(),
@@ -249,6 +250,11 @@ def create_router(
             "cleanup_policy": cleanup_policy.model_dump(),
             "data_dir": str(config.data_dir),
         }
+
+    @router.get("/api/system/check-update")
+    def check_update() -> dict[str, Any]:
+        proxy = str(repo.get_setting("proxy", "") or "")
+        return check_github_update(current_version=APP_VERSION, proxy=proxy)
 
     @router.get("/api/system/nonoka-settings")
     def get_nonoka_settings() -> dict[str, Any]:
@@ -757,17 +763,6 @@ def create_router(
         effective_tid = payload.tid if payload.tid is not None else (vtuber.bili_tid if vtuber else (tpl.bili_tid if tpl else 21))
         effective_tags = payload.tags if payload.tags is not None else (vtuber.bili_tags if vtuber else (tpl.bili_tags if tpl else ["VTuber", "AI熟肉"]))
 
-        req = UploadRequest(
-            video_path=candidate_mp4,
-            cover_path=cover_path if cover_path.is_file() else None,
-            title=title[:80],
-            desc=desc[:2000],
-            source_url=video.source_url,
-            tid=effective_tid,
-            tags=effective_tags,
-            publish_mode=payload.publish_mode,
-            delay_hours=payload.delay_hours,
-        )
         biliup_bin = resolve_tool_executable(
             "biliup", config.tools_dir, str((repo.get_setting("upload", {}) or {}).get("biliup_bin") or "")
         ) or "biliup"
@@ -775,13 +770,29 @@ def create_router(
             biliup_bin=biliup_bin,
             cookies_path=config.cookies_dir / "biliup_cookies.json",
         )
+        prev_status = video.status
         try:
+            req = UploadRequest(
+                video_path=candidate_mp4,
+                cover_path=cover_path if cover_path.is_file() else None,
+                title=title[:80],
+                desc=desc[:2000],
+                source_url=video.source_url,
+                tid=effective_tid,
+                tags=effective_tags,
+                publish_mode=payload.publish_mode,
+                delay_hours=payload.delay_hours,
+            )
+            if not payload.dry_run:
+                repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
             result = uploader.upload(req, dry_run=payload.dry_run)
         except Exception as exc:  # noqa: BLE001
+            if not payload.dry_run:
+                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if not payload.dry_run:
-            repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid)
+            repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid, error_msg="")
             DiskCleaner(repo, config.videos_dir).run_policy()
         return result.model_dump()
 

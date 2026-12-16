@@ -151,6 +151,18 @@ export interface NonokaCapabilities {
   settings: Record<string, unknown>;
 }
 
+export interface UpdateCheckResult {
+  status: "up_to_date" | "update_available" | "error";
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  message: string;
+}
+
 export interface SystemStatus {
   app_version?: string;
   developer_mode?: boolean;

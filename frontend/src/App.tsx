@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, connectEventStream } from "./api/client";
-import type { LiveEvent, SystemStatus, VideoRecord, Vtuber } from "./api/types";
+import type { LiveEvent, SystemStatus, UpdateCheckResult, VideoRecord, Vtuber } from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
 import { NonokaStatusPill } from "./components/StatusPill";
 import { AboutPage } from "./pages/AboutPage";
@@ -51,12 +51,41 @@ export const App: React.FC = () => {
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [reviewVideoId, setReviewVideoId] = useState<number | null>(null);
   const [openQueueUrlForm, setOpenQueueUrlForm] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [toast, setToast] = useState<string>("");
   const [polling, setPolling] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await api.checkUpdate();
+        setUpdateInfo(res);
+        if (res.has_update) {
+          setUpdateBannerDismissed(false);
+          if (!silent) showToast(`发现新版本 ${res.latest_version}，可前往 GitHub 下载`);
+        } else if (!silent) {
+          showToast(res.message);
+        }
+      } catch (err) {
+        if (!silent) showToast(`检查更新失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Automatically check GitHub Releases once on every app startup
+  useEffect(() => {
+    handleCheckUpdate(true);
+  }, [handleCheckUpdate]);
 
   useEffect(() => {
     if (!toast) return;
@@ -169,6 +198,9 @@ export const App: React.FC = () => {
                 {drawerOpen && item.id === "review" && pendingReviewCount > 0 && (
                   <span className="md-nav-badge tabular-nums">{pendingReviewCount}</span>
                 )}
+                {drawerOpen && item.id === "about" && updateInfo?.has_update && (
+                  <span className="md-nav-badge">NEW</span>
+                )}
               </button>
             );
           })}
@@ -203,6 +235,48 @@ export const App: React.FC = () => {
         </header>
 
         <main className="md-page-scroll">
+          {/* Auto-Detected GitHub Release Update Banner */}
+          {updateInfo?.has_update && !updateBannerDismissed && (
+            <div style={{ maxWidth: 1360, margin: "0 auto 14px" }}>
+              <div
+                className="md-banner"
+                style={{
+                  background: "var(--md-sys-color-primary-container)",
+                  color: "var(--md-sys-color-on-primary-container)",
+                }}
+              >
+                <div className="md-row">
+                  <Icon name="info" size={20} />
+                  <div>
+                    <strong>发现新版本 {updateInfo.latest_version}</strong>
+                    <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.9 }}>
+                      （当前 {updateInfo.current_version}）{updateInfo.release_name ? `· ${updateInfo.release_name}` : ""}
+                    </span>
+                  </div>
+                </div>
+                <div className="md-row" style={{ gap: 8 }}>
+                  <a
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="md-btn filled sm"
+                    style={{ textDecoration: "none" }}
+                  >
+                    前往下载 <Icon name="open" size={14} />
+                  </a>
+                  <button
+                    type="button"
+                    className="md-icon-btn"
+                    title="暂不提醒"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                  >
+                    <Icon name="close" size={16} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Global Decoupled Nonoka Sub X Gatekeeper Banner */}
           {system && !system.can_run_ai && (
             <div style={{ maxWidth: 1360, margin: "0 auto 18px" }}>
@@ -321,6 +395,9 @@ export const App: React.FC = () => {
               <AboutPage
                 system={system}
                 vtubers={vtubers}
+                updateInfo={updateInfo}
+                checkingUpdate={checkingUpdate}
+                onCheckUpdate={() => handleCheckUpdate(false)}
                 onRefreshSystem={refreshAll}
                 onGoQueue={() => setTab("queue")}
                 onToast={showToast}
