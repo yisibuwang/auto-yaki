@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "auto-yaki-backend"
 version = "1.0.0"
+license = { text = "GPL-3.0-only" }
 description = "Auto-Yaki VTB auto-subtitling and Bilibili upload daemon (decoupled from external Nonoka Sub X)"
 requires-python = ">=3.12"
 dependencies = [
