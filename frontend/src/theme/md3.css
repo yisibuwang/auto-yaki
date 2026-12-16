@@ -316,8 +316,15 @@ body,
 .md-nav-items {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.md-nav-items::-webkit-scrollbar {
+  display: none;
 }
 
 .md-nav-item {

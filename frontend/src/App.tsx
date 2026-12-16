@@ -3,22 +3,34 @@ import { api, connectEventStream } from "./api/client";
 import type { LiveEvent, SystemStatus, VideoRecord, Vtuber } from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
 import { NonokaStatusPill } from "./components/StatusPill";
+import { BilibiliPage } from "./pages/BilibiliPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { EnvironmentPage } from "./pages/EnvironmentPage";
 import { QueuePage } from "./pages/QueuePage";
 import { ReviewPage } from "./pages/ReviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StoragePage } from "./pages/StoragePage";
 import { VtubersPage } from "./pages/VtubersPage";
 
-type TabId = "dashboard" | "vtubers" | "queue" | "review" | "storage" | "settings";
+type TabId =
+  | "dashboard"
+  | "vtubers"
+  | "queue"
+  | "review"
+  | "bilibili"
+  | "storage"
+  | "environment"
+  | "settings";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: IconName }> = [
   { id: "dashboard", label: "仪表盘", icon: "dashboard" },
   { id: "vtubers", label: "VTB 档案", icon: "groups" },
   { id: "queue", label: "任务队列", icon: "queue" },
-  { id: "review", label: "审片投稿", icon: "review" },
+  { id: "review", label: "审片台", icon: "review" },
+  { id: "bilibili", label: "B 站投稿", icon: "tv" },
   { id: "storage", label: "存储清理", icon: "storage" },
-  { id: "settings", label: "环境设置", icon: "settings" },
+  { id: "environment", label: "环境配置", icon: "build" },
+  { id: "settings", label: "模型设置", icon: "settings" },
 ];
 
 export const App: React.FC = () => {
@@ -176,7 +188,7 @@ export const App: React.FC = () => {
               <NonokaStatusPill
                 status={system.nonoka.status}
                 backend={system.engine_backend || "nonoka"}
-                onClick={() => setTab("settings")}
+                onClick={() => setTab("environment")}
               />
             )}
             <button className="md-btn tonal sm" disabled={polling} onClick={handlePollNow}>
@@ -211,8 +223,8 @@ export const App: React.FC = () => {
                     <div style={{ fontSize: 13, opacity: 0.92 }}>{system.nonoka.message}</div>
                   </div>
                 </div>
-                <button className="md-btn filled sm" onClick={() => setTab("settings")}>
-                  前往配置 / 下载引导
+                <button className="md-btn filled sm" onClick={() => setTab("environment")}>
+                  前往环境配置 / 下载引导
                 </button>
               </div>
             </div>
@@ -257,7 +269,22 @@ export const App: React.FC = () => {
                 system={system}
                 selectedVideoId={reviewVideoId}
                 onSelectVideo={setReviewVideoId}
+                onGoBilibili={() => setTab("bilibili")}
                 onRefresh={refreshAll}
+                onToast={showToast}
+              />
+            )}
+
+            {tab === "bilibili" && (
+              <BilibiliPage
+                system={system}
+                videos={videos}
+                onRefreshSystem={refreshAll}
+                onOpenReview={(id) => {
+                  setReviewVideoId(id);
+                  setTab("review");
+                }}
+                onGoEnvironment={() => setTab("environment")}
                 onToast={showToast}
               />
             )}
@@ -266,8 +293,17 @@ export const App: React.FC = () => {
               <StoragePage onRefreshGlobal={refreshAll} onToast={showToast} />
             )}
 
+            {tab === "environment" && (
+              <EnvironmentPage system={system} onRefreshSystem={refreshAll} onToast={showToast} />
+            )}
+
             {tab === "settings" && (
-              <SettingsPage system={system} onRefreshSystem={refreshAll} onToast={showToast} />
+              <SettingsPage
+                system={system}
+                onRefreshSystem={refreshAll}
+                onGoEnvironment={() => setTab("environment")}
+                onToast={showToast}
+              />
             )}
           </div>
         </main>

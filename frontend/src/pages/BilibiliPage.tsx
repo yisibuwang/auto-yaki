@@ -1,0 +1,531 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { api } from "../api/client";
+import type {
+  BilibiliPartition,
+  CookieStatusItem,
+  PublishMode,
+  PublishTemplate,
+  SystemStatus,
+  VideoRecord,
+} from "../api/types";
+import { Icon } from "../components/Icon";
+import { VideoStatusPill } from "../components/StatusPill";
+
+interface Props {
+  system: SystemStatus | null;
+  videos: VideoRecord[];
+  onRefreshSystem: () => Promise<void>;
+  onOpenReview: (videoId: number) => void;
+  onGoEnvironment: () => void;
+  onToast: (msg: string) => void;
+}
+
+const DEFAULT_TEMPLATE_DESC =
+  "{summary}\n\n──────── 原视频信息 ────────\n原标题：{orig_title}\n原作者：{author}\n发布时间：{published_at}\n原链接：{source_url}\n\n※ 声明：本视频为转载搬运，字幕由 AI 辅助听译生成，非人工精翻。";
+
+const TEMPLATE_PLACEHOLDERS = [
+  { token: "{summary}", label: "AI简介摘要" },
+  { token: "{orig_title}", label: "原标题" },
+  { token: "{author}", label: "原作者" },
+  { token: "{published_at}", label: "发布时间" },
+  { token: "{source_url}", label: "原视频链接" },
+  { token: "{vtuber_name}", label: "VTB名称" },
+];
+
+export const BilibiliPage: React.FC<Props> = ({
+  system,
+  videos,
+  onRefreshSystem,
+  onOpenReview,
+  onGoEnvironment,
+  onToast,
+}) => {
+  // Bilibili account cookies
+  const [biliCookieStatus, setBiliCookieStatus] = useState<CookieStatusItem | null>(null);
+  const [biliCookieDraft, setBiliCookieDraft] = useState("");
+  const [savingCookie, setSavingCookie] = useState(false);
+
+  // Publish templates & partitions
+  const [templates, setTemplates] = useState<PublishTemplate[]>([]);
+  const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
+  const [editingTplId, setEditingTplId] = useState<number | null>(null);
+  const [tplName, setTplName] = useState("");
+  const [tplPrefix, setTplPrefix] = useState("【AI熟肉】");
+  const [tplTid, setTplTid] = useState(21);
+  const [tplTags, setTplTags] = useState("VTuber, AI熟肉");
+  const [tplMode, setTplMode] = useState<PublishMode>("private");
+  const [tplDelay, setTplDelay] = useState(8);
+  const [tplDefault, setTplDefault] = useState(false);
+  const [tplDesc, setTplDesc] = useState(DEFAULT_TEMPLATE_DESC);
+
+  const loadData = useCallback(async () => {
+    try {
+      const [tpls, parts, ck] = await Promise.all([
+        api.listPublishTemplates(),
+        api.getBilibiliPartitions(),
+        api.getCookiesStatus(),
+      ]);
+      setTemplates(tpls);
+      setPartitions(parts);
+      setBiliCookieStatus(ck.bilibili);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleSaveBiliCookies = async () => {
+    setSavingCookie(true);
+    try {
+      const res = await api.saveBilibiliCookies(biliCookieDraft);
+      setBiliCookieDraft("");
+      setBiliCookieStatus(res);
+      await onRefreshSystem();
+      onToast("B 站 biliup cookies.json 已保存");
+    } catch (err) {
+      onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingCookie(false);
+    }
+  };
+
+  const handleClearBiliCookies = async () => {
+    const res = await api.clearBilibiliCookies();
+    setBiliCookieStatus(res);
+    await onRefreshSystem();
+    onToast("已清除 B 站登录凭据");
+  };
+
+  const readFileInto = (file: File, setter: (text: string) => void) => {
+    const reader = new FileReader();
+    reader.onload = () => setter(String(reader.result || ""));
+    reader.readAsText(file, "utf-8");
+  };
+
+  const resetTemplateForm = () => {
+    setEditingTplId(null);
+    setTplName("");
+    setTplPrefix("【AI熟肉】");
+    setTplTid(21);
+    setTplTags("VTuber, AI熟肉");
+    setTplMode("private");
+    setTplDelay(8);
+    setTplDefault(false);
+    setTplDesc(DEFAULT_TEMPLATE_DESC);
+  };
+
+  const startEditTemplate = (t: PublishTemplate) => {
+    setEditingTplId(t.id);
+    setTplName(t.name);
+    setTplPrefix(t.title_prefix);
+    setTplTid(t.bili_tid);
+    setTplTags(t.bili_tags.join(", "));
+    setTplMode(t.publish_mode);
+    setTplDelay(t.delay_hours);
+    setTplDefault(t.is_default);
+    setTplDesc(t.desc_template);
+  };
+
+  const handleSaveTemplate = async () => {
+    if (!tplName.trim()) {
+      onToast("请填写发布模板名称");
+      return;
+    }
+    const tags = tplTags
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      if (editingTplId == null) {
+        await api.createPublishTemplate({
+          name: tplName.trim(),
+          title_prefix: tplPrefix.trim(),
+          desc_template: tplDesc,
+          bili_tid: Number(tplTid) || 21,
+          bili_tags: tags,
+          publish_mode: tplMode,
+          delay_hours: Number(tplDelay) || 8,
+          is_default: tplDefault,
+        });
+        onToast(`已创建发布模板：${tplName}`);
+      } else {
+        await api.updatePublishTemplate(editingTplId, {
+          name: tplName.trim(),
+          title_prefix: tplPrefix.trim(),
+          desc_template: tplDesc,
+          bili_tid: Number(tplTid) || 21,
+          bili_tags: tags,
+          publish_mode: tplMode,
+          delay_hours: Number(tplDelay) || 8,
+          is_default: tplDefault,
+        });
+        onToast(`已更新发布模板：${tplName}`);
+      }
+      resetTemplateForm();
+      await loadData();
+    } catch (err) {
+      onToast(`保存模板失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDeleteTemplate = async (id: number) => {
+    if (!window.confirm("确定删除该 B 站发布模板吗？")) return;
+    await api.deletePublishTemplate(id);
+    if (editingTplId === id) {
+      resetTemplateForm();
+    }
+    await loadData();
+    onToast("已删除发布模板");
+  };
+
+  const pendingVideos = videos.filter((v) => v.status === "PENDING_REVIEW");
+  const uploadedVideos = videos.filter((v) => v.status === "UPLOADED" || v.status === "CLEANED");
+  const biliupReady = Boolean(system?.tools.biliup_available);
+
+  return (
+    <div className="md-page-inner">
+      <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 22 }}>B 站投稿与发布模板中心</h2>
+          <p className="md-card-subtitle">
+            统一管理 B 站投稿账号凭据（biliup）、多套发布模板（标题前缀 / 简介占位符 / 分区 / 标签 / 缓冲模式）与投稿记录。
+          </p>
+        </div>
+        <div className="md-row" style={{ gap: 8 }}>
+          <span className={`md-status-pill ${biliupReady ? "success" : "warning"}`}>
+            biliup 工具：{biliupReady ? "已就绪" : "未安装"}
+          </span>
+          <span className={`md-status-pill ${biliCookieStatus?.configured ? "success" : "warning"}`}>
+            B 站账号：{biliCookieStatus?.configured ? "已登录" : "未登录"}
+          </span>
+          {!biliupReady && (
+            <button type="button" className="md-btn tonal sm" onClick={onGoEnvironment}>
+              前往环境配置下载 biliup
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 1. Bilibili Publish Templates Manager */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <h3 className="md-card-title">1. B 站发布模板管理</h3>
+          <p className="md-card-subtitle">
+            预先配置不同场景（如切片、歌回、杂谈）的标题前缀、简介模板、分区与标签；VTB 档案可绑定模板，审片投稿时支持一键切换套用。
+          </p>
+        </div>
+
+        <div className="md-grid-2">
+          {/* Existing Templates List */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {templates.map((t) => {
+              const part = partitions.find((p) => p.tid === t.bili_tid);
+              const isEditing = editingTplId === t.id;
+              return (
+                <div
+                  key={t.id}
+                  className="md-card"
+                  style={{
+                    padding: 14,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    border: isEditing ? "1px solid var(--md-sys-color-primary)" : "1px solid transparent",
+                  }}
+                >
+                  <div className="md-row-between">
+                    <div className="md-row" style={{ gap: 8 }}>
+                      <strong>{t.name}</strong>
+                      {t.is_default && <span className="md-status-pill primary">默认</span>}
+                    </div>
+                    <div className="md-row" style={{ gap: 4 }}>
+                      <button type="button" className="md-btn tonal sm" onClick={() => startEditTemplate(t)}>
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="md-icon-btn"
+                        onClick={() => handleDeleteTemplate(t.id)}
+                        title="删除模板"
+                      >
+                        <Icon name="delete" size={16} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="md-card-subtitle">
+                    前缀：{t.title_prefix || "(无)"} · 分区：{part ? part.name : t.bili_tid} · 模式：
+                    {t.publish_mode === "scheduled" ? `定时延迟 ${t.delay_hours}h` : "仅自己可见"}
+                  </div>
+                  <div className="md-card-subtitle">标签：{t.bili_tags.join("、") || "(无)"}</div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Template Editor Form */}
+          <div className="md-card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="md-row-between">
+              <strong>{editingTplId == null ? "新建发布模板" : "编辑发布模板"}</strong>
+              {editingTplId != null && (
+                <button type="button" className="md-btn text sm" onClick={resetTemplateForm}>
+                  切回新建
+                </button>
+              )}
+            </div>
+
+            <div className="md-row">
+              <label className="md-field" style={{ flex: 1 }}>
+                <span className="md-field-label">模板名称 *</span>
+                <input
+                  className="md-input"
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  placeholder="例如：歌回切片模板"
+                />
+              </label>
+              <label className="md-field" style={{ width: 150 }}>
+                <span className="md-field-label">标题前缀（可留空）</span>
+                <input
+                  className="md-input"
+                  value={tplPrefix}
+                  onChange={(e) => setTplPrefix(e.target.value)}
+                  placeholder="【AI熟肉】"
+                />
+              </label>
+            </div>
+
+            <div className="md-row">
+              <label className="md-field" style={{ width: 170 }}>
+                <span className="md-field-label">B 站投稿分区</span>
+                <select
+                  className="md-select"
+                  value={tplTid}
+                  onChange={(e) => setTplTid(Number(e.target.value))}
+                >
+                  {partitions.map((p) => (
+                    <option key={p.tid} value={p.tid}>
+                      {p.name} ({p.tid})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="md-field" style={{ flex: 1 }}>
+                <span className="md-field-label">默认标签（逗号分隔）</span>
+                <input className="md-input" value={tplTags} onChange={(e) => setTplTags(e.target.value)} />
+              </label>
+            </div>
+
+            <div className="md-row" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div className="md-segmented">
+                <button
+                  type="button"
+                  className={`md-segmented-item ${tplMode === "private" ? "active" : ""}`}
+                  onClick={() => setTplMode("private")}
+                >
+                  仅自己可见
+                </button>
+                <button
+                  type="button"
+                  className={`md-segmented-item ${tplMode === "scheduled" ? "active" : ""}`}
+                  onClick={() => setTplMode("scheduled")}
+                >
+                  定时延迟
+                </button>
+              </div>
+              {tplMode === "scheduled" && (
+                <label className="md-row" style={{ gap: 6 }}>
+                  <span className="md-field-label">延迟(h)</span>
+                  <input
+                    type="number"
+                    min={4}
+                    max={48}
+                    className="md-input tabular-nums"
+                    style={{ width: 76, padding: "6px 10px" }}
+                    value={tplDelay}
+                    onChange={(e) => setTplDelay(Number(e.target.value))}
+                  />
+                </label>
+              )}
+              <label className="md-row" style={{ gap: 6, marginLeft: "auto", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={tplDefault}
+                  onChange={(e) => setTplDefault(e.target.checked)}
+                />
+                <span className="md-field-label">设为默认模板</span>
+              </label>
+            </div>
+
+            <div className="md-field">
+              <span className="md-field-label">简介模板（点击标签快速插入动态占位符，投稿时强制保留原链接）</span>
+              <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                {TEMPLATE_PLACEHOLDERS.map((ph) => (
+                  <button
+                    key={ph.token}
+                    type="button"
+                    className="md-chip"
+                    style={{ height: 26, fontSize: 11, padding: "0 10px" }}
+                    onClick={() => setTplDesc((d) => `${d}${ph.token}`)}
+                  >
+                    + {ph.label}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                className="md-textarea"
+                rows={5}
+                value={tplDesc}
+                onChange={(e) => setTplDesc(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button type="button" className="md-btn filled sm" onClick={handleSaveTemplate}>
+                {editingTplId == null ? "创建模板" : "更新模板"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2. Bilibili Account Login (Cookies) & Upload Queue/History */}
+      <div className="md-grid-2">
+        <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="md-row-between">
+            <div>
+              <h3 className="md-card-title">2. B 站投稿账号（biliup Cookies）</h3>
+              <p className="md-card-subtitle">
+                粘贴或导入 `biliup login` 生成的 `cookies.json`，仅保存至本机 `data/cookies/` 且不回显明文。
+              </p>
+            </div>
+            <span className={`md-status-pill ${biliCookieStatus?.configured ? "success" : "warning"}`}>
+              {biliCookieStatus?.configured ? "已登录就绪" : "未登录"}
+            </span>
+          </div>
+          <textarea
+            className="md-textarea"
+            rows={5}
+            style={{ fontFamily: "var(--md-sys-font-mono)", fontSize: 12 }}
+            value={biliCookieDraft}
+            onChange={(e) => setBiliCookieDraft(e.target.value)}
+            placeholder='{"cookie_info": {"cookies": [...]}, "token_info": {...}}'
+          />
+          <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="md-btn filled sm"
+              disabled={savingCookie || !biliCookieDraft.trim()}
+              onClick={handleSaveBiliCookies}
+            >
+              保存 B 站 Cookies
+            </button>
+            <label className="md-btn tonal sm">
+              导入 cookies.json
+              <input
+                type="file"
+                accept=".json"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) readFileInto(f, setBiliCookieDraft);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            {biliCookieStatus?.configured && (
+              <button type="button" className="md-btn text sm" onClick={handleClearBiliCookies}>
+                清除凭据
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="md-row-between">
+            <div>
+              <h3 className="md-card-title">3. 待投稿与历史投稿记录</h3>
+              <p className="md-card-subtitle">
+                强制以转载模式（`copyright=2`）附带原链接投稿，支持仅自己可见或定时延迟缓冲。
+              </p>
+            </div>
+            <span className="md-status-pill neutral tabular-nums">
+              待投 {pendingVideos.length} · 已投 {uploadedVideos.length}
+            </span>
+          </div>
+
+          {pendingVideos.length === 0 && uploadedVideos.length === 0 ? (
+            <div className="md-card" style={{ padding: 24, textAlign: "center" }}>
+              <div className="md-card-subtitle">
+                暂无待投稿或已投稿记录。视频完成压制与文案生成后会出现在此处，可一键进入审片并投稿至 B 站。
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+              {pendingVideos.map((v) => (
+                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {v.title_zh || v.title_orig || v.video_id}
+                    </div>
+                    <div className="md-row" style={{ gap: 6, marginTop: 2 }}>
+                      <VideoStatusPill status={v.status} />
+                      <span className="md-card-subtitle">{v.video_id}</span>
+                    </div>
+                  </div>
+                  <button type="button" className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
+                    <Icon name="upload" size={15} />
+                    审片并投稿
+                  </button>
+                </div>
+              ))}
+
+              {uploadedVideos.slice(0, 12).map((v) => (
+                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {v.title_zh || v.title_orig || v.video_id}
+                    </div>
+                    <div className="md-row" style={{ gap: 8, marginTop: 2 }}>
+                      <VideoStatusPill status={v.status} />
+                      {v.bvid && (
+                        <a
+                          href={`https://www.bilibili.com/video/${v.bvid}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="md-card-subtitle"
+                          style={{ color: "var(--md-sys-color-primary)", textDecoration: "none" }}
+                        >
+                          {v.bvid}
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <button type="button" className="md-btn text sm" onClick={() => onOpenReview(v.id)}>
+                    详情
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

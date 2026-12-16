@@ -9,17 +9,9 @@ interface Props {
   vtubers: Vtuber[];
   events: LiveEvent[];
   onOpenReview: (videoId: number) => void;
-  onNavigate: (tab: "vtubers" | "queue" | "review" | "storage" | "settings") => void;
+  onNavigate: (tab: "vtubers" | "queue" | "review" | "bilibili" | "storage" | "environment" | "settings") => void;
   onTogglePause: () => void;
 }
-
-const STAGES = [
-  { key: "download", label: "1. 下载原片" },
-  { key: "ai", label: "2. Nonoka AI 听译" },
-  { key: "colorize", label: "3. 应援色分轨" },
-  { key: "render", label: "4. FFmpeg 硬压" },
-  { key: "post_process", label: "5. 文案与封面" },
-];
 
 export const DashboardPage: React.FC<Props> = ({
   system,
@@ -30,6 +22,13 @@ export const DashboardPage: React.FC<Props> = ({
   onNavigate,
   onTogglePause,
 }) => {
+  const stages = [
+    { key: "download", label: "1. 下载原片" },
+    { key: "ai", label: system?.engine_backend === "finesub" ? "2. FineSub AI 听译" : "2. Nonoka AI 听译" },
+    { key: "colorize", label: "3. 应援色分轨" },
+    { key: "render", label: "4. FFmpeg 硬压" },
+    { key: "post_process", label: "5. 文案与封面" },
+  ];
   const pendingReview = videos.filter((v) => v.status === "PENDING_REVIEW");
   const processing = videos.filter((v) =>
     [
@@ -195,7 +194,7 @@ export const DashboardPage: React.FC<Props> = ({
           </div>
 
           <div className="md-row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
-            {STAGES.map((st) => {
+            {stages.map((st) => {
               const active = activeStageKey === st.key;
               return (
                 <span

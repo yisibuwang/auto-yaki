@@ -15,6 +15,7 @@ interface Props {
   system: SystemStatus | null;
   selectedVideoId: number | null;
   onSelectVideo: (id: number) => void;
+  onGoBilibili: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -24,6 +25,7 @@ export const ReviewPage: React.FC<Props> = ({
   system,
   selectedVideoId,
   onSelectVideo,
+  onGoBilibili,
   onRefresh,
   onToast,
 }) => {
@@ -309,7 +311,12 @@ export const ReviewPage: React.FC<Props> = ({
               <h3 className="md-card-title" style={{ margin: 0 }}>
                 B 站投稿表单（强制转载合规）
               </h3>
-              <span className="md-status-pill primary">copyright = 2 转载</span>
+              <div className="md-row" style={{ gap: 6 }}>
+                <button type="button" className="md-btn text sm" onClick={onGoBilibili}>
+                  管理模板 / B 站账号
+                </button>
+                <span className="md-status-pill primary">copyright = 2 转载</span>
+              </div>
             </div>
 
             {templates.length > 0 && (
