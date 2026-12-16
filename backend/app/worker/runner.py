@@ -325,7 +325,7 @@ class SerialWorker:
         work_dir = self._work_dir(video)
         source_mp4 = work_dir / "source.mp4"
         if not source_mp4.is_file():
-            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
             if not candidates:
                 msg = f"Downloaded media file not found in {work_dir}"
                 self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=msg)
@@ -456,7 +456,7 @@ class SerialWorker:
             if vp_rows and doc.get("tracks"):
                 source_mp4 = work_dir / "source.mp4"
                 if not source_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
                     source_mp4 = cands[0] if cands else source_mp4
                 bank = [
                     VoiceprintEntry(
@@ -500,7 +500,7 @@ class SerialWorker:
                 det = adapter.detect()
                 source_mp4 = work_dir / "source.mp4"
                 if not source_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
                     source_mp4 = cands[0] if cands else source_mp4
                 thumb_src = work_dir / "source.jpg"
                 if det.data_dir and source_mp4.is_file():
@@ -568,7 +568,7 @@ class SerialWorker:
 
         source_mp4 = work_dir / "source.mp4"
         if not source_mp4.is_file():
-            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
             source_mp4 = candidates[0] if candidates else source_mp4
 
         ass_path = work_dir / "final.ass"
@@ -681,7 +681,7 @@ class SerialWorker:
                 det = adapter.detect()
                 src_mp4 = work_dir / "source.mp4"
                 if not src_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
                     src_mp4 = cands[0] if cands else src_mp4
                 if det.data_dir and src_mp4.is_file():
                     try:

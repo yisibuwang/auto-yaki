@@ -152,6 +152,8 @@ export interface NonokaCapabilities {
 }
 
 export interface SystemStatus {
+  app_version?: string;
+  developer_mode?: boolean;
   engine_backend?: EngineBackend;
   nonoka: NonokaDetection;
   nonoka_detection?: NonokaDetection;

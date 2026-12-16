@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { api } from "../api/client";
 import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
+import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
 import { VideoStatusPill } from "../components/StatusPill";
 import { formatDuration } from "../theme/color";
@@ -8,6 +9,7 @@ import { formatDuration } from "../theme/color";
 interface Props {
   videos: VideoRecord[];
   vtubers: Vtuber[];
+  developerMode?: boolean;
   onRefresh: () => Promise<void>;
   onOpenReview: (videoId: number) => void;
   onToast: (msg: string) => void;
@@ -35,8 +37,16 @@ const FILTERS: Array<{ id: string; label: string; statuses?: VideoStatus[] }> = 
   { id: "failed", label: "失败 / 跳过", statuses: ["FAILED", "SKIPPED"] },
 ];
 
-export const QueuePage: React.FC<Props> = ({ videos, vtubers, onRefresh, onOpenReview, onToast }) => {
+export const QueuePage: React.FC<Props> = ({
+  videos,
+  vtubers,
+  developerMode = false,
+  onRefresh,
+  onOpenReview,
+  onToast,
+}) => {
   const [filter, setFilter] = useState("all");
+  const [showDevImport, setShowDevImport] = useState(false);
   const vtbMap = new Map(vtubers.map((v) => [v.id, v]));
 
   const currentFilter = FILTERS.find((f) => f.id === filter);
@@ -72,6 +82,16 @@ export const QueuePage: React.FC<Props> = ({ videos, vtubers, onRefresh, onOpenR
           <p className="md-card-subtitle">严格单任务执行，支持断点重试、改色重压与跳转审片台。</p>
         </div>
         <div className="md-row" style={{ flexWrap: "wrap", gap: 8 }}>
+          {developerMode && (
+            <button
+              type="button"
+              className={`md-btn ${showDevImport ? "filled" : "tonal"} sm`}
+              onClick={() => setShowDevImport((v) => !v)}
+            >
+              <Icon name="code" size={16} />
+              {showDevImport ? "收起本地导入" : "导入本地视频（开发者）"}
+            </button>
+          )}
           {FILTERS.map((f) => (
             <button
               key={f.id}
@@ -85,6 +105,17 @@ export const QueuePage: React.FC<Props> = ({ videos, vtubers, onRefresh, onOpenR
           ))}
         </div>
       </div>
+
+      {developerMode && showDevImport && (
+        <DevImportCard
+          vtubers={vtubers}
+          onImported={async () => {
+            setShowDevImport(false);
+            await onRefresh();
+          }}
+          onToast={onToast}
+        />
+      )}
 
       <div className="md-card outlined" style={{ padding: 0, overflow: "hidden" }}>
         {filtered.length === 0 ? (
@@ -110,15 +141,19 @@ export const QueuePage: React.FC<Props> = ({ videos, vtubers, onRefresh, onOpenR
                   <tr key={v.id}>
                     <td style={{ maxWidth: 360 }}>
                       <div style={{ fontWeight: 600 }}>{v.title_zh || v.title_orig || v.video_id}</div>
-                      <a
-                        href={v.source_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="md-card-subtitle"
-                        style={{ textDecoration: "none" }}
-                      >
-                        {v.video_id} ↗
-                      </a>
+                      {v.source_url.startsWith("http") ? (
+                        <a
+                          href={v.source_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="md-card-subtitle"
+                          style={{ textDecoration: "none" }}
+                        >
+                          {v.video_id} ↗
+                        </a>
+                      ) : (
+                        <span className="md-card-subtitle">本地测试 · {v.video_id}</span>
+                      )}
                     </td>
                     <td>
                       {vtb ? (

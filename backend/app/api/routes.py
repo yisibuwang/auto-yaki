@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import shutil
 import sqlite3
+import subprocess
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from PIL import Image
 from pydantic import BaseModel
 
 from ..adapters.finesub_adapter import FinesubDetector
@@ -23,6 +26,7 @@ from ..adapters.nonoka_library import (
     generate_nonoka_media_id,
     is_valid_nonoka_media_id,
     launch_nonoka_desktop,
+    probe_media_info,
     register_in_nonoka_library,
 )
 from ..adapters.nonoka_sidecar import NonokaExternalAdapter
@@ -50,9 +54,12 @@ from ..pipeline.voiceprint import (
     pack_embedding,
 )
 from ..system.autostart import AutostartManager
+from ..system.file_dialog import pick_local_file
+from ..system.process import hidden_subprocess_kwargs
 from ..worker.runner import EventHub, SerialWorker
 from ..worker.scheduler import PollScheduler
 
+_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
 _ALLOWED_MEDIA_FILES = {
     "cover_marked.jpg",
     "source.jpg",
@@ -107,6 +114,18 @@ class CookieTextPayload(BaseModel):
 
 class ToolInstallPayload(BaseModel):
     tool_id: str
+
+
+class DevPickFilePayload(BaseModel):
+    kind: str = "video"
+
+
+class DevImportLocalVideoPayload(BaseModel):
+    video_path: str
+    title: str = ""
+    vtuber_id: int | None = None
+    thumbnail_path: str = ""
+    source_url: str = ""
 
 
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
@@ -195,6 +214,8 @@ def create_router(
         cleanup_policy = CleanupPolicy(**cleanup_raw) if isinstance(cleanup_raw, dict) else CleanupPolicy()
 
         return {
+            "app_version": "V1.0",
+            "developer_mode": bool(repo.get_setting("developer_mode", False)),
             "engine_backend": engine_backend,
             "nonoka": active_det.model_dump(),
             "nonoka_detection": nonoka_det.model_dump(),
@@ -477,7 +498,7 @@ def create_router(
         work_dir = _video_work_dir(video)
         source_mp4 = work_dir / "source.mp4"
         if not source_mp4.is_file():
-            cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in _VIDEO_EXTENSIONS]
             source_mp4 = cands[0] if cands else source_mp4
         if not source_mp4.is_file():
             raise HTTPException(status_code=404, detail="原视频文件不存在（可能已被清理）")
@@ -766,6 +787,124 @@ def create_router(
     @router.post("/api/monitor/poll")
     def trigger_poll() -> dict[str, Any]:
         return {"discovered": scheduler.trigger_poll_now()}
+
+    # ------------------------------------------------------------------
+    # Developer Mode: Local Video Workflow Test Import
+    # ------------------------------------------------------------------
+    @router.post("/api/dev/pick-local-file")
+    def dev_pick_local_file(payload: DevPickFilePayload) -> dict[str, str]:
+        if not bool(repo.get_setting("developer_mode", False)):
+            raise HTTPException(status_code=403, detail="请先在「关于」页连续点击图标 10 次开启开发者模式")
+        kind = "image" if payload.kind == "image" else "video"
+        selected = pick_local_file(kind=kind)
+        return {"path": selected}
+
+    @router.post("/api/dev/import-local-video", status_code=201)
+    def dev_import_local_video(payload: DevImportLocalVideoPayload) -> dict[str, Any]:
+        """Import a local video file directly into QUEUED_AI to test the full end-to-end workflow."""
+        if not bool(repo.get_setting("developer_mode", False)):
+            raise HTTPException(status_code=403, detail="请先在「关于」页连续点击图标 10 次开启开发者模式")
+
+        src_path = Path(payload.video_path.strip().strip('"')).expanduser()
+        if not src_path.is_file():
+            raise HTTPException(status_code=404, detail=f"本地视频文件不存在：{src_path}")
+        ext = src_path.suffix.lower()
+        if ext not in _VIDEO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的视频格式 {ext}（支持：{', '.join(sorted(_VIDEO_EXTENSIONS))}）",
+            )
+
+        vtuber = repo.get_vtuber(payload.vtuber_id) if payload.vtuber_id is not None else None
+        if payload.vtuber_id is not None and vtuber is None:
+            raise HTTPException(status_code=404, detail="所选 VTB 档案不存在")
+
+        ext_id = f"dev_{uuid.uuid4().hex[:10]}"
+        work_dir = config.videos_dir / f"local_{ext_id}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        dest_video = work_dir / f"source{ext}"
+        shutil.copy2(src_path, dest_video)
+
+        ffmpeg_bin = resolve_tool_executable(
+            "ffmpeg", config.tools_dir, str((repo.get_setting("render", {}) or {}).get("ffmpeg_bin") or "")
+        )
+        ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+        duration_sec, _, _ = probe_media_info(dest_video, ffprobe_bin=ffprobe_exec)
+
+        # Cover image: use supplied thumbnail or auto-extract a frame via ffmpeg
+        thumb_dest = work_dir / "source.jpg"
+        thumb_input = payload.thumbnail_path.strip().strip('"')
+        if thumb_input:
+            tpath = Path(thumb_input).expanduser()
+            if tpath.is_file():
+                try:
+                    with Image.open(tpath) as im:
+                        im.convert("RGB").save(thumb_dest, format="JPEG", quality=92)
+                except Exception:  # noqa: BLE001
+                    pass
+        if not thumb_dest.is_file() and ffmpeg_bin:
+            seek = "1" if duration_sec >= 2.0 else "0"
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-ss",
+                        seek,
+                        "-i",
+                        str(dest_video),
+                        "-vframes",
+                        "1",
+                        "-q:v",
+                        "2",
+                        str(thumb_dest),
+                    ],
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        title = payload.title.strip() or src_path.stem
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        source_url = payload.source_url.strip() or f"local://{src_path.name}"
+        info_payload = {
+            "id": ext_id,
+            "title": title,
+            "uploader": vtuber.name if vtuber else "本地测试视频",
+            "channel": vtuber.name if vtuber else "本地测试视频",
+            "upload_date": now_iso[:10].replace("-", ""),
+            "duration": round(duration_sec, 2),
+            "description": f"由开发者模式从本地导入测试：{src_path.name}",
+            "webpage_url": source_url,
+        }
+        (work_dir / "source.info.json").write_text(
+            json.dumps(info_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        rec, _ = repo.upsert_discovered_video(
+            platform="local",
+            video_id=ext_id,
+            source_url=source_url,
+            vtuber_id=vtuber.id if vtuber else None,
+            title_orig=title,
+            desc_orig=info_payload["description"],
+            published_at=now_iso,
+            duration_sec=int(round(duration_sec)),
+            live_status="not_live",
+            status=VideoStatus.QUEUED_AI,
+            keep_forever=vtuber.keep_forever if vtuber else False,
+        )
+        updated = repo.update_video(rec.id, work_dir=str(work_dir)) or rec
+        events.publish(
+            "monitor.polled",
+            {"source": "developer_import", "video_id": updated.video_id, "row_id": updated.id},
+        )
+        return updated.model_dump()
 
     # ------------------------------------------------------------------
     # Storage & Flexible Cleanup APIs

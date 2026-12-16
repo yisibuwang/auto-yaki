@@ -1035,6 +1035,57 @@ body,
   animation: md-snackbar-in 260ms var(--md-sys-motion-emphasized-decelerate) both;
 }
 
+/* Interactive About Hero Icon & MD3 Alert Dialog */
+.md-about-icon-btn {
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  user-select: none;
+  transition: transform 160ms var(--md-sys-motion-spring),
+    box-shadow 220ms var(--md-sys-motion-standard);
+}
+
+.md-about-icon-btn:hover {
+  transform: scale(1.05);
+}
+
+.md-about-icon-btn:active {
+  transform: scale(0.92);
+}
+
+.md-dialog-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(12, 10, 18, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: md-scrim-in 180ms var(--md-sys-motion-standard) both;
+}
+
+.md-dialog {
+  width: min(460px, 92vw);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  border-radius: 28px;
+  padding: 24px;
+  box-shadow: var(--md-sys-elevation-3);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: md-snackbar-in 240ms var(--md-sys-motion-emphasized-decelerate) both;
+}
+
 /* Accessibility: Respect OS reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *,

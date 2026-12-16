@@ -448,3 +448,62 @@ def test_nonoka_settings_sync_api_roundtrip(tmp_path: Path, monkeypatch: pytest.
     assert p.status_code == 200
     assert saved_keys["LLM_DEFAULT_PROVIDER"] == "gemini"
     assert saved_keys["LLM_DEFAULT_MODEL"] == "gemini-2.5-pro"
+
+
+def test_developer_mode_gate_and_local_video_import_workflow(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # 1) Default status reports V1.0 and developer_mode=False
+    st0 = client.get("/api/system/status").json()
+    assert st0["app_version"] == "V1.0"
+    assert st0["developer_mode"] is False
+
+    local_mp4 = tmp_path / "sample_test_clip.mp4"
+    local_mp4.write_bytes(b"fake-local-mp4-data")
+    local_thumb = tmp_path / "thumb.png"
+    Image.new("RGB", (640, 360), (90, 40, 140)).save(local_thumb, format="PNG")
+
+    # 2) Import blocked with 403 while developer_mode is off
+    blocked = client.post("/api/dev/import-local-video", json={"video_path": str(local_mp4)})
+    assert blocked.status_code == 403
+
+    # 3) Enable developer_mode (simulating 10 consecutive taps on About icon)
+    assert client.put("/api/settings", json={"values": {"developer_mode": True}}).status_code == 200
+    assert client.get("/api/system/status").json()["developer_mode"] is True
+
+    # 4) Reject unsupported extension
+    bad_file = tmp_path / "notes.txt"
+    bad_file.write_text("hi", encoding="utf-8")
+    bad = client.post("/api/dev/import-local-video", json={"video_path": str(bad_file)})
+    assert bad.status_code == 400
+
+    # 5) Create VTuber and import local video bound to that VTuber
+    vtb = client.post(
+        "/api/vtubers",
+        json={"name": "本地测试VTB", "channel_id": "UC_DEV_TEST", "channel_url": "https://www.youtube.com/channel/UC_DEV_TEST"},
+    ).json()
+
+    imp = client.post(
+        "/api/dev/import-local-video",
+        json={
+            "video_path": str(local_mp4),
+            "title": "本地歌回测试片段",
+            "vtuber_id": vtb["id"],
+            "thumbnail_path": str(local_thumb),
+        },
+    )
+    assert imp.status_code == 201
+    rec = imp.json()
+    assert rec["platform"] == "local"
+    assert rec["status"] == "QUEUED_AI"
+    assert rec["vtuber_id"] == vtb["id"]
+    assert rec["title_orig"] == "本地歌回测试片段"
+    wdir = Path(rec["work_dir"])
+    assert (wdir / "source.mp4").is_file()
+    assert (wdir / "source.jpg").is_file()
+    assert (wdir / "source.info.json").is_file()
+    # Original user file untouched
+    assert local_mp4.is_file()
+

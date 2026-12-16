@@ -3,6 +3,7 @@ import { api, connectEventStream } from "./api/client";
 import type { LiveEvent, SystemStatus, VideoRecord, Vtuber } from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
 import { NonokaStatusPill } from "./components/StatusPill";
+import { AboutPage } from "./pages/AboutPage";
 import { BilibiliPage } from "./pages/BilibiliPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { EnvironmentPage } from "./pages/EnvironmentPage";
@@ -20,7 +21,8 @@ type TabId =
   | "bilibili"
   | "storage"
   | "environment"
-  | "settings";
+  | "settings"
+  | "about";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: IconName }> = [
   { id: "dashboard", label: "仪表盘", icon: "dashboard" },
@@ -31,6 +33,7 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: IconName }> = [
   { id: "storage", label: "存储清理", icon: "storage" },
   { id: "environment", label: "环境配置", icon: "build" },
   { id: "settings", label: "模型设置", icon: "settings" },
+  { id: "about", label: "关于", icon: "info" },
 ];
 
 export const App: React.FC = () => {
@@ -254,6 +257,7 @@ export const App: React.FC = () => {
               <QueuePage
                 videos={videos}
                 vtubers={vtubers}
+                developerMode={Boolean(system?.developer_mode)}
                 onRefresh={refreshAll}
                 onToast={showToast}
                 onOpenReview={(id) => {
@@ -302,6 +306,16 @@ export const App: React.FC = () => {
                 system={system}
                 onRefreshSystem={refreshAll}
                 onGoEnvironment={() => setTab("environment")}
+                onToast={showToast}
+              />
+            )}
+
+            {tab === "about" && (
+              <AboutPage
+                system={system}
+                vtubers={vtubers}
+                onRefreshSystem={refreshAll}
+                onGoQueue={() => setTab("queue")}
                 onToast={showToast}
               />
             )}

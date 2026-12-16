@@ -1,0 +1,309 @@
+import React, { useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { api } from "../api/client";
+import type { SystemStatus, Vtuber } from "../api/types";
+import { DevImportCard } from "../components/DevImportCard";
+import { Icon } from "../components/Icon";
+
+interface Props {
+  system: SystemStatus | null;
+  vtubers: Vtuber[];
+  onRefreshSystem: () => Promise<void>;
+  onGoQueue: () => void;
+  onToast: (msg: string) => void;
+}
+
+interface CreditItem {
+  name: string;
+  role: string;
+  desc: string;
+  url: string;
+}
+
+const OPEN_SOURCE_CREDITS: CreditItem[] = [
+  {
+    name: "Ricori / nonoka-sub-x",
+    role: "核心外部 AI 字幕工作站",
+    desc: "提供 AI 语音听译、人声分离、WeSpeaker 声纹分轨、多提供商 LLM 路由、VTB 术语知识库与 JASSUB 可视化精修工作站（外部解耦依赖）。",
+    url: "https://github.com/Ricori/nonoka-sub-x",
+  },
+  {
+    name: "caca2331 / finesub",
+    role: "可选外部命令行 AI 引擎",
+    desc: "开源 Whisper 听译与多模态纠错核心，支持以纯 CLI 方式作为 Auto-Yaki 的轻量化外部依赖运行。",
+    url: "https://github.com/caca2331/finesub",
+  },
+  {
+    name: "yt-dlp",
+    role: "视频与元数据下载引擎",
+    desc: "负责 YouTube 频道解析、原片下载、高清封面抓取与 info.json 元数据提取。",
+    url: "https://github.com/yt-dlp/yt-dlp",
+  },
+  {
+    name: "FFmpeg",
+    role: "硬字幕压制与媒体探针",
+    desc: "驱动 ASS 彩色硬字幕烧录（支持 NVIDIA NVENC 硬件加速与 x264 降级）、封面帧提取与媒体信息探测。",
+    url: "https://ffmpeg.org/",
+  },
+  {
+    name: "biliup / biliup-rs",
+    role: "B 站命令行投稿工具",
+    desc: "提供稳定的 B 站分片上传与合规转载投稿能力（强制转载来源、仅自己可见与定时缓冲投稿）。",
+    url: "https://github.com/biliup/biliup-rs",
+  },
+  {
+    name: "FastAPI & Uvicorn",
+    role: "本地核心守护服务",
+    desc: "提供高性能本地 REST API、SQLite 状态机驱动与 WebSocket 实时事件推送。",
+    url: "https://fastapi.tiangolo.com/",
+  },
+  {
+    name: "React & Vite (Material Design 3)",
+    role: "现代化桌面前端与动效体系",
+    desc: "构建遵循 Material Design 3 规范的响应式工作台、应援色动态主题与流畅过渡动画。",
+    url: "https://react.dev/",
+  },
+  {
+    name: "pywebview · PyInstaller · pystray",
+    role: "Windows 原生桌面封装",
+    desc: "基于系统 Edge WebView2 封装轻量原生窗口、系统托盘常驻、单实例互斥与无黑框后台运行。",
+    url: "https://pywebview.flowrl.com/",
+  },
+  {
+    name: "Pillow & APScheduler",
+    role: "图像处理与定时追更调度",
+    desc: "支持 16:9 封面规范化与可选圆角角标绘制，以及后台周期性频道追更与磁盘自动回收调度。",
+    url: "https://python-pillow.org/",
+  },
+];
+
+const UNLOCK_TAPS = 10;
+
+export const AboutPage: React.FC<Props> = ({
+  system,
+  vtubers,
+  onRefreshSystem,
+  onGoQueue,
+  onToast,
+}) => {
+  const developerMode = Boolean(system?.developer_mode);
+  const appVersion = system?.app_version || "V1.0";
+
+  const [tapCount, setTapCount] = useState(0);
+  const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const lastTapRef = useRef<number>(0);
+
+  const handleIconTap = async () => {
+    const now = Date.now();
+    // Reset combo if user paused more than 3 seconds between taps
+    const next = now - lastTapRef.current > 3000 ? 1 : tapCount + 1;
+    lastTapRef.current = now;
+
+    if (developerMode) {
+      if (next >= 5) {
+        setTapCount(0);
+        onToast("开发者模式已处于开启状态，可在下方导入本地视频测试工作流");
+      } else {
+        setTapCount(next);
+      }
+      return;
+    }
+
+    if (next >= UNLOCK_TAPS) {
+      setTapCount(0);
+      try {
+        await api.saveSettings({ developer_mode: true });
+        await onRefreshSystem();
+        setUnlockDialogOpen(true);
+      } catch (err) {
+        onToast(`开启开发者模式失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+
+    setTapCount(next);
+    if (next >= 6) {
+      onToast(`再连续点击 ${UNLOCK_TAPS - next} 次即可进入开发者模式`);
+    }
+  };
+
+  const handleDisableDeveloperMode = async () => {
+    try {
+      await api.saveSettings({ developer_mode: false });
+      await onRefreshSystem();
+      onToast("已退出开发者模式");
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  return (
+    <div className="md-page-inner">
+      {/* Brand & Version Hero */}
+      <div
+        className="md-card elevated"
+        style={{
+          padding: 28,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 24,
+          flexWrap: "wrap",
+          background:
+            "linear-gradient(135deg, var(--md-sys-color-surface-container-high), var(--md-sys-color-primary-container))",
+        }}
+      >
+        <div className="md-row" style={{ gap: 22, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="md-about-icon-btn"
+            onClick={handleIconTap}
+            title="Auto-Yaki"
+          >
+            <img
+              src="/mascot.png"
+              alt="Auto-Yaki Logo"
+              className="md-mascot-hero-img"
+              style={{ width: 92, height: 92 }}
+            />
+          </button>
+
+          <div>
+            <div className="md-row" style={{ gap: 10, flexWrap: "wrap" }}>
+              <h2 style={{ margin: 0, fontSize: 26 }}>Auto-Yaki</h2>
+              <span className="md-status-pill primary" style={{ fontSize: 13 }}>
+                {appVersion}
+              </span>
+              {developerMode && (
+                <span className="md-status-pill success">
+                  <Icon name="code" size={14} />
+                  开发者模式已开启
+                </span>
+              )}
+            </div>
+            <p
+              className="md-card-subtitle"
+              style={{ marginTop: 6, maxWidth: 620, fontSize: 13.5, color: "var(--md-sys-color-on-surface)" }}
+            >
+              本地化 VTuber 熟肉全自动 / 半自动化工作台：YouTube 频道监控去重 → 外部 AI 听译（Nonoka Sub X / FineSub CLI）→ 应援色多说话人分轨 → FFmpeg 硬字幕压制 → 审片与 B 站合规缓冲投稿 → 灵活磁盘回收。
+            </p>
+            <p className="md-card-subtitle" style={{ marginTop: 6 }}>
+              严格遵循单任务串行（Concurrency = 1）防爆显存与完全解耦架构，不捆绑任何外部 GPL 源码与大型模型权重。
+            </p>
+          </div>
+        </div>
+
+        {developerMode && (
+          <button type="button" className="md-btn outlined sm" onClick={handleDisableDeveloperMode}>
+            退出开发者模式
+          </button>
+        )}
+      </div>
+
+      {/* Developer Mode Panel (visible once unlocked via 10 consecutive taps on the icon) */}
+      {developerMode && (
+        <DevImportCard
+          vtubers={vtubers}
+          onImported={onRefreshSystem}
+          onGoQueue={onGoQueue}
+          onToast={onToast}
+        />
+      )}
+
+      {/* Open-Source Acknowledgments */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <h3 className="md-card-title">致谢开源项目与生态依赖</h3>
+          <p className="md-card-subtitle">
+            Auto-Yaki 的诞生离不开以下优秀开源项目与社区开发者的贡献，在此向所有作者与维护者致以诚挚感谢。
+          </p>
+        </div>
+
+        <div className="md-grid-2">
+          {OPEN_SOURCE_CREDITS.map((item, idx) => (
+            <div
+              key={item.name}
+              className="md-card interactive md-card-stagger"
+              style={{
+                padding: 16,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                ["--stagger" as string]: idx,
+              }}
+            >
+              <div className="md-row-between" style={{ gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: 15 }}>{item.name}</strong>
+                  <div className="md-card-subtitle" style={{ color: "var(--md-sys-color-primary)", fontWeight: 500 }}>
+                    {item.role}
+                  </div>
+                </div>
+                <a
+                  href={item.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="md-btn tonal sm"
+                  style={{ textDecoration: "none", flexShrink: 0 }}
+                >
+                  访问项目 <Icon name="open" size={14} />
+                </a>
+              </div>
+              <p className="md-card-subtitle" style={{ margin: 0, lineHeight: 1.55 }}>
+                {item.desc}
+              </p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* MD3 Developer Mode Unlocked Modal Dialog */}
+      {unlockDialogOpen &&
+        createPortal(
+          <div className="md-dialog-scrim" onClick={() => setUnlockDialogOpen(false)}>
+            <div className="md-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="md-row" style={{ gap: 12 }}>
+                <span
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 14,
+                    background: "var(--md-sys-color-primary-container)",
+                    color: "var(--md-sys-color-on-primary-container)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Icon name="code" size={24} />
+                </span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 19 }}>你已进入开发者模式</h3>
+                  <div className="md-card-subtitle">Auto-Yaki {appVersion} · Developer Mode</div>
+                </div>
+              </div>
+
+              <p style={{ margin: 0, lineHeight: 1.65, fontSize: 14 }}>
+                你已进入开发者模式，解锁新功能：可以使用<strong>本地视频导入</strong>进入工作流以测试使用过程。
+              </p>
+              <p className="md-card-subtitle" style={{ margin: 0 }}>
+                现在可以直接在「关于」页下方或「任务队列」页顶部导入本地 MP4/MKV/WebM 视频，完整体验 AI 听译、应援色分轨、Nonoka 同步、FFmpeg 硬压与审片投稿全流程。
+              </p>
+
+              <div className="md-row" style={{ justifyContent: "flex-end", marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="md-btn filled"
+                  onClick={() => setUnlockDialogOpen(false)}
+                >
+                  开始使用
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+};

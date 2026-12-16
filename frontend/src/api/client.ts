@@ -153,6 +153,23 @@ export const api = {
     }),
   clearBilibiliCookies: () =>
     req<CookieStatusItem>("/api/settings/cookies/bilibili", { method: "DELETE" }),
+
+  devPickLocalFile: (kind: "video" | "image" = "video") =>
+    req<{ path: string }>("/api/dev/pick-local-file", {
+      method: "POST",
+      body: JSON.stringify({ kind }),
+    }),
+  devImportLocalVideo: (payload: {
+    video_path: string;
+    title?: string;
+    vtuber_id?: number | null;
+    thumbnail_path?: string;
+    source_url?: string;
+  }) =>
+    req<VideoRecord>("/api/dev/import-local-video", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function connectEventStream(onEvent: (ev: LiveEvent) => void): () => void {
