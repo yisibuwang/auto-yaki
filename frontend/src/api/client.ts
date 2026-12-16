@@ -86,6 +86,16 @@ export const api = {
   pauseQueue: () => req("/api/queue/pause", { method: "POST" }),
   resumeQueue: () => req("/api/queue/resume", { method: "POST" }),
   pollNow: () => req<{ discovered: Record<string, string[]> }>("/api/monitor/poll", { method: "POST" }),
+  enqueueVideoUrl: (payload: {
+    url: string;
+    vtuber_id?: number | null;
+    title?: string;
+    force_requeue?: boolean;
+  }) =>
+    req<{ video: VideoRecord; requeued: boolean; matched_vtuber: string }>("/api/videos/enqueue-url", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   getStorage: () => req<StorageSummary>("/api/storage"),
   runCleanup: (videoRowIds?: number[]) =>

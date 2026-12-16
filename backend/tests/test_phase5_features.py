@@ -507,3 +507,90 @@ def test_developer_mode_gate_and_local_video_import_workflow(tmp_path: Path) -> 
     # Original user file untouched
     assert local_mp4.is_file()
 
+
+def test_enqueue_single_video_url_validation_auto_match_dedup_and_requeue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import routes as routes_mod
+    from app.pipeline.monitor import parse_youtube_video_id
+
+    # 1) URL parsing across watch, youtu.be, shorts, live
+    assert parse_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s") == "dQw4w9WgXcQ"
+    assert parse_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc") == "dQw4w9WgXcQ"
+    assert parse_youtube_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert parse_youtube_video_id("https://www.youtube.com/live/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert parse_youtube_video_id("https://www.youtube.com/@HoshimachiSuisei") == ""
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    client = TestClient(app)
+
+    # Create a VTuber profile to verify automatic channel_id binding
+    vtb = repo.create_vtuber(
+        VtuberCreate(
+            name="星街彗星",
+            channel_id="UC5CwaMl1eIgY8h02uZw7u8A",
+            channel_url="https://www.youtube.com/channel/UC5CwaMl1eIgY8h02uZw7u8A",
+            primary_color="#38BDF8",
+        )
+    )
+
+    # 2) Reject non-HTTP or channel-only URLs
+    assert client.post("/api/videos/enqueue-url", json={"url": "not-a-url"}).status_code == 400
+    assert (
+        client.post("/api/videos/enqueue-url", json={"url": "https://www.youtube.com/@HoshimachiSuisei"}).status_code
+        == 400
+    )
+
+    # Mock yt-dlp binary resolution + metadata probe
+    monkeypatch.setattr(routes_mod, "resolve_tool_executable", lambda *args, **kwargs: "yt-dlp")
+
+    def _fake_probe(url: str, **kwargs: Any) -> tuple[dict[str, Any], str]:
+        if "LIVE1234567" in url:
+            return {"id": "LIVE1234567", "live_status": "is_live", "title": "正在直播"}, ""
+        return (
+            {
+                "id": "dQw4w9WgXcQ",
+                "title": "【歌枠】夜空の歌",
+                "description": "Original stream description",
+                "duration": 620,
+                "upload_date": "20261216",
+                "channel_id": "UC5CwaMl1eIgY8h02uZw7u8A",
+                "live_status": "was_live",
+                "availability": "public",
+            },
+            "",
+        )
+
+    monkeypatch.setattr(routes_mod, "probe_single_video_url", _fake_probe)
+
+    # 3) Live stream rejected cleanly
+    live_resp = client.post("/api/videos/enqueue-url", json={"url": "https://youtu.be/LIVE1234567"})
+    assert live_resp.status_code == 400
+
+    # 4) Valid YouTube URL -> enqueued as QUEUED_DOWNLOAD and auto-matched to VTuber!
+    ok = client.post("/api/videos/enqueue-url", json={"url": "https://youtu.be/dQw4w9WgXcQ?si=share"})
+    assert ok.status_code == 201
+    body = ok.json()
+    assert body["requeued"] is False
+    assert body["matched_vtuber"] == "星街彗星"
+    assert body["video"]["video_id"] == "dQw4w9WgXcQ"
+    assert body["video"]["vtuber_id"] == vtb.id
+    assert body["video"]["status"] == "QUEUED_DOWNLOAD"
+    assert body["video"]["published_at"] == "2026-12-16"
+    assert body["video"]["duration_sec"] == 620
+
+    # 5) Duplicate while queued returns 409
+    dup = client.post("/api/videos/enqueue-url", json={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"})
+    assert dup.status_code == 409
+
+    # 6) Failed video can be re-queued seamlessly by submitting the link again
+    repo.update_video(body["video"]["id"], status=VideoStatus.FAILED, error_msg="network glitch")
+    requeued = client.post("/api/videos/enqueue-url", json={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"})
+    assert requeued.status_code == 201
+    assert requeued.json()["requeued"] is True
+    assert requeued.json()["video"]["status"] == "QUEUED_DOWNLOAD"
+    assert requeued.json()["video"]["error_msg"] == ""
+
+

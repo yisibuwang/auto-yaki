@@ -44,7 +44,11 @@ from ..db.models import (
 )
 from ..db.repository import Repository
 from ..pipeline.cleaner import DiskCleaner
-from ..pipeline.monitor import resolve_youtube_channel
+from ..pipeline.monitor import (
+    parse_youtube_video_id,
+    probe_single_video_url,
+    resolve_youtube_channel,
+)
 from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
 from ..pipeline.uploader import BiliupUploader, UploadRequest
@@ -126,6 +130,13 @@ class DevImportLocalVideoPayload(BaseModel):
     vtuber_id: int | None = None
     thumbnail_path: str = ""
     source_url: str = ""
+
+
+class EnqueueVideoUrlPayload(BaseModel):
+    url: str
+    vtuber_id: int | None = None
+    title: str = ""
+    force_requeue: bool = False
 
 
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
@@ -787,6 +798,166 @@ def create_router(
     @router.post("/api/monitor/poll")
     def trigger_poll() -> dict[str, Any]:
         return {"discovered": scheduler.trigger_poll_now()}
+
+    @router.post("/api/videos/enqueue-url", status_code=201)
+    def enqueue_video_url(payload: EnqueueVideoUrlPayload) -> dict[str, Any]:
+        """Validate, probe, deduplicate, and enqueue a single video URL into the full automated pipeline."""
+        raw_url = payload.url.strip()
+        if not raw_url or not raw_url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="请输入以 http:// 或 https:// 开头的有效视频链接")
+
+        # Reject obvious channel/playlist-only URLs so users aren't confused
+        yt_vid = parse_youtube_video_id(raw_url)
+        lower_url = raw_url.lower()
+        if ("youtube.com/" in lower_url or "youtu.be/" in lower_url) and not yt_vid:
+            if any(seg in lower_url for seg in ("/@", "/channel/", "/c/", "/user/")):
+                raise HTTPException(
+                    status_code=400,
+                    detail="检测到这是 YouTube 频道主页链接；请粘贴单个视频链接，或前往「VTB 档案」添加频道自动追更。",
+                )
+            if "/playlist?" in lower_url:
+                raise HTTPException(status_code=400, detail="暂不支持直接导入整个播放列表，请粘贴单个视频链接。")
+
+        vtuber = repo.get_vtuber(payload.vtuber_id) if payload.vtuber_id is not None else None
+        if payload.vtuber_id is not None and vtuber is None:
+            raise HTTPException(status_code=404, detail="所选 VTB 档案不存在")
+
+        dl_cfg = repo.get_setting("download", {}) or {}
+        proxy = str(repo.get_setting("proxy", "") or "")
+        in_app_cookies = config.cookies_dir / "youtube_cookies.txt"
+        cookies_file = str(dl_cfg.get("cookies_file") or "")
+        if not cookies_file and in_app_cookies.is_file():
+            cookies_file = str(in_app_cookies)
+        yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
+
+        meta: dict[str, Any] = {}
+        probe_err = ""
+        canonical_url = f"https://www.youtube.com/watch?v={yt_vid}" if yt_vid else raw_url
+
+        if yt_dlp_bin:
+            try:
+                meta, probe_err = probe_single_video_url(
+                    canonical_url,
+                    yt_dlp_bin=yt_dlp_bin,
+                    proxy=proxy,
+                    cookies_file=cookies_file,
+                )
+            except Exception as exc:  # noqa: BLE001
+                probe_err = str(exc)
+        elif not yt_vid:
+            raise HTTPException(
+                status_code=400,
+                detail="未检测到 yt-dlp，无法解析非 YouTube 链接；请先前往「环境配置」一键下载 yt-dlp。",
+            )
+
+        # Reject private / unavailable / live streams when metadata is available or stderr explicitly reports it
+        live_status = str(meta.get("live_status") or "")
+        availability = str(meta.get("availability") or "")
+        if live_status in {"is_live", "is_upcoming", "post_live"}:
+            raise HTTPException(
+                status_code=400,
+                detail="该视频当前正在直播、尚未开播或刚结束转码，请等待回放生成后再加入队列。",
+            )
+        if availability in {"subscriber_only", "private", "premium_only"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该视频权限受限（{availability}），无法自动下载处理。",
+            )
+        if not meta and probe_err:
+            low_err = probe_err.lower()
+            if any(k in low_err for k in ("private video", "members-only", "video unavailable", "premieres in")):
+                raise HTTPException(status_code=400, detail=f"无法获取该视频：{probe_err.splitlines()[-1][:200]}")
+
+        if yt_vid:
+            platform = "youtube"
+            video_id = yt_vid
+        elif meta.get("id"):
+            platform = str(meta.get("extractor_key") or meta.get("extractor") or "web").strip().lower() or "web"
+            video_id = str(meta["id"]).strip()
+            canonical_url = str(meta.get("webpage_url") or raw_url)
+        else:
+            detail = probe_err.splitlines()[-1][:200] if probe_err else "未能识别该视频链接，请确认链接有效且网络/代理可用。"
+            raise HTTPException(status_code=400, detail=f"视频链接解析失败：{detail}")
+
+        # Auto-match VTuber profile by YouTube channel_id when user did not explicitly select one
+        if vtuber is None and meta.get("channel_id"):
+            meta_cid = str(meta["channel_id"]).strip()
+            for candidate_vtb in repo.list_vtubers():
+                if candidate_vtb.channel_id == meta_cid:
+                    vtuber = candidate_vtb
+                    break
+
+        # Normalize published_at cleanly
+        published_at = ""
+        if meta.get("timestamp"):
+            try:
+                published_at = (
+                    datetime.fromtimestamp(float(meta["timestamp"]), tz=timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            except (ValueError, TypeError, OSError):
+                published_at = ""
+        elif meta.get("upload_date") and len(str(meta["upload_date"])) == 8:
+            ud = str(meta["upload_date"])
+            published_at = f"{ud[0:4]}-{ud[4:6]}-{ud[6:8]}"
+
+        title_orig = payload.title.strip() or str(meta.get("title") or "").strip() or video_id
+        desc_orig = str(meta.get("description") or "")
+        duration_sec = int(round(float(meta.get("duration") or 0)))
+
+        # Deduplication & safe re-queue handling
+        existing = repo.get_video_by_external_id(platform, video_id)
+        if existing is not None:
+            can_requeue = existing.status in {VideoStatus.FAILED, VideoStatus.SKIPPED, VideoStatus.CLEANED}
+            if not can_requeue and not payload.force_requeue:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"该视频已在队列中（当前状态：{existing.status.value}），无需重复添加。",
+                )
+            updated = repo.update_video(
+                existing.id,
+                vtuber_id=vtuber.id if vtuber else existing.vtuber_id,
+                title_orig=title_orig or existing.title_orig,
+                desc_orig=desc_orig or existing.desc_orig,
+                published_at=published_at or existing.published_at,
+                duration_sec=duration_sec or existing.duration_sec,
+                live_status=live_status or existing.live_status,
+                status=VideoStatus.QUEUED_DOWNLOAD,
+                error_msg="",
+            ) or existing
+            events.publish(
+                "monitor.polled",
+                {"source": "manual_url_requeue", "video_id": updated.video_id, "row_id": updated.id},
+            )
+            return {
+                "video": updated.model_dump(),
+                "requeued": True,
+                "matched_vtuber": vtuber.name if vtuber else "",
+            }
+
+        rec, _ = repo.upsert_discovered_video(
+            platform=platform,
+            video_id=video_id,
+            source_url=canonical_url,
+            vtuber_id=vtuber.id if vtuber else None,
+            title_orig=title_orig,
+            desc_orig=desc_orig,
+            published_at=published_at,
+            duration_sec=duration_sec,
+            live_status=live_status,
+            status=VideoStatus.QUEUED_DOWNLOAD,
+            keep_forever=vtuber.keep_forever if vtuber else False,
+        )
+        events.publish(
+            "monitor.polled",
+            {"source": "manual_url", "video_id": rec.video_id, "row_id": rec.id},
+        )
+        return {
+            "video": rec.model_dump(),
+            "requeued": False,
+            "matched_vtuber": vtuber.name if vtuber else "",
+        }
 
     # ------------------------------------------------------------------
     # Developer Mode: Local Video Workflow Test Import

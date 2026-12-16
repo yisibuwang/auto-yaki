@@ -183,12 +183,9 @@ export const AboutPage: React.FC<Props> = ({
             </div>
             <p
               className="md-card-subtitle"
-              style={{ marginTop: 6, maxWidth: 620, fontSize: 13.5, color: "var(--md-sys-color-on-surface)" }}
+              style={{ marginTop: 6, maxWidth: 560, fontSize: 13.5, color: "var(--md-sys-color-on-surface)" }}
             >
-              本地化 VTuber 熟肉全自动 / 半自动化工作台：YouTube 频道监控去重 → 外部 AI 听译（Nonoka Sub X / FineSub CLI）→ 应援色多说话人分轨 → FFmpeg 硬字幕压制 → 审片与 B 站合规缓冲投稿 → 灵活磁盘回收。
-            </p>
-            <p className="md-card-subtitle" style={{ marginTop: 6 }}>
-              严格遵循单任务串行（Concurrency = 1）防爆显存与完全解耦架构，不捆绑任何外部 GPL 源码与大型模型权重。
+              面向 VTuber 熟肉的本地自动化工作台：追更下载、AI 听译分色、硬字幕压制与 B 站合规投稿一站式完成。
             </p>
           </div>
         </div>

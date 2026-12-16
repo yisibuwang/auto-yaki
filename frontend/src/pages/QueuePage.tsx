@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
 import { DevImportCard } from "../components/DevImportCard";
@@ -10,6 +10,8 @@ interface Props {
   videos: VideoRecord[];
   vtubers: Vtuber[];
   developerMode?: boolean;
+  autoOpenUrlForm?: boolean;
+  onConsumeAutoOpen?: () => void;
   onRefresh: () => Promise<void>;
   onOpenReview: (videoId: number) => void;
   onToast: (msg: string) => void;
@@ -41,13 +43,59 @@ export const QueuePage: React.FC<Props> = ({
   videos,
   vtubers,
   developerMode = false,
+  autoOpenUrlForm = false,
+  onConsumeAutoOpen,
   onRefresh,
   onOpenReview,
   onToast,
 }) => {
   const [filter, setFilter] = useState("all");
+  const [showUrlForm, setShowUrlForm] = useState(false);
+  const [urlInput, setUrlInput] = useState("");
+  const [urlVtuberId, setUrlVtuberId] = useState("");
+  const [urlTitle, setUrlTitle] = useState("");
+  const [submittingUrl, setSubmittingUrl] = useState(false);
   const [showDevImport, setShowDevImport] = useState(false);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   const vtbMap = new Map(vtubers.map((v) => [v.id, v]));
+
+  useEffect(() => {
+    if (autoOpenUrlForm) {
+      setShowUrlForm(true);
+      onConsumeAutoOpen?.();
+      window.setTimeout(() => urlInputRef.current?.focus(), 80);
+    }
+  }, [autoOpenUrlForm, onConsumeAutoOpen]);
+
+  const handleEnqueueUrl = async () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) {
+      onToast("请粘贴要处理的视频链接（如 YouTube 视频链接）");
+      return;
+    }
+    setSubmittingUrl(true);
+    try {
+      const res = await api.enqueueVideoUrl({
+        url: trimmed,
+        vtuber_id: urlVtuberId ? Number(urlVtuberId) : null,
+        title: urlTitle.trim(),
+      });
+      setUrlInput("");
+      setUrlTitle("");
+      setShowUrlForm(false);
+      await onRefresh();
+      const matchHint = res.matched_vtuber ? `（已绑定 VTB：${res.matched_vtuber}）` : "";
+      onToast(
+        res.requeued
+          ? `已重新入队并开始全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}`
+          : `已加入全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}`
+      );
+    } catch (err) {
+      onToast(`添加失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSubmittingUrl(false);
+    }
+  };
 
   const currentFilter = FILTERS.find((f) => f.id === filter);
   const filtered = currentFilter?.statuses
@@ -82,6 +130,18 @@ export const QueuePage: React.FC<Props> = ({
           <p className="md-card-subtitle">严格单任务执行，支持断点重试、改色重压与跳转审片台。</p>
         </div>
         <div className="md-row" style={{ flexWrap: "wrap", gap: 8 }}>
+          <button
+            type="button"
+            className={`md-btn ${showUrlForm ? "tonal" : "filled"} sm`}
+            onClick={() => {
+              const next = !showUrlForm;
+              setShowUrlForm(next);
+              if (next) window.setTimeout(() => urlInputRef.current?.focus(), 80);
+            }}
+          >
+            <Icon name={showUrlForm ? "close" : "add"} size={16} />
+            {showUrlForm ? "收起链接添加" : "添加视频链接"}
+          </button>
           {developerMode && (
             <button
               type="button"
@@ -105,6 +165,88 @@ export const QueuePage: React.FC<Props> = ({
           ))}
         </div>
       </div>
+
+      {showUrlForm && (
+        <div
+          className="md-card outlined md-card-reveal"
+          style={{
+            borderWidth: 2,
+            borderColor: "var(--md-sys-color-primary)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+            <div>
+              <h3 className="md-card-title" style={{ margin: 0 }}>
+                输入视频链接加入全自动流程
+              </h3>
+              <p className="md-card-subtitle">
+                自动探测标题、时长与频道归属（自动去重并拦截直播中/私密视频），随即按序执行下载 → AI 听译 → 分色硬压 → 审片。
+              </p>
+            </div>
+          </div>
+
+          <div className="md-grid-3">
+            <label className="md-field" style={{ gridColumn: "span 2" }}>
+              <span className="md-field-label">视频链接 *（支持 YouTube 普通视频 / Shorts / 直播回放等链接）</span>
+              <input
+                ref={urlInputRef}
+                className="md-input"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !submittingUrl) {
+                    e.preventDefault();
+                    handleEnqueueUrl();
+                  }
+                }}
+                placeholder="例如：https://www.youtube.com/watch?v=... 或 https://youtu.be/..."
+              />
+            </label>
+
+            <label className="md-field">
+              <span className="md-field-label">绑定 VTB 档案（可选，默认自动匹配）</span>
+              <select
+                className="md-select"
+                value={urlVtuberId}
+                onChange={(e) => setUrlVtuberId(e.target.value)}
+              >
+                <option value="">自动按频道匹配 / 默认配置</option>
+                {vtubers.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name} ({v.primary_color})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+            <input
+              className="md-input"
+              style={{ flex: 1, minWidth: 240 }}
+              value={urlTitle}
+              onChange={(e) => setUrlTitle(e.target.value)}
+              placeholder="可选：自定义原标题（留空自动通过 yt-dlp 获取原视频标题）"
+            />
+            <button
+              type="button"
+              className="md-btn filled"
+              disabled={submittingUrl || !urlInput.trim()}
+              onClick={handleEnqueueUrl}
+            >
+              <Icon
+                name={submittingUrl ? "refresh" : "play"}
+                size={18}
+                className={submittingUrl ? "md-spin" : undefined}
+              />
+              {submittingUrl ? "解析并入队中..." : "加入全自动烤肉队列"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {developerMode && showDevImport && (
         <DevImportCard

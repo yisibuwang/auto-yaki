@@ -18,6 +18,57 @@ from ..db.repository import Repository
 from ..system.process import hidden_subprocess_kwargs
 
 _CHANNEL_ID_RE = re.compile(r"\b(UC[0-9A-Za-z_-]{22})\b")
+_YOUTUBE_VIDEO_PATTERNS = (
+    re.compile(r"(?:youtube\.com/watch\?[^#\s]*\bv=)([0-9A-Za-z_-]{11})"),
+    re.compile(r"(?:youtu\.be/)([0-9A-Za-z_-]{11})"),
+    re.compile(r"(?:youtube\.com/(?:shorts|live|embed)/)([0-9A-Za-z_-]{11})"),
+)
+
+
+def parse_youtube_video_id(url: str) -> str:
+    """Extract an 11-character YouTube video ID from standard watch/shorts/live/youtu.be URLs."""
+    cleaned = url.strip()
+    for pat in _YOUTUBE_VIDEO_PATTERNS:
+        m = pat.search(cleaned)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def probe_single_video_url(
+    url: str,
+    *,
+    yt_dlp_bin: str = "yt-dlp",
+    proxy: str = "",
+    cookies_file: str = "",
+    timeout: float = 30.0,
+) -> tuple[dict[str, Any], str]:
+    """Run `yt-dlp --dump-json --no-playlist --skip-download` for a user-submitted video URL.
+
+    Returns `(metadata_dict, stderr_message)`.
+    """
+    cmd = [yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
+    if proxy:
+        cmd.extend(["--proxy", proxy])
+    if cookies_file:
+        cmd.extend(["--cookies", cookies_file])
+    cmd.append(url)
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return {}, (completed.stderr or "").strip()
+    try:
+        return json.loads(completed.stdout.splitlines()[0]), ""
+    except (json.JSONDecodeError, IndexError):
+        return {}, (completed.stderr or "无法解析视频元数据 JSON").strip()
 _HTML_CHANNEL_PATTERNS = (
     re.compile(r'<link\s+rel="canonical"\s+href="https://www\.youtube\.com/channel/(UC[0-9A-Za-z_-]{22})"'),
     re.compile(r'"externalId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"'),

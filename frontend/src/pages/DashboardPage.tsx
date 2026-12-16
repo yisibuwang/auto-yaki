@@ -9,6 +9,7 @@ interface Props {
   vtubers: Vtuber[];
   events: LiveEvent[];
   onOpenReview: (videoId: number) => void;
+  onAddVideoUrl: () => void;
   onNavigate: (tab: "vtubers" | "queue" | "review" | "bilibili" | "storage" | "environment" | "settings") => void;
   onTogglePause: () => void;
 }
@@ -19,6 +20,7 @@ export const DashboardPage: React.FC<Props> = ({
   vtubers,
   events,
   onOpenReview,
+  onAddVideoUrl,
   onNavigate,
   onTogglePause,
 }) => {
@@ -160,16 +162,28 @@ export const DashboardPage: React.FC<Props> = ({
               </p>
             </div>
           </div>
-          <div className="md-row" style={{ flexShrink: 0 }}>
+          <div className="md-row" style={{ flexShrink: 0, flexWrap: "wrap", gap: 10 }}>
             {vtubers.length === 0 ? (
-              <button className="md-btn filled" onClick={() => onNavigate("vtubers")}>
-                <Icon name="add" size={18} />
-                添加第一位 VTB
-              </button>
+              <>
+                <button className="md-btn filled" onClick={() => onNavigate("vtubers")}>
+                  <Icon name="add" size={18} />
+                  添加第一位 VTB
+                </button>
+                <button className="md-btn tonal" onClick={onAddVideoUrl}>
+                  <Icon name="play" size={18} />
+                  或添加视频链接开始烤肉
+                </button>
+              </>
             ) : (
-              <button className="md-btn tonal" onClick={() => onNavigate("vtubers")}>
-                管理 VTB 档案
-              </button>
+              <>
+                <button className="md-btn tonal" onClick={() => onNavigate("vtubers")}>
+                  管理 VTB 档案
+                </button>
+                <button className="md-btn filled" onClick={onAddVideoUrl}>
+                  <Icon name="add" size={18} />
+                  添加视频链接开始烤肉
+                </button>
+              </>
             )}
           </div>
         </div>

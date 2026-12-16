@@ -50,6 +50,7 @@ export const App: React.FC = () => {
   const [videos, setVideos] = useState<VideoRecord[]>([]);
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [reviewVideoId, setReviewVideoId] = useState<number | null>(null);
+  const [openQueueUrlForm, setOpenQueueUrlForm] = useState(false);
   const [toast, setToast] = useState<string>("");
   const [polling, setPolling] = useState(false);
 
@@ -242,6 +243,10 @@ export const App: React.FC = () => {
                 events={events}
                 onTogglePause={handleTogglePause}
                 onNavigate={(next) => setTab(next)}
+                onAddVideoUrl={() => {
+                  setOpenQueueUrlForm(true);
+                  setTab("queue");
+                }}
                 onOpenReview={(id) => {
                   setReviewVideoId(id);
                   setTab("review");
@@ -258,6 +263,8 @@ export const App: React.FC = () => {
                 videos={videos}
                 vtubers={vtubers}
                 developerMode={Boolean(system?.developer_mode)}
+                autoOpenUrlForm={openQueueUrlForm}
+                onConsumeAutoOpen={() => setOpenQueueUrlForm(false)}
                 onRefresh={refreshAll}
                 onToast={showToast}
                 onOpenReview={(id) => {

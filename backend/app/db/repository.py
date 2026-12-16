@@ -288,10 +288,12 @@ class Repository:
         if not fields:
             return self.get_video(row_id)
         allowed = {
+            "vtuber_id",
             "title_orig",
             "title_zh",
             "desc_orig",
             "desc_zh",
+            "published_at",
             "duration_sec",
             "live_status",
             "status",
