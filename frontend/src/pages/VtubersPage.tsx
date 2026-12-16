@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import type { VoiceprintRecord, Vtuber } from "../api/types";
 import { Icon } from "../components/Icon";
@@ -278,10 +279,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         </div>
       )}
 
-      {/* MD3 Side Sheet Editor */}
-      {sheetOpen && (
-        <div className="md-scrim" onClick={() => setSheetOpen(false)}>
-          <div className="md-side-sheet" onClick={(e) => e.stopPropagation()}>
+      {/* MD3 Side Sheet Editor rendered via Portal so viewport height is never clipped */}
+      {sheetOpen &&
+        createPortal(
+          <div className="md-scrim" onClick={() => setSheetOpen(false)}>
+            <div className="md-side-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="md-side-sheet-header">
               <h3 style={{ margin: 0 }}>{editingId == null ? "添加 VTB 档案" : "编辑 VTB 档案"}</h3>
               <button className="md-icon-btn" onClick={() => setSheetOpen(false)}>
@@ -507,8 +509,9 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
               </button>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   );
 };

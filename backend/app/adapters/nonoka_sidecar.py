@@ -206,6 +206,9 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
     def get_capabilities(self) -> dict[str, Any]:
         return self._request("GET", "/v1/capabilities")
 
+    def get_settings(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/settings")
+
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": 1,
@@ -223,11 +226,18 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
             "diarization": req.diarization,
             "projection": req.projection,
             "knowledge": req.knowledge,
+            "correction": {
+                "media": req.correction_media,
+                "difficulty": req.correction_difficulty,
+                "fast": req.correction_fast,
+            },
         }
         if req.knowledge_subjects:
             payload["knowledge_subjects"] = list(req.knowledge_subjects)
         if req.transcription_engine:
             payload["transcription"] = {"engine": req.transcription_engine}
+        if req.llm_model:
+            payload["llm_model"] = req.llm_model
         return self._request("POST", "/v1/tasks", json_body=payload, timeout=60.0)
 
     def get_task_status(self, task_id: str) -> dict[str, Any]:

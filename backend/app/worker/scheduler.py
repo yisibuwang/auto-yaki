@@ -8,6 +8,7 @@ from ..config import AppConfig
 from ..db.repository import Repository
 from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.monitor import YouTubeMonitor
+from ..pipeline.tool_installer import resolve_tool_executable
 from .runner import EventHub
 
 
@@ -49,9 +50,12 @@ class PollScheduler:
     def trigger_poll_now(self) -> dict[str, list[str]]:
         proxy = str(self.repo.get_setting("proxy", "") or "")
         dl_cfg = self.repo.get_setting("download", {}) or {}
+        yt_dlp_bin = resolve_tool_executable(
+            "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
+        ) or "yt-dlp"
         monitor = YouTubeMonitor(
             self.repo,
-            yt_dlp_bin=str(dl_cfg.get("yt_dlp_bin") or "yt-dlp"),
+            yt_dlp_bin=yt_dlp_bin,
             proxy=proxy,
             cooldown_minutes=self.config.post_stream_cooldown_minutes,
         )

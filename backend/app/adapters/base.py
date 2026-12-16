@@ -43,6 +43,10 @@ class SubtitleTaskRequest(BaseModel):
     knowledge: str = "read"
     knowledge_subjects: list[str] = Field(default_factory=list)
     transcription_engine: str | None = None
+    llm_model: str = ""
+    correction_media: str = "audio"  # text | audio | video
+    correction_difficulty: str = "intermediate"  # quality | intermediate | efficiency
+    correction_fast: str = "auto"  # auto | off
 
 
 class SubtitleEngineAdapter(ABC):

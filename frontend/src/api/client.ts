@@ -1,9 +1,12 @@
 import type {
+  CookieStatusItem,
   LiveEvent,
+  NonokaCapabilities,
   PublishMode,
   ReviewBundle,
   StorageSummary,
   SystemStatus,
+  ToolCatalogItem,
   VideoRecord,
   VideoStatus,
   VoiceprintRecord,
@@ -92,6 +95,32 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ enabled }),
     }),
+
+  getNonokaCapabilities: () => req<NonokaCapabilities>("/api/system/nonoka-capabilities"),
+
+  getToolsCatalog: () => req<ToolCatalogItem[]>("/api/tools/catalog"),
+  installTool: (toolId: string) =>
+    req<{ tool_id: string; status: string }>("/api/tools/install", {
+      method: "POST",
+      body: JSON.stringify({ tool_id: toolId }),
+    }),
+
+  getCookiesStatus: () =>
+    req<{ youtube: CookieStatusItem; bilibili: CookieStatusItem }>("/api/settings/cookies/status"),
+  saveYoutubeCookies: (content: string) =>
+    req<CookieStatusItem>("/api/settings/cookies/youtube", {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+  clearYoutubeCookies: () =>
+    req<CookieStatusItem>("/api/settings/cookies/youtube", { method: "DELETE" }),
+  saveBilibiliCookies: (content: string) =>
+    req<CookieStatusItem>("/api/settings/cookies/bilibili", {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+  clearBilibiliCookies: () =>
+    req<CookieStatusItem>("/api/settings/cookies/bilibili", { method: "DELETE" }),
 };
 
 export function connectEventStream(onEvent: (ev: LiveEvent) => void): () => void {

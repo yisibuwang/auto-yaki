@@ -26,6 +26,7 @@ from ..pipeline.downloader import DownloadConfig, YouTubeDownloader
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
 from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.renderer import RenderConfig, VideoRenderer
+from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
 
 
@@ -163,9 +164,12 @@ class SerialWorker:
         if self._renderer_factory is not None:
             return self._renderer_factory()
         render_raw = self.repo.get_setting("render", {}) or {}
+        ffmpeg_bin = resolve_tool_executable(
+            "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+        ) or "ffmpeg"
         return VideoRenderer(
             RenderConfig(
-                ffmpeg_bin=str(render_raw.get("ffmpeg_bin") or "ffmpeg"),
+                ffmpeg_bin=ffmpeg_bin,
                 prefer_nvenc=bool(render_raw.get("prefer_nvenc", True)),
                 crf=int(render_raw.get("crf") or 21),
                 preset=str(render_raw.get("preset") or "medium"),
@@ -221,13 +225,23 @@ class SerialWorker:
         )
         work_dir = self._work_dir(video)
         dl_cfg_raw = self.repo.get_setting("download", {}) or {}
+        in_app_yt_cookies = self.config.cookies_dir / "youtube_cookies.txt"
+        cookies_file = str(dl_cfg_raw.get("cookies_file") or "")
+        if not cookies_file and in_app_yt_cookies.is_file():
+            cookies_file = str(in_app_yt_cookies)
+        yt_dlp_bin = resolve_tool_executable(
+            "yt-dlp", self.config.tools_dir, str(dl_cfg_raw.get("yt_dlp_bin") or "")
+        ) or "yt-dlp"
+        node_bin = resolve_tool_executable(
+            "node", self.config.tools_dir, str(dl_cfg_raw.get("node_bin") or "")
+        )
         dl_cfg = DownloadConfig(
-            yt_dlp_bin=str(dl_cfg_raw.get("yt_dlp_bin") or "yt-dlp"),
+            yt_dlp_bin=yt_dlp_bin,
             proxy=str(self.repo.get_setting("proxy", "") or ""),
-            cookies_file=str(dl_cfg_raw.get("cookies_file") or ""),
+            cookies_file=cookies_file,
             pot_server_home=str(dl_cfg_raw.get("pot_server_home") or ""),
             pot_plugin_dir=str(dl_cfg_raw.get("pot_plugin_dir") or ""),
-            node_bin=str(dl_cfg_raw.get("node_bin") or ""),
+            node_bin=node_bin,
             max_height=int(dl_cfg_raw.get("max_height") or 1080),
         )
         downloader = YouTubeDownloader(dl_cfg)
@@ -319,7 +333,11 @@ class SerialWorker:
                 projection="document",
                 knowledge=str(ai_cfg.get("knowledge") or ("read" if vtuber and vtuber.knowledge_subject else "none")),
                 knowledge_subjects=[vtuber.knowledge_subject] if vtuber and vtuber.knowledge_subject else [],
-                transcription_engine=ai_cfg.get("transcription_engine") or None,
+                transcription_engine=str(ai_cfg.get("transcription_engine") or "") or None,
+                llm_model=str(ai_cfg.get("llm_model") or "").strip(),
+                correction_media=str(ai_cfg.get("correction_media") or "audio"),
+                correction_difficulty=str(ai_cfg.get("correction_difficulty") or "intermediate"),
+                correction_fast=str(ai_cfg.get("correction_fast") or "auto"),
             )
             snapshot = adapter.start_task(task_req)
             task_id = str(snapshot.get("task_id") or "")

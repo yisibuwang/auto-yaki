@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import shutil
 import sqlite3
+import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..adapters.nonoka_detector import NonokaDetector
+from ..adapters.nonoka_sidecar import NonokaExternalAdapter
 from ..config import AppConfig
 from ..db.models import (
     CleanupPolicy,
@@ -28,6 +30,7 @@ from ..db.models import (
 from ..db.repository import Repository
 from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.notifier import NotificationConfig, Notifier
+from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
 from ..pipeline.uploader import BiliupUploader, UploadRequest
 from ..pipeline.voiceprint import (
     extract_embedding_via_nonoka,
@@ -76,6 +79,30 @@ class AutostartPayload(BaseModel):
     enabled: bool
 
 
+class CookieTextPayload(BaseModel):
+    content: str
+
+
+class ToolInstallPayload(BaseModel):
+    tool_id: str
+
+
+def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
+    if not path.is_file():
+        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": ""}
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        if is_json:
+            parsed = json.loads(text)
+            count = len(parsed) if isinstance(parsed, (dict, list)) else 1
+        else:
+            count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
+        return {"configured": count > 0, "line_count": count, "path": str(path), "updated_at": mtime}
+    except Exception:  # noqa: BLE001
+        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": ""}
+
+
 def create_router(
     config: AppConfig,
     repo: Repository,
@@ -87,6 +114,16 @@ def create_router(
 ) -> APIRouter:
     router = APIRouter()
     autostart_mgr = autostart or AutostartManager()
+    tool_install_state: dict[str, dict[str, Any]] = {}
+    tool_install_lock = threading.Lock()
+
+    def _build_detector() -> NonokaDetector:
+        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
+        return NonokaDetector(
+            data_dir_override=nonoka_cfg.get("data_dir") or None,
+            source_dir_override=nonoka_cfg.get("source_dir") or None,
+            python_override=nonoka_cfg.get("python_path") or None,
+        )
 
     def _video_work_dir(video: Any) -> Path:
         if video.work_dir:
@@ -98,16 +135,20 @@ def create_router(
     # ------------------------------------------------------------------
     @router.get("/api/system/status")
     def system_status() -> dict[str, Any]:
-        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
-        detector = NonokaDetector(
-            data_dir_override=nonoka_cfg.get("data_dir") or None,
-            source_dir_override=nonoka_cfg.get("source_dir") or None,
-            python_override=nonoka_cfg.get("python_path") or None,
-        )
-        detection = detector.detect()
-        biliup_bin = str((repo.get_setting("upload", {}) or {}).get("biliup_bin") or "biliup")
-        cookies_path = config.cookies_dir / "biliup_cookies.json"
-        uploader = BiliupUploader(biliup_bin=biliup_bin, cookies_path=cookies_path)
+        detection = _build_detector().detect()
+        upload_cfg = repo.get_setting("upload", {}) or {}
+        dl_cfg = repo.get_setting("download", {}) or {}
+        render_cfg = repo.get_setting("render", {}) or {}
+
+        yt_dlp_path = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
+        ffmpeg_path = resolve_tool_executable("ffmpeg", config.tools_dir, str(render_cfg.get("ffmpeg_bin") or ""))
+        node_path = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
+        biliup_path = resolve_tool_executable("biliup", config.tools_dir, str(upload_cfg.get("biliup_bin") or ""))
+
+        yt_cookie_path = Path(str(dl_cfg.get("cookies_file") or "")) if dl_cfg.get("cookies_file") else (config.cookies_dir / "youtube_cookies.txt")
+        bili_cookie_path = config.cookies_dir / "biliup_cookies.json"
+        yt_cookie_st = _cookie_file_status(yt_cookie_path, is_json=False)
+        bili_cookie_st = _cookie_file_status(bili_cookie_path, is_json=True)
 
         cleanup_raw = repo.get_setting("cleanup_policy")
         cleanup_policy = CleanupPolicy(**cleanup_raw) if isinstance(cleanup_raw, dict) else CleanupPolicy()
@@ -117,15 +158,195 @@ def create_router(
             "can_run_ai": detection.can_run_ai,
             "worker": worker.snapshot(),
             "tools": {
-                "yt_dlp": shutil.which("yt-dlp") or "",
-                "ffmpeg": shutil.which("ffmpeg") or "",
-                "node": shutil.which("node") or "",
-                "biliup_available": uploader.is_available(),
-                "biliup_logged_in": uploader.has_cookies(),
+                "yt_dlp": yt_dlp_path,
+                "ffmpeg": ffmpeg_path,
+                "node": node_path,
+                "biliup": biliup_path,
+                "biliup_available": bool(biliup_path),
+                "biliup_logged_in": bili_cookie_st["configured"],
+            },
+            "cookies": {
+                "youtube": yt_cookie_st,
+                "bilibili": bili_cookie_st,
             },
             "cleanup_policy": cleanup_policy.model_dump(),
             "data_dir": str(config.data_dir),
         }
+
+    @router.get("/api/system/nonoka-capabilities")
+    def nonoka_capabilities() -> dict[str, Any]:
+        """Query the user's installed external Nonoka Sub X for live ASR engines & LLM models."""
+        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
+        detection = adapter.detect()
+        if not detection.can_run_ai:
+            raise HTTPException(status_code=503, detail=detection.message)
+        try:
+            caps = adapter.start_session()
+            settings_data = {}
+            try:
+                settings_data = adapter.get_settings()
+            except Exception:  # noqa: BLE001
+                settings_data = {}
+            return {
+                "transcription_engines": caps.get("transcription_engines") or [],
+                "correction_engines": caps.get("correction_engines") or [],
+                "devices": caps.get("devices") or [],
+                "settings": settings_data,
+            }
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            adapter.stop_session()
+
+    # ------------------------------------------------------------------
+    # Tool Catalog & One-Click Downloader
+    # ------------------------------------------------------------------
+    @router.get("/api/tools/catalog")
+    def get_tools_catalog() -> list[dict[str, Any]]:
+        dl_cfg = repo.get_setting("download", {}) or {}
+        render_cfg = repo.get_setting("render", {}) or {}
+        upload_cfg = repo.get_setting("upload", {}) or {}
+        configured_map = {
+            "yt-dlp": str(dl_cfg.get("yt_dlp_bin") or ""),
+            "ffmpeg": str(render_cfg.get("ffmpeg_bin") or ""),
+            "node": str(dl_cfg.get("node_bin") or ""),
+            "biliup": str(upload_cfg.get("biliup_bin") or ""),
+        }
+        items: list[dict[str, Any]] = []
+        with tool_install_lock:
+            states = {k: dict(v) for k, v in tool_install_state.items()}
+        for entry in TOOL_CATALOG:
+            tid = entry["id"]
+            resolved = resolve_tool_executable(tid, config.tools_dir, configured_map.get(tid, ""))
+            items.append(
+                {
+                    **entry,
+                    "installed": bool(resolved),
+                    "resolved_path": resolved,
+                    "install_state": states.get(tid, {"running": False, "progress": 0.0, "message": "", "error": ""}),
+                }
+            )
+        return items
+
+    @router.post("/api/tools/install", status_code=202)
+    def trigger_tool_install(payload: ToolInstallPayload) -> dict[str, Any]:
+        valid_ids = {item["id"] for item in TOOL_CATALOG}
+        if payload.tool_id not in valid_ids:
+            raise HTTPException(status_code=400, detail=f"Unknown tool_id: {payload.tool_id}")
+        with tool_install_lock:
+            cur = tool_install_state.get(payload.tool_id)
+            if cur and cur.get("running"):
+                return {"tool_id": payload.tool_id, "status": "already_running"}
+            tool_install_state[payload.tool_id] = {
+                "running": True,
+                "progress": 1.0,
+                "message": "准备下载...",
+                "error": "",
+            }
+
+        proxy = str(repo.get_setting("proxy", "") or "")
+
+        def _worker() -> None:
+            def _prog(pct: float, msg: str) -> None:
+                with tool_install_lock:
+                    tool_install_state[payload.tool_id] = {
+                        "running": True,
+                        "progress": round(pct, 1),
+                        "message": msg,
+                        "error": "",
+                    }
+                events.publish("tools.install", {"tool_id": payload.tool_id, "progress": round(pct, 1), "message": msg})
+
+            try:
+                exe_path = install_tool(payload.tool_id, config.tools_dir, proxy=proxy, on_progress=_prog)
+                with tool_install_lock:
+                    tool_install_state[payload.tool_id] = {
+                        "running": False,
+                        "progress": 100.0,
+                        "message": f"安装完成：{exe_path}",
+                        "error": "",
+                    }
+                events.publish("tools.installed", {"tool_id": payload.tool_id, "path": exe_path})
+            except Exception as exc:  # noqa: BLE001
+                with tool_install_lock:
+                    tool_install_state[payload.tool_id] = {
+                        "running": False,
+                        "progress": 0.0,
+                        "message": "",
+                        "error": str(exc),
+                    }
+                events.publish("tools.install_failed", {"tool_id": payload.tool_id, "error": str(exc)})
+
+        threading.Thread(target=_worker, name=f"install-{payload.tool_id}", daemon=True).start()
+        return {"tool_id": payload.tool_id, "status": "started"}
+
+    # ------------------------------------------------------------------
+    # In-App Cookies Management (YouTube Netscape & Bilibili JSON)
+    # ------------------------------------------------------------------
+    @router.get("/api/settings/cookies/status")
+    def cookies_status() -> dict[str, Any]:
+        dl_cfg = repo.get_setting("download", {}) or {}
+        yt_path = Path(str(dl_cfg.get("cookies_file") or "")) if dl_cfg.get("cookies_file") else (config.cookies_dir / "youtube_cookies.txt")
+        bili_path = config.cookies_dir / "biliup_cookies.json"
+        return {
+            "youtube": _cookie_file_status(yt_path, is_json=False),
+            "bilibili": _cookie_file_status(bili_path, is_json=True),
+        }
+
+    @router.put("/api/settings/cookies/youtube")
+    def save_youtube_cookies(payload: CookieTextPayload) -> dict[str, Any]:
+        content = payload.content.strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="Cookies 内容不能为空")
+        valid_lines = [
+            ln for ln in content.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#") and "\t" in ln
+        ]
+        if not valid_lines:
+            raise HTTPException(
+                status_code=400,
+                detail="未检测到有效的 Netscape cookies.txt 制表符行（请使用浏览器插件导出 Netscape 格式）",
+            )
+        config.cookies_dir.mkdir(parents=True, exist_ok=True)
+        dest = config.cookies_dir / "youtube_cookies.txt"
+        header = "" if content.startswith("#") else "# Netscape HTTP Cookie File\n"
+        dest.write_text(header + content + "\n", encoding="utf-8")
+        dl_cfg = dict(repo.get_setting("download", {}) or {})
+        dl_cfg["cookies_file"] = str(dest)
+        repo.set_setting("download", dl_cfg)
+        return _cookie_file_status(dest, is_json=False)
+
+    @router.delete("/api/settings/cookies/youtube")
+    def clear_youtube_cookies() -> dict[str, Any]:
+        dest = config.cookies_dir / "youtube_cookies.txt"
+        dest.unlink(missing_ok=True)
+        dl_cfg = dict(repo.get_setting("download", {}) or {})
+        if dl_cfg.get("cookies_file") == str(dest):
+            dl_cfg["cookies_file"] = ""
+            repo.set_setting("download", dl_cfg)
+        return _cookie_file_status(dest, is_json=False)
+
+    @router.put("/api/settings/cookies/bilibili")
+    def save_bilibili_cookies(payload: CookieTextPayload) -> dict[str, Any]:
+        content = payload.content.strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="B 站 cookies.json 内容不能为空")
+        try:
+            parsed = json.loads(content)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON 顶层必须是对象")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"B 站 Cookies JSON 格式无效：{exc}") from exc
+        config.cookies_dir.mkdir(parents=True, exist_ok=True)
+        dest = config.cookies_dir / "biliup_cookies.json"
+        dest.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+        return _cookie_file_status(dest, is_json=True)
+
+    @router.delete("/api/settings/cookies/bilibili")
+    def clear_bilibili_cookies() -> dict[str, Any]:
+        dest = config.cookies_dir / "biliup_cookies.json"
+        dest.unlink(missing_ok=True)
+        return _cookie_file_status(dest, is_json=True)
 
     # ------------------------------------------------------------------
     # VTubers CRUD
@@ -337,7 +558,9 @@ def create_router(
             publish_mode=payload.publish_mode,
             delay_hours=payload.delay_hours,
         )
-        biliup_bin = str((repo.get_setting("upload", {}) or {}).get("biliup_bin") or "biliup")
+        biliup_bin = resolve_tool_executable(
+            "biliup", config.tools_dir, str((repo.get_setting("upload", {}) or {}).get("biliup_bin") or "")
+        ) or "biliup"
         uploader = BiliupUploader(
             biliup_bin=biliup_bin,
             cookies_path=config.cookies_dir / "biliup_cookies.json",

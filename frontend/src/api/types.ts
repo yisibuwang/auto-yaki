@@ -52,6 +52,42 @@ export interface WorkerSnapshot {
   active_progress?: number;
 }
 
+export interface CookieStatusItem {
+  configured: boolean;
+  line_count: number;
+  path: string;
+  updated_at: string;
+}
+
+export interface ToolCatalogItem {
+  id: string;
+  name: string;
+  description: string;
+  exe: string;
+  download_url: string;
+  auto_install: boolean;
+  installed: boolean;
+  resolved_path: string;
+  install_state: {
+    running: boolean;
+    progress: number;
+    message: string;
+    error: string;
+  };
+}
+
+export interface NonokaCapabilities {
+  transcription_engines: Array<{
+    id: string;
+    label?: string;
+    kind?: string;
+    readiness?: { ready: boolean; issues?: Array<{ code: string; message: string }> };
+  }>;
+  correction_engines: Array<Record<string, unknown>>;
+  devices: Array<{ id?: string; label?: string } | string>;
+  settings: Record<string, unknown>;
+}
+
 export interface SystemStatus {
   nonoka: NonokaDetection;
   can_run_ai: boolean;
@@ -60,8 +96,13 @@ export interface SystemStatus {
     yt_dlp: string;
     ffmpeg: string;
     node: string;
+    biliup?: string;
     biliup_available: boolean;
     biliup_logged_in: boolean;
+  };
+  cookies?: {
+    youtube: CookieStatusItem;
+    bilibili: CookieStatusItem;
   };
   cleanup_policy: CleanupPolicy;
   data_dir: string;

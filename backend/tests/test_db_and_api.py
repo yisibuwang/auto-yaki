@@ -132,3 +132,41 @@ def test_fastapi_serves_compiled_md3_spa(tmp_path: Path) -> None:
     missing_api = client.get("/api/does-not-exist")
     assert missing_api.status_code == 404
 
+
+def test_in_app_cookies_and_tools_catalog_api(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # Tool catalog lists all 4 downloadable tools with official URLs
+    cat = client.get("/api/tools/catalog")
+    assert cat.status_code == 200
+    ids = {item["id"] for item in cat.json()}
+    assert {"yt-dlp", "ffmpeg", "biliup", "node"}.issubset(ids)
+
+    # Invalid YouTube cookies rejected
+    bad_yt = client.put("/api/settings/cookies/youtube", json={"content": "not-netscape"})
+    assert bad_yt.status_code == 400
+
+    # Valid Netscape YouTube cookies saved & reflected in status
+    netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc123\n"
+    ok_yt = client.put("/api/settings/cookies/youtube", json={"content": netscape})
+    assert ok_yt.status_code == 200
+    assert ok_yt.json()["configured"] is True
+    assert ok_yt.json()["line_count"] == 1
+
+    # Valid Bilibili cookies JSON saved & reflected in system status
+    ok_bili = client.put(
+        "/api/settings/cookies/bilibili",
+        json={"content": '{"cookie_info": {"cookies": []}, "token_info": {"mid": 1}}'},
+    )
+    assert ok_bili.status_code == 200
+    assert ok_bili.json()["configured"] is True
+    st = client.get("/api/system/status").json()
+    assert st["tools"]["biliup_logged_in"] is True
+
+    # Clear both cookies cleanly
+    assert client.delete("/api/settings/cookies/youtube").json()["configured"] is False
+    assert client.delete("/api/settings/cookies/bilibili").json()["configured"] is False
+
+

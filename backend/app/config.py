@@ -46,6 +46,10 @@ class AppConfig(BaseModel):
     def voiceprints_dir(self) -> Path:
         return self.data_dir / "voiceprints"
 
+    @property
+    def tools_dir(self) -> Path:
+        return self.data_dir / "tools"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.data_dir,
@@ -53,5 +57,6 @@ class AppConfig(BaseModel):
             self.logs_dir,
             self.cookies_dir,
             self.voiceprints_dir,
+            self.tools_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
