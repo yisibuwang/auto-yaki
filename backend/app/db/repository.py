@@ -96,6 +96,7 @@ class Repository:
             enabled=bool(row["enabled"]),
             publish_template_id=row["publish_template_id"],
             avatar_url=row["avatar_url"] if "avatar_url" in row.keys() else "",
+            auto_upload=bool(row["auto_upload"]) if "auto_upload" in row.keys() else False,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -109,8 +110,8 @@ class Repository:
                     name, channel_id, channel_url, platform, primary_color, secondary_color,
                     knowledge_subject, badge_text, bili_tid, bili_tags_json,
                     max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
-                    keep_forever, enabled, publish_template_id, avatar_url, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    keep_forever, enabled, publish_template_id, avatar_url, auto_upload, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -130,6 +131,7 @@ class Repository:
                     int(data.enabled),
                     data.publish_template_id,
                     data.avatar_url,
+                    int(data.auto_upload),
                     now,
                     now,
                 ),
@@ -162,7 +164,7 @@ class Repository:
             if key == "bili_tags":
                 assignments.append("bili_tags_json = ?")
                 values.append(json.dumps(value, ensure_ascii=False))
-            elif key in {"allow_repost_confirmed", "keep_forever", "enabled"}:
+            elif key in {"allow_repost_confirmed", "keep_forever", "enabled", "auto_upload"}:
                 assignments.append(f"{key} = ?")
                 values.append(int(bool(value)))
             else:
@@ -207,6 +209,8 @@ class Repository:
             bvid=row["bvid"],
             keep_forever=bool(row["keep_forever"]),
             cooldown_until=row["cooldown_until"],
+            retry_count=int(row["retry_count"]) if "retry_count" in row.keys() else 0,
+            next_retry_at=row["next_retry_at"] if "next_retry_at" in row.keys() else "",
             error_msg=row["error_msg"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -311,6 +315,19 @@ class Repository:
             )
             return cur.rowcount
 
+    def list_ready_retries(self, now_iso: str | None = None) -> list[VideoRecord]:
+        now = now_iso or utc_now_iso()
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE status = ? AND next_retry_at != '' AND next_retry_at <= ?
+                ORDER BY id ASC
+                """,
+                (VideoStatus.FAILED.value, now),
+            ).fetchall()
+        return [self._row_to_video(r) for r in rows]
+
     def update_video(self, row_id: int, **fields: Any) -> VideoRecord | None:
         if not fields:
             return self.get_video(row_id)
@@ -331,6 +348,8 @@ class Repository:
             "bvid",
             "keep_forever",
             "cooldown_until",
+            "retry_count",
+            "next_retry_at",
             "error_msg",
         }
         assignments: list[str] = []

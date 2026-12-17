@@ -58,7 +58,20 @@ export const QueuePage: React.FC<Props> = ({
   const [submittingUrl, setSubmittingUrl] = useState(false);
   const [showDevImport, setShowDevImport] = useState(false);
   const [expandedErrId, setExpandedErrId] = useState<number | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiag(true);
+    try {
+      const filename = await api.downloadDiagnosticsBundle();
+      onToast(`已导出脱敏诊断日志包：${filename}`);
+    } catch (err) {
+      onToast(`导出诊断包失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExportingDiag(false);
+    }
+  };
   const vtbMap = new Map(vtubers.map((v) => [v.id, v]));
   const ACTIVE_STATUSES = new Set<VideoStatus>([
     "WAITING_COOLDOWN",
@@ -190,6 +203,16 @@ export const QueuePage: React.FC<Props> = ({
           >
             <Icon name={showUrlForm ? "close" : "add"} size={16} />
             {showUrlForm ? "收起链接添加" : "添加视频链接"}
+          </button>
+          <button
+            type="button"
+            className="md-btn outlined sm"
+            disabled={exportingDiag}
+            onClick={handleExportDiagnostics}
+            title="导出脱敏诊断日志包（不含 Cookies 与 API Key）"
+          >
+            <Icon name="storage" size={15} />
+            {exportingDiag ? "打包中..." : "导出诊断包"}
           </button>
           {developerMode && (
             <button
@@ -370,7 +393,18 @@ export const QueuePage: React.FC<Props> = ({
                     </td>
                     <td className="tabular-nums">{formatDuration(v.duration_sec)}</td>
                     <td>
-                      <VideoStatusPill status={v.status} />
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+                        <VideoStatusPill status={v.status} />
+                        {v.status === "FAILED" && v.next_retry_at && (
+                          <span
+                            className="md-status-pill primary tabular-nums"
+                            style={{ fontSize: 11, padding: "2px 8px" }}
+                            title={`自动指数退避重试排程时间：${v.next_retry_at}`}
+                          >
+                            自动重试 #{v.retry_count || 1} · {new Date(v.next_retry_at).toLocaleTimeString()}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td style={{ maxWidth: 240 }}>
                       {v.bvid ? (
@@ -409,13 +443,17 @@ export const QueuePage: React.FC<Props> = ({
                             审片
                           </button>
                         )}
-                        {ACTIVE_STATUSES.has(v.status) && (
+                        {(ACTIVE_STATUSES.has(v.status) || (v.status === "FAILED" && Boolean(v.next_retry_at))) && (
                           <button
                             className="md-btn outlined sm"
                             onClick={() => handleCancel(v)}
-                            title="安全中止排队或运行中的任务"
+                            title={
+                              v.status === "FAILED"
+                                ? "停止本次自动重试排程"
+                                : "安全中止排队或运行中的任务"
+                            }
                           >
-                            取消
+                            {v.status === "FAILED" ? "停止重试" : "取消"}
                           </button>
                         )}
                         {["PENDING_REVIEW", "UPLOADED", "FAILED", "SKIPPED"].includes(v.status) && v.work_dir && (

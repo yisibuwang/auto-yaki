@@ -61,13 +61,20 @@ from ..pipeline.monitor import (
 from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.renderer import estimate_output_size
 from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
-from ..pipeline.uploader import BiliupUploader, UploadCancelledError, UploadRequest
+from ..pipeline.upload_orchestrator import (
+    UploadPreconditionError,
+    compute_smart_retry_status,
+    resolve_retry_config,
+    resolve_timeout_config,
+    start_bilibili_upload,
+)
 from ..pipeline.voiceprint import (
     extract_embedding_via_nonoka,
     extract_wav_clip,
     pack_embedding,
 )
 from ..system.autostart import AutostartManager
+from ..system.diagnostics import build_diagnostics_zip
 from ..system.file_dialog import pick_local_file
 from ..system.fonts import list_system_fonts
 from ..system.process import hidden_subprocess_kwargs
@@ -296,8 +303,29 @@ def create_router(
             "cleanup_policy": cleanup_policy.model_dump(),
             "monitor": scheduler.get_monitor_config(),
             "proxy": resolve_proxy_info(repo),
+            "timeouts": resolve_timeout_config(repo),
+            "retry": resolve_retry_config(repo),
+            "auto_upload_all": bool(upload_cfg.get("auto_upload_all", False)),
             "data_dir": str(config.data_dir),
         }
+
+    @router.get("/api/system/diagnostics/export")
+    def export_diagnostics() -> Response:
+        """Export a redacted diagnostic ZIP bundle (summary, recent tasks/events, desktop.log)."""
+        zip_bytes, filename = build_diagnostics_zip(
+            config=config,
+            repo=repo,
+            system_snapshot=system_status(),
+            recent_events=events.recent_events(),
+        )
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @router.get("/api/system/fonts")
     def get_system_fonts() -> list[str]:
@@ -952,29 +980,13 @@ def create_router(
             raise HTTPException(status_code=404, detail="Video not found")
         next_status = target_status
         if next_status is None:
-            # Smart breakpoint resume: if source media is already downloaded and a later stage failed,
-            # resume from that stage instead of re-downloading long streams.
-            work_dir = _video_work_dir(video)
-            has_source = any(
-                p.is_file() and p.stat().st_size > 0
-                for p in work_dir.glob("source.*")
-                if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
-            ) if work_dir.is_dir() else False
-            runs = repo.list_task_runs(video_row_id)
-            last_failed_stage = next((r.stage for r in runs if r.status in {"failed", "cancelled"}), "")
-            if has_source and (fresh or last_failed_stage == "ai"):
-                next_status = VideoStatus.QUEUED_AI
-            elif has_source and last_failed_stage == "colorize":
-                next_status = VideoStatus.COLORING_ASS
-            elif has_source and last_failed_stage == "render" and (work_dir / "final.ass").is_file():
-                next_status = VideoStatus.RENDERING
-            elif has_source and last_failed_stage == "post_process":
-                next_status = VideoStatus.POST_PROCESSING
-            elif has_source and bool(video.nonoka_task_id):
-                next_status = VideoStatus.QUEUED_AI
-            else:
-                next_status = VideoStatus.QUEUED_DOWNLOAD
-        patch: dict[str, Any] = {"status": next_status, "error_msg": ""}
+            next_status = compute_smart_retry_status(repo, video, _video_work_dir(video), fresh=fresh)
+        patch: dict[str, Any] = {
+            "status": next_status,
+            "retry_count": 0,
+            "next_retry_at": "",
+            "error_msg": "",
+        }
         if fresh:
             patch["nonoka_task_id"] = ""
             patch["nonoka_task_sig"] = ""
@@ -986,7 +998,13 @@ def create_router(
     @router.post("/api/videos/{video_row_id}/recolor")
     def recolor_video(video_row_id: int) -> dict[str, Any]:
         """Re-apply colors/Nonoka edits and re-render MP4 without re-running ASR."""
-        updated = repo.update_video(video_row_id, status=VideoStatus.COLORING_ASS, error_msg="")
+        updated = repo.update_video(
+            video_row_id,
+            status=VideoStatus.COLORING_ASS,
+            retry_count=0,
+            next_retry_at="",
+            error_msg="",
+        )
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")
         return updated.model_dump()
@@ -1058,166 +1076,25 @@ def create_router(
 
     @router.post("/api/videos/{video_row_id}/upload")
     def upload_video(video_row_id: int, payload: ManualUploadPayload) -> dict[str, Any]:
-        video = repo.get_video(video_row_id)
-        if video is None:
-            raise HTTPException(status_code=404, detail="Video not found")
-        if not payload.dry_run:
-            if video.status == VideoStatus.UPLOADING or worker.is_uploading(video_row_id):
-                raise HTTPException(status_code=409, detail="该视频正在投稿上传中，请勿重复提交。")
-            if video.status == VideoStatus.UPLOADED and not payload.force_reupload:
-                bvid_hint = f"（{video.bvid}）" if video.bvid else ""
-                raise HTTPException(status_code=409, detail=f"该视频已投稿成功{bvid_hint}，无需重复投稿。")
-
-        vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
-
-        work_dir = _video_work_dir(video)
-        candidate_mp4 = work_dir / "output.mp4"
-        if not candidate_mp4.is_file():
-            candidate_mp4 = work_dir / "source.mp4"
-        cover_path = work_dir / "cover_marked.jpg"
-        if not cover_path.is_file():
-            cover_path = work_dir / "source.jpg"
-
-        title = video.title_zh or f"【AI熟肉】{video.title_orig or video.video_id}"
-        desc = video.desc_zh or (
-            f"原视频：{video.source_url}\n"
-            f"发布时间：{video.published_at}\n"
-            "本视频字幕由 AI 辅助听译生成，仅供学习交流，如有错漏欢迎指正。"
-        )
-        tpl = (
-            repo.get_publish_template(vtuber.publish_template_id)
-            if vtuber and vtuber.publish_template_id
-            else repo.get_default_publish_template()
-        )
-        effective_tid = payload.tid if payload.tid is not None else (vtuber.bili_tid if vtuber else (tpl.bili_tid if tpl else 21))
-        effective_tags = payload.tags if payload.tags is not None else (vtuber.bili_tags if vtuber else (tpl.bili_tags if tpl else ["VTuber", "AI熟肉"]))
-
-        upload_cfg = repo.get_setting("upload", {}) or {}
-        biliup_bin = resolve_tool_executable(
-            "biliup", config.tools_dir, str(upload_cfg.get("biliup_bin") or "")
-        ) or "biliup"
-        uploader = BiliupUploader(
-            biliup_bin=biliup_bin,
-            cookies_path=config.cookies_dir / "biliup_cookies.json",
-        )
-        safe_delay_hours = (
-            max(4, min(48, int(payload.delay_hours)))
-            if payload.publish_mode == PublishMode.PRIVATE
-            else int(payload.delay_hours)
-        )
         try:
-            req = UploadRequest(
-                video_path=candidate_mp4,
-                cover_path=cover_path if cover_path.is_file() else None,
-                title=title[:80],
-                desc=desc[:2000],
-                source_url=video.source_url,
-                tid=effective_tid,
-                tags=effective_tags,
+            return start_bilibili_upload(
+                config=config,
+                repo=repo,
+                worker=worker,
+                events=events,
+                video_row_id=video_row_id,
                 publish_mode=payload.publish_mode,
-                delay_hours=safe_delay_hours,
-                line=payload.line.strip() or str(upload_cfg.get("line") or "").strip(),
+                delay_hours=payload.delay_hours,
+                tid=payload.tid,
+                tags=payload.tags,
+                dry_run=payload.dry_run,
+                force_reupload=payload.force_reupload,
+                line=payload.line,
+                require_rendered_output=False,
+                auto_triggered=False,
             )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        if payload.dry_run:
-            result = uploader.upload(req, dry_run=True)
-            out = result.model_dump()
-            out["async_started"] = False
-            out["status"] = video.status.value
-            return out
-
-        # Synchronous pre-flight checks before launching background upload thread
-        if not uploader.is_available():
-            raise HTTPException(status_code=400, detail=f"未检测到 biliup 可执行文件（{biliup_bin}），请前往「环境配置」一键安装。")
-        if not uploader.has_cookies():
-            raise HTTPException(status_code=400, detail="尚未登录 B 站账号（缺少 biliup_cookies.json），请先前往「B 站投稿」扫码登录。")
-        if not candidate_mp4.is_file():
-            raise HTTPException(status_code=400, detail=f"待投稿视频文件不存在：{candidate_mp4}")
-
-        file_size = candidate_mp4.stat().st_size
-        cmd_preview = uploader.build_command(req)
-        prev_status = video.status if video.status != VideoStatus.UPLOADING else VideoStatus.PENDING_REVIEW
-        run = repo.create_task_run(video.id, "upload")
-        repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
-        cancel_event = worker.start_upload_tracking(video.id, file_size_bytes=file_size)
-        events.publish(
-            "task.started",
-            {
-                "video_id": video.id,
-                "stage": "upload",
-                "file_size_bytes": file_size,
-                "title": req.title,
-            },
-        )
-
-        def _bg_upload() -> None:
-            def _on_progress(pct: float, line: str) -> None:
-                worker.update_upload_progress(video.id, pct, line)
-                events.publish(
-                    "task.progress",
-                    {
-                        "video_id": video.id,
-                        "stage": "upload",
-                        "progress_pct": round(pct, 1),
-                        "line": line,
-                    },
-                )
-
-            def _on_log(line: str) -> None:
-                events.publish(
-                    "task.log",
-                    {
-                        "video_id": video.id,
-                        "stage": "upload",
-                        "event": {"type": "log", "payload": {"message": line}},
-                    },
-                )
-
-            try:
-                result = uploader.upload(
-                    req,
-                    dry_run=False,
-                    on_progress=_on_progress,
-                    on_log=_on_log,
-                    cancel_event=cancel_event,
-                )
-                repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid, error_msg="")
-                repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
-                worker.finish_upload_tracking(video.id)
-                events.publish(
-                    "task.completed",
-                    {
-                        "video_id": video.id,
-                        "stage": "upload",
-                        "bvid": result.bvid,
-                    },
-                )
-                try:
-                    DiskCleaner(repo, config.videos_dir).run_policy()
-                except Exception:  # noqa: BLE001
-                    pass
-            except UploadCancelledError as exc:
-                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
-                repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
-                worker.finish_upload_tracking(video.id)
-                events.publish("task.cancelled", {"video_id": video.id, "stage": "upload", "message": str(exc)})
-            except Exception as exc:  # noqa: BLE001
-                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
-                repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
-                worker.finish_upload_tracking(video.id)
-                events.publish("task.failed", {"video_id": video.id, "stage": "upload", "error": str(exc)})
-
-        threading.Thread(target=_bg_upload, name=f"upload-video-{video.id}", daemon=True).start()
-        return {
-            "bvid": "",
-            "stdout_tail": "后台投稿上传已启动，请查看仪表盘或审片台实时进度",
-            "command": cmd_preview,
-            "dry_run": False,
-            "async_started": True,
-            "status": VideoStatus.UPLOADING.value,
-        }
+        except UploadPreconditionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     @router.post("/api/queue/pause")
     def pause_queue() -> dict[str, Any]:
@@ -1564,6 +1441,12 @@ def create_router(
                     },
                 )
                 scheduler.reschedule(poll_min)
+            elif key == "timeouts" and isinstance(value, dict):
+                repo.set_setting("timeouts", value)
+                repo.set_setting("timeouts", resolve_timeout_config(repo))
+            elif key == "retry" and isinstance(value, dict):
+                repo.set_setting("retry", value)
+                repo.set_setting("retry", resolve_retry_config(repo))
             else:
                 repo.set_setting(key, value)
         return repo.get_all_settings()

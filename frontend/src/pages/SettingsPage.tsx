@@ -68,11 +68,26 @@ export const SettingsPage: React.FC<Props> = ({
   const [pollIntervalMin, setPollIntervalMin] = useState(15);
   const [cooldownMin, setCooldownMin] = useState(20);
 
+  // 2c. Configurable Timeouts & Exponential Backoff Auto-Retry
+  const [dlStallMin, setDlStallMin] = useState(15);
+  const [dlMaxMin, setDlMaxMin] = useState(240);
+  const [renderStallMin, setRenderStallMin] = useState(15);
+  const [renderMaxMin, setRenderMaxMin] = useState(360);
+  const [uploadMaxMin, setUploadMaxMin] = useState(360);
+
+  const [retryEnabled, setRetryEnabled] = useState(true);
+  const [retryMaxAttempts, setRetryMaxAttempts] = useState(2);
+  const [retryBaseDelaySec, setRetryBaseDelaySec] = useState(60);
+  const [retryMaxDelaySec, setRetryMaxDelaySec] = useState(1800);
+
   // 3. Notifications & Windows Autostart
   const [tgToken, setTgToken] = useState("");
   const [tgChatId, setTgChatId] = useState("");
   const [discordUrl, setDiscordUrl] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
+  const [notifyOnReview, setNotifyOnReview] = useState(true);
+  const [notifyOnUploadSuccess, setNotifyOnUploadSuccess] = useState(true);
+  const [notifyOnUploadFailure, setNotifyOnUploadFailure] = useState(true);
   const [autostartSupported, setAutostartSupported] = useState(false);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -121,7 +136,9 @@ export const SettingsPage: React.FC<Props> = ({
         const dl = (s.download as Record<string, unknown>) || {};
         const ai = (s.ai as Record<string, unknown>) || {};
         const mn = (s.monitor as Record<string, unknown>) || {};
-        const nt = (s.notify as Record<string, string>) || {};
+        const to = (s.timeouts as Record<string, unknown>) || {};
+        const rt = (s.retry as Record<string, unknown>) || {};
+        const nt = (s.notify as Record<string, unknown>) || {};
 
         setMaxHeight(Number(dl.max_height) || 1080);
 
@@ -145,10 +162,24 @@ export const SettingsPage: React.FC<Props> = ({
         setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
         setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
 
-        setTgToken(nt.telegram_bot_token || "");
-        setTgChatId(nt.telegram_chat_id || "");
-        setDiscordUrl(nt.discord_webhook_url || "");
-        setWebhookUrl(nt.generic_webhook_url || "");
+        setDlStallMin(to.download_stall_minutes !== undefined ? Number(to.download_stall_minutes) : 15);
+        setDlMaxMin(to.download_max_minutes !== undefined ? Number(to.download_max_minutes) : 240);
+        setRenderStallMin(to.render_stall_minutes !== undefined ? Number(to.render_stall_minutes) : 15);
+        setRenderMaxMin(to.render_max_minutes !== undefined ? Number(to.render_max_minutes) : 360);
+        setUploadMaxMin(to.upload_max_minutes !== undefined ? Number(to.upload_max_minutes) : 360);
+
+        setRetryEnabled(rt.enabled !== false);
+        setRetryMaxAttempts(rt.max_attempts !== undefined ? Number(rt.max_attempts) : 2);
+        setRetryBaseDelaySec(rt.base_delay_sec !== undefined ? Number(rt.base_delay_sec) : 60);
+        setRetryMaxDelaySec(rt.max_delay_sec !== undefined ? Number(rt.max_delay_sec) : 1800);
+
+        setTgToken(String(nt.telegram_bot_token || ""));
+        setTgChatId(String(nt.telegram_chat_id || ""));
+        setDiscordUrl(String(nt.discord_webhook_url || ""));
+        setWebhookUrl(String(nt.generic_webhook_url || ""));
+        setNotifyOnReview(nt.notify_on_review !== false);
+        setNotifyOnUploadSuccess(nt.notify_on_upload_success !== false);
+        setNotifyOnUploadFailure(nt.notify_on_upload_failure !== false);
       })
       .catch(() => {});
   }, []);
@@ -192,11 +223,27 @@ export const SettingsPage: React.FC<Props> = ({
           poll_interval_minutes: Math.max(1, Math.min(1440, Math.round(Number(pollIntervalMin) || 15))),
           post_stream_cooldown_minutes: Math.max(0, Math.min(240, Math.round(Number(cooldownMin) || 0))),
         },
+        timeouts: {
+          download_stall_minutes: Math.max(0, Math.min(720, Math.round(Number(dlStallMin) || 0))),
+          download_max_minutes: Math.max(0, Math.min(2880, Math.round(Number(dlMaxMin) || 0))),
+          render_stall_minutes: Math.max(0, Math.min(720, Math.round(Number(renderStallMin) || 0))),
+          render_max_minutes: Math.max(0, Math.min(2880, Math.round(Number(renderMaxMin) || 0))),
+          upload_max_minutes: Math.max(0, Math.min(2880, Math.round(Number(uploadMaxMin) || 0))),
+        },
+        retry: {
+          enabled: retryEnabled,
+          max_attempts: Math.max(0, Math.min(5, Math.round(Number(retryMaxAttempts) || 0))),
+          base_delay_sec: Math.max(10, Math.min(3600, Math.round(Number(retryBaseDelaySec) || 60))),
+          max_delay_sec: Math.max(60, Math.min(86400, Math.round(Number(retryMaxDelaySec) || 1800))),
+        },
         notify: {
           telegram_bot_token: tgToken.trim(),
           telegram_chat_id: tgChatId.trim(),
           discord_webhook_url: discordUrl.trim(),
           generic_webhook_url: webhookUrl.trim(),
+          notify_on_review: notifyOnReview,
+          notify_on_upload_success: notifyOnUploadSuccess,
+          notify_on_upload_failure: notifyOnUploadFailure,
         },
       });
       await onRefreshSystem();
@@ -806,13 +853,143 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 4. Review Push Notifications & Windows Autostart */}
+      {/* 4. Timeouts & Automatic Exponential-Backoff Retry */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <div>
+          <h3 className="md-card-title">4. 任务超时时长与失败自动重试（指数退避）</h3>
+          <p className="md-card-subtitle">
+            下载与压制采用「防卡死超时 + 总时长上限」双保险：只要还在正常产出进度就不会误杀；任意项填 0 表示不限制。
+          </p>
+        </div>
+
+        <div className="md-grid-3">
+          <label className="md-field">
+            <span className="md-field-label">下载防卡死超时（分钟，0=关闭）</span>
+            <input
+              type="number"
+              min={0}
+              max={720}
+              className="md-input tabular-nums"
+              value={dlStallMin}
+              onChange={(e) => setDlStallMin(Math.max(0, Number(e.target.value) || 0))}
+            />
+          </label>
+          <label className="md-field">
+            <span className="md-field-label">下载总时长上限（分钟，0=不限）</span>
+            <input
+              type="number"
+              min={0}
+              max={2880}
+              className="md-input tabular-nums"
+              value={dlMaxMin}
+              onChange={(e) => setDlMaxMin(Math.max(0, Number(e.target.value) || 0))}
+            />
+          </label>
+          <label className="md-field">
+            <span className="md-field-label">B 站投稿总时长上限（分钟，0=不限）</span>
+            <input
+              type="number"
+              min={0}
+              max={2880}
+              className="md-input tabular-nums"
+              value={uploadMaxMin}
+              onChange={(e) => setUploadMaxMin(Math.max(0, Number(e.target.value) || 0))}
+            />
+          </label>
+          <label className="md-field">
+            <span className="md-field-label">压制防卡死超时（分钟，0=关闭）</span>
+            <input
+              type="number"
+              min={0}
+              max={720}
+              className="md-input tabular-nums"
+              value={renderStallMin}
+              onChange={(e) => setRenderStallMin(Math.max(0, Number(e.target.value) || 0))}
+            />
+          </label>
+          <label className="md-field">
+            <span className="md-field-label">压制总时长上限（分钟，0=不限）</span>
+            <input
+              type="number"
+              min={0}
+              max={2880}
+              className="md-input tabular-nums"
+              value={renderMaxMin}
+              onChange={(e) => setRenderMaxMin(Math.max(0, Number(e.target.value) || 0))}
+            />
+          </label>
+        </div>
+
+        <div
+          style={{
+            paddingTop: 12,
+            borderTop: "1px solid var(--md-sys-color-outline-variant)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          <div className="md-row-between">
+            <div>
+              <div style={{ fontWeight: 600 }}>开启临时失败自动重试（指数退避 + 原地断点续跑）</div>
+              <div className="md-card-subtitle">
+                遇到网络波动、代理 EOF、503 或云端 14001 时自动按倍增间隔重试（继承 Nonoka 缓存）；为防重复投稿，B 站上传失败不会自动重传。
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`md-switch ${retryEnabled ? "checked" : ""}`}
+              onClick={() => setRetryEnabled(!retryEnabled)}
+            />
+          </div>
+
+          {retryEnabled && (
+            <div className="md-grid-3">
+              <label className="md-field">
+                <span className="md-field-label">每阶段最多自动重试次数（1～5）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  className="md-input tabular-nums"
+                  value={retryMaxAttempts}
+                  onChange={(e) => setRetryMaxAttempts(Math.max(1, Math.min(5, Number(e.target.value) || 2)))}
+                />
+              </label>
+              <label className="md-field">
+                <span className="md-field-label">首次退避等待（秒，后续翻倍）</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={3600}
+                  className="md-input tabular-nums"
+                  value={retryBaseDelaySec}
+                  onChange={(e) => setRetryBaseDelaySec(Math.max(10, Number(e.target.value) || 60))}
+                />
+              </label>
+              <label className="md-field">
+                <span className="md-field-label">单次最长退避上限（秒）</span>
+                <input
+                  type="number"
+                  min={60}
+                  max={86400}
+                  className="md-input tabular-nums"
+                  value={retryMaxDelaySec}
+                  onChange={(e) => setRetryMaxDelaySec(Math.max(60, Number(e.target.value) || 1800))}
+                />
+              </label>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 5. Push Notifications (Review + Bilibili Upload Result) & Windows Autostart */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="md-row-between" style={{ flexWrap: "wrap" }}>
           <div>
-            <h3 className="md-card-title">4. 审片推送通知与系统启动</h3>
+            <h3 className="md-card-title">5. 审片与 B 站投稿结果推送通知</h3>
             <p className="md-card-subtitle">
-              成品进入「待审片」状态时自动向手机/桌面端发送抽样字幕提醒，支持一键测试连通性。
+              支持在成品待审、B 站投稿成功（附 BVID 链接）或投稿失败时自动推送提醒，支持一键测试连通性。
             </p>
           </div>
           <button type="button" className="md-btn tonal sm" onClick={handleTestNotify}>
@@ -837,6 +1014,51 @@ export const SettingsPage: React.FC<Props> = ({
             <span className="md-field-label">通用 Webhook（飞书 / 钉钉 / 企业微信等）</span>
             <input className="md-input" placeholder="https://..." value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} />
           </label>
+        </div>
+
+        <div className="md-grid-3">
+          <div
+            className="md-card md-row-between"
+            style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)" }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>进入审片台通知</div>
+              <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>附抽样双语字幕</div>
+            </div>
+            <button
+              type="button"
+              className={`md-switch ${notifyOnReview ? "checked" : ""}`}
+              onClick={() => setNotifyOnReview(!notifyOnReview)}
+            />
+          </div>
+          <div
+            className="md-card md-row-between"
+            style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)" }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>B 站投稿成功通知</div>
+              <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>附 BVID 与稿件链接</div>
+            </div>
+            <button
+              type="button"
+              className={`md-switch ${notifyOnUploadSuccess ? "checked" : ""}`}
+              onClick={() => setNotifyOnUploadSuccess(!notifyOnUploadSuccess)}
+            />
+          </div>
+          <div
+            className="md-card md-row-between"
+            style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)" }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>B 站投稿失败通知</div>
+              <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>第一时间推送失败原因</div>
+            </div>
+            <button
+              type="button"
+              className={`md-switch ${notifyOnUploadFailure ? "checked" : ""}`}
+              onClick={() => setNotifyOnUploadFailure(!notifyOnUploadFailure)}
+            />
+          </div>
         </div>
 
         {autostartSupported && (

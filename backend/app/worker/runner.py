@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,9 +35,18 @@ from ..pipeline.ass_colorizer import (
 )
 from ..pipeline.downloader import DownloadCancelledError, DownloadConfig, YouTubeDownloader
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
-from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer
 from ..pipeline.tool_installer import resolve_tool_executable
+from ..pipeline.upload_orchestrator import (
+    UploadPreconditionError,
+    compute_backoff_delay_sec,
+    compute_smart_retry_status,
+    is_retryable_error,
+    resolve_retry_config,
+    resolve_timeout_config,
+    send_configured_notification,
+    start_bilibili_upload,
+)
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
 from ..system.proxy import resolve_effective_proxy
 
@@ -334,6 +344,7 @@ class SerialWorker:
         updated = self.repo.update_video(
             video_row_id,
             status=VideoStatus.SKIPPED,
+            next_retry_at="",
             error_msg="已由用户取消",
         )
         self.events.publish("task.cancelled", {"video_id": video_row_id, "stage": "queue"})
@@ -373,6 +384,7 @@ class SerialWorker:
         if self._renderer_factory is not None:
             return self._renderer_factory()
         render_raw = self.repo.get_setting("render", {}) or {}
+        timeouts = resolve_timeout_config(self.repo)
         ffmpeg_bin = resolve_tool_executable(
             "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
         ) or "ffmpeg"
@@ -385,6 +397,8 @@ class SerialWorker:
                 audio_bitrate=str(render_raw.get("audio_bitrate") or "192k"),
                 scale_height=int(render_raw.get("scale_height") or 0),
                 max_bitrate_kbps=max(0, int(render_raw.get("max_bitrate_kbps") or 0)),
+                timeout_sec=int(timeouts["render_max_minutes"]) * 60,
+                stall_timeout_sec=int(timeouts["render_stall_minutes"]) * 60,
             )
         )
 
@@ -393,6 +407,109 @@ class SerialWorker:
             return Path(video.work_dir)
         return self.config.videos_dir / f"{video.platform}_{video.video_id}"
 
+    def promote_ready_retries(self, now_iso: str | None = None) -> list[int]:
+        """Re-enqueue FAILED videos whose exponential-backoff timer has elapsed."""
+        promoted: list[int] = []
+        for video in self.repo.list_ready_retries(now_iso=now_iso):
+            target_status = compute_smart_retry_status(self.repo, video, self._work_dir(video))
+            self.repo.update_video(
+                video.id,
+                status=target_status,
+                next_retry_at="",
+                error_msg="",
+            )
+            self.events.publish(
+                "task.auto_retried",
+                {
+                    "video_id": video.id,
+                    "attempt": video.retry_count,
+                    "target_status": target_status.value,
+                },
+            )
+            promoted.append(video.id)
+        return promoted
+
+    def _handle_stage_failure(
+        self,
+        video: VideoRecord,
+        run_id: int,
+        stage: str,
+        exc: Exception,
+        *,
+        nonoka_task_id: str | None = None,
+    ) -> None:
+        """Record stage failure and optionally schedule an exponential-backoff automatic retry."""
+        err_text = str(exc)
+        retry_cfg = resolve_retry_config(self.repo)
+        max_attempts = int(retry_cfg["max_attempts"])
+        will_retry = bool(
+            retry_cfg["enabled"]
+            and video.retry_count < max_attempts
+            and is_retryable_error(stage, err_text)
+        )
+        if will_retry:
+            next_attempt = video.retry_count + 1
+            delay_sec = compute_backoff_delay_sec(
+                next_attempt,
+                base_delay_sec=int(retry_cfg["base_delay_sec"]),
+                max_delay_sec=int(retry_cfg["max_delay_sec"]),
+            )
+            next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_sec)).isoformat().replace("+00:00", "Z")
+            display_err = f"{err_text}\n[自动重试已排程：第 {next_attempt}/{max_attempts} 次，约 {delay_sec} 秒后自动断点续跑]"
+            self.repo.update_video(
+                video.id,
+                status=VideoStatus.FAILED,
+                retry_count=next_attempt,
+                next_retry_at=next_at,
+                error_msg=display_err,
+            )
+            self.repo.finish_task_run(
+                run_id,
+                status="failed",
+                progress_pct=0.0,
+                nonoka_task_id=nonoka_task_id,
+                error_detail=err_text,
+            )
+            self.events.publish(
+                "task.failed",
+                {
+                    "video_id": video.id,
+                    "stage": stage,
+                    "error": err_text,
+                    "auto_retry_attempt": next_attempt,
+                    "auto_retry_max": max_attempts,
+                    "auto_retry_delay_sec": delay_sec,
+                    "next_retry_at": next_at,
+                },
+            )
+            self.events.publish(
+                "task.retry_scheduled",
+                {
+                    "video_id": video.id,
+                    "stage": stage,
+                    "attempt": next_attempt,
+                    "max_attempts": max_attempts,
+                    "delay_sec": delay_sec,
+                    "next_retry_at": next_at,
+                },
+            )
+            return
+
+        self.repo.update_video(
+            video.id,
+            status=VideoStatus.FAILED,
+            next_retry_at="",
+            error_msg=err_text,
+        )
+        self.repo.finish_task_run(
+            run_id,
+            status="failed",
+            progress_pct=0.0,
+            nonoka_task_id=nonoka_task_id,
+            error_detail=err_text,
+        )
+        self.events.publish("task.failed", {"video_id": video.id, "stage": stage, "error": err_text})
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             if self._paused.is_set():
@@ -400,6 +517,7 @@ class SerialWorker:
                 continue
             try:
                 self.repo.promote_ready_cooldowns()
+                self.promote_ready_retries()
                 processed = self.run_once()
                 if not processed:
                     time.sleep(self._poll_sleep_sec)
@@ -449,6 +567,7 @@ class SerialWorker:
         node_bin = resolve_tool_executable(
             "node", self.config.tools_dir, str(dl_cfg_raw.get("node_bin") or "")
         )
+        timeouts = resolve_timeout_config(self.repo)
         dl_cfg = DownloadConfig(
             yt_dlp_bin=yt_dlp_bin,
             ffmpeg_bin=ffmpeg_bin,
@@ -458,6 +577,8 @@ class SerialWorker:
             pot_plugin_dir=str(dl_cfg_raw.get("pot_plugin_dir") or ""),
             node_bin=node_bin,
             max_height=int(dl_cfg_raw.get("max_height") or 1080),
+            timeout_sec=int(timeouts["download_max_minutes"]) * 60,
+            stall_timeout_sec=int(timeouts["download_stall_minutes"]) * 60,
         )
         downloader = YouTubeDownloader(dl_cfg)
         stage_cancel = threading.Event()
@@ -481,6 +602,8 @@ class SerialWorker:
             patch_fields: dict[str, Any] = {
                 "status": VideoStatus.QUEUED_AI,
                 "work_dir": str(Path(result.video_path).parent),
+                "retry_count": 0,
+                "next_retry_at": "",
                 "error_msg": "",
             }
             info = load_info_json(result.info_json_path)
@@ -515,14 +638,12 @@ class SerialWorker:
             )
             return True
         except DownloadCancelledError as exc:
-            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, error_msg=str(exc))
+            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, next_retry_at="", error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
             self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": str(exc)})
             return True
         except Exception as exc:  # noqa: BLE001
-            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
-            self.events.publish("task.failed", {"video_id": video.id, "stage": "download", "error": str(exc)})
+            self._handle_stage_failure(video, run.id, "download", exc)
             return True
         finally:
             with self._lock:
@@ -805,21 +926,15 @@ class SerialWorker:
                 nonoka_task_id=task_id,
                 nonoka_task_sig=task_sig,
                 status=VideoStatus.COLORING_ASS,
+                retry_count=0,
+                next_retry_at="",
                 error_msg="",
             )
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0, nonoka_task_id=task_id)
             self.events.publish("task.completed", {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id})
             return True
         except Exception as exc:  # noqa: BLE001
-            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(
-                run.id,
-                status="failed",
-                progress_pct=0.0,
-                nonoka_task_id=task_id or None,
-                error_detail=str(exc),
-            )
-            self.events.publish("task.failed", {"video_id": video.id, "stage": "ai", "error": str(exc)})
+            self._handle_stage_failure(video, run.id, "ai", exc, nonoka_task_id=task_id or None)
             return True
         finally:
             with self._lock:
@@ -960,7 +1075,7 @@ class SerialWorker:
                 and vtuber.long_video_policy == "subtitle_only"
             )
             next_status = VideoStatus.POST_PROCESSING if subtitle_only else VideoStatus.RENDERING
-            self.repo.update_video(video.id, status=next_status, error_msg="")
+            self.repo.update_video(video.id, status=next_status, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
                 "task.completed",
@@ -968,9 +1083,7 @@ class SerialWorker:
             )
             return True
         except Exception as exc:  # noqa: BLE001
-            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
-            self.events.publish("task.failed", {"video_id": video.id, "stage": "colorize", "error": str(exc)})
+            self._handle_stage_failure(video, run.id, "colorize", exc)
             return True
         finally:
             if session_started:
@@ -1013,7 +1126,7 @@ class SerialWorker:
                 render_kwargs["cancel_event"] = stage_cancel
 
             res = renderer.render(source_mp4, ass_path, output_mp4, **render_kwargs)
-            self.repo.update_video(video.id, status=VideoStatus.POST_PROCESSING, error_msg="")
+            self.repo.update_video(video.id, status=VideoStatus.POST_PROCESSING, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
                 "task.completed",
@@ -1026,14 +1139,12 @@ class SerialWorker:
             )
             return True
         except RenderCancelledError as exc:
-            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, error_msg=str(exc))
+            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, next_retry_at="", error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
             self.events.publish("task.cancelled", {"video_id": video.id, "stage": "render", "message": str(exc)})
             return True
         except Exception as exc:  # noqa: BLE001
-            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
-            self.events.publish("task.failed", {"video_id": video.id, "stage": "render", "error": str(exc)})
+            self._handle_stage_failure(video, run.id, "render", exc)
             return True
         finally:
             with self._lock:
@@ -1105,6 +1216,8 @@ class SerialWorker:
                 title_zh=meta.title_zh,
                 desc_zh=meta.desc_zh,
                 status=VideoStatus.PENDING_REVIEW,
+                retry_count=0,
+                next_retry_at="",
                 error_msg="",
             )
 
@@ -1139,9 +1252,36 @@ class SerialWorker:
                     except Exception:  # noqa: BLE001 - non-fatal library sync
                         pass
 
-            # Send review notification if configured
-            notify_raw = self.repo.get_setting("notify", {}) or {}
-            if notify_raw:
+            # Optional auto-upload to Bilibili (still strictly copyright=2 + buffered publish mode)
+            upload_cfg = self.repo.get_setting("upload", {}) or {}
+            auto_upload_enabled = bool((vtuber and vtuber.auto_upload) or upload_cfg.get("auto_upload_all"))
+            auto_uploaded = False
+            auto_skip_reason = ""
+            if auto_upload_enabled:
+                if vtuber is not None and not vtuber.allow_repost_confirmed:
+                    auto_skip_reason = "该 VTB 档案未勾选二创/搬运合规确认，已转入审片台人工确认。"
+                else:
+                    try:
+                        start_bilibili_upload(
+                            config=self.config,
+                            repo=self.repo,
+                            worker=self,
+                            events=self.events,
+                            video_row_id=video.id,
+                            require_rendered_output=True,
+                            auto_triggered=True,
+                        )
+                        auto_uploaded = True
+                    except UploadPreconditionError as u_exc:
+                        auto_skip_reason = str(u_exc)
+                if auto_skip_reason:
+                    self.events.publish(
+                        "upload.auto_skipped",
+                        {"video_id": video.id, "reason": auto_skip_reason},
+                    )
+
+            # Send review notification if not automatically uploaded (or if auto-upload fell back to review)
+            if not auto_uploaded:
                 samples_path = work_dir / "samples.json"
                 sample_preview = ""
                 if samples_path.is_file():
@@ -1150,36 +1290,29 @@ class SerialWorker:
                         sample_preview = "\n".join(f"[{r['time']}] {r['zh']}" for r in rows)
                     except (OSError, json.JSONDecodeError, KeyError):
                         pass
-                notifier = Notifier(
-                    NotificationConfig(
-                        telegram_bot_token=str(notify_raw.get("telegram_bot_token") or ""),
-                        telegram_chat_id=str(notify_raw.get("telegram_chat_id") or ""),
-                        discord_webhook_url=str(notify_raw.get("discord_webhook_url") or ""),
-                        generic_webhook_url=str(notify_raw.get("generic_webhook_url") or ""),
-                        proxy=resolve_effective_proxy(self.repo),
-                    )
+                skip_note = f"\n自动投稿已跳过：{auto_skip_reason}" if auto_skip_reason else ""
+                send_configured_notification(
+                    self.repo,
+                    self.events,
+                    video_id=video.id,
+                    kind="review",
+                    title=f"熟肉已就绪待审：{meta.title_zh}",
+                    body=f"原链接：{video.source_url}{skip_note}\n\n抽样字幕：\n{sample_preview or '(无)'}",
                 )
-                try:
-                    delivered = notifier.send(
-                        f"熟肉已就绪待审：{meta.title_zh}",
-                        f"原链接：{video.source_url}\n\n抽样字幕：\n{sample_preview or '(无)'}",
-                        extra={"video_row_id": video.id},
-                    )
-                    if delivered:
-                        self.events.publish("notify.sent", {"video_id": video.id, "channels": delivered})
-                except Exception as n_exc:  # noqa: BLE001 - notification failure never fails the pipeline
-                    self.events.publish("notify.failed", {"video_id": video.id, "error": str(n_exc)})
 
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
                 "task.completed",
-                {"video_id": video.id, "stage": "post_process", "used_llm": meta.used_llm},
+                {
+                    "video_id": video.id,
+                    "stage": "post_process",
+                    "used_llm": meta.used_llm,
+                    "auto_uploaded": auto_uploaded,
+                },
             )
             return True
         except Exception as exc:  # noqa: BLE001
-            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
-            self.events.publish("task.failed", {"video_id": video.id, "stage": "post_process", "error": str(exc)})
+            self._handle_stage_failure(video, run.id, "post_process", exc)
             return True
         finally:
             if session_started:

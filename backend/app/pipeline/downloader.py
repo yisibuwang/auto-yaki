@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -33,7 +33,8 @@ class DownloadConfig(BaseModel):
     node_bin: str = ""
     max_height: int = 1080
     concurrent_fragments: int = 4
-    timeout_sec: int = 1800
+    timeout_sec: int = 14400  # 0 = unlimited total duration (default 4h)
+    stall_timeout_sec: int = 900  # 0 = disable stall check (default 15m without output)
 
 
 class DownloadResult(BaseModel):
@@ -134,11 +135,35 @@ class YouTubeDownloader:
             env=env,
             **hidden_subprocess_kwargs(),
         )
-        deadline = time.monotonic() + max(60, int(self.config.timeout_sec))
+        started_mono = time.monotonic()
+        max_sec = max(0, int(self.config.timeout_sec))
+        stall_sec = max(0, int(self.config.stall_timeout_sec))
+        deadline = (started_mono + max(60, max_sec)) if max_sec > 0 else None
+        watch_lock = threading.Lock()
+        watch_state: dict[str, Any] = {"last_activity": started_mono, "timeout_reason": ""}
 
         def _watch() -> None:
             while proc.poll() is None:
-                if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() > deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                now_m = time.monotonic()
+                with watch_lock:
+                    idle = now_m - float(watch_state["last_activity"])
+                if stall_sec > 0 and idle > stall_sec:
+                    with watch_lock:
+                        watch_state["timeout_reason"] = "stall"
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                if deadline is not None and now_m > deadline:
+                    with watch_lock:
+                        watch_state["timeout_reason"] = "total"
                     try:
                         proc.terminate()
                     except OSError:
@@ -152,6 +177,8 @@ class YouTubeDownloader:
         assert proc.stdout is not None
         try:
             for raw_line in proc.stdout:
+                with watch_lock:
+                    watch_state["last_activity"] = time.monotonic()
                 line = raw_line.rstrip()
                 lines.append(line)
                 if len(lines) > 200:
@@ -169,8 +196,11 @@ class YouTubeDownloader:
 
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("视频下载已由用户取消")
-        if time.monotonic() > deadline and returncode != 0:
-            raise TimeoutError(f"yt-dlp 下载超时（超过 {self.config.timeout_sec} 秒）")
+        reason = str(watch_state["timeout_reason"])
+        if reason == "stall" and returncode != 0:
+            raise TimeoutError(f"yt-dlp 连续 {max(1, stall_sec // 60)} 分钟无进度输出，已判定下载卡死超时")
+        if reason == "total" and returncode != 0:
+            raise TimeoutError(f"yt-dlp 下载总耗时超过上限（{max(1, max_sec // 60)} 分钟）")
         if returncode != 0:
             tail = "\n".join(lines[-15:])
             raise RuntimeError(f"yt-dlp failed (exit {returncode}):\n{tail}")

@@ -159,7 +159,7 @@ class BiliupUploader:
         req: UploadRequest,
         *,
         dry_run: bool = False,
-        timeout_sec: int = 7200,
+        timeout_sec: int = 21600,
         on_progress: Callable[[float, str], None] | None = None,
         on_log: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
@@ -193,8 +193,9 @@ class BiliupUploader:
         collected: list[str] = []
         state_lock = threading.Lock()
         started_mono = time.monotonic()
+        max_sec = max(0, int(timeout_sec))
         progress_state = {"pct": 1.0, "last_emit": started_mono}
-        deadline = started_mono + max(60, int(timeout_sec))
+        deadline = (started_mono + max(60, max_sec)) if max_sec > 0 else None
 
         def _watch_cancel_and_timeout() -> None:
             while proc.poll() is None:
@@ -205,7 +206,7 @@ class BiliupUploader:
                         pass
                     return
                 now_m = time.monotonic()
-                if now_m > deadline:
+                if deadline is not None and now_m > deadline:
                     try:
                         proc.terminate()
                     except OSError:
@@ -297,8 +298,8 @@ class BiliupUploader:
 
         if cancel_event is not None and cancel_event.is_set():
             raise UploadCancelledError("投稿上传已由用户取消")
-        if time.monotonic() > deadline and rc != 0:
-            raise TimeoutError(f"biliup 上传超时（超过 {timeout_sec} 秒）")
+        if deadline is not None and time.monotonic() > deadline and rc != 0:
+            raise TimeoutError(f"biliup 投稿上传超时（超过 {max(1, max_sec // 60)} 分钟）")
 
         output = "\n".join(collected)
         if rc != 0:

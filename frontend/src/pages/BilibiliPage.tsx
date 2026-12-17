@@ -75,6 +75,34 @@ export const BilibiliPage: React.FC<Props> = ({
   const [tplDelay, setTplDelay] = useState(8);
   const [tplDefault, setTplDefault] = useState(false);
   const [tplDesc, setTplDesc] = useState(DEFAULT_TEMPLATE_DESC);
+  const [autoUploadAll, setAutoUploadAll] = useState(Boolean(system?.auto_upload_all));
+  const [savingAutoUpload, setSavingAutoUpload] = useState(false);
+
+  useEffect(() => {
+    setAutoUploadAll(Boolean(system?.auto_upload_all));
+  }, [system?.auto_upload_all]);
+
+  const handleToggleAutoUploadAll = async () => {
+    const next = !autoUploadAll;
+    setSavingAutoUpload(true);
+    try {
+      const latest = await api.getSettings();
+      const prevUpload = (latest.upload as Record<string, unknown>) || {};
+      await api.saveSettings({
+        upload: {
+          ...prevUpload,
+          auto_upload_all: next,
+        },
+      });
+      setAutoUploadAll(next);
+      await onRefreshSystem();
+      onToast(next ? "已开启全局自动投稿（严格遵循缓冲模式与转载规范）" : "已关闭全局自动投稿（仅对单独开启的 VTB 生效）");
+    } catch (err) {
+      onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingAutoUpload(false);
+    }
+  };
 
   const loadData = useCallback(async () => {
     try {
@@ -289,6 +317,25 @@ export const BilibiliPage: React.FC<Props> = ({
             </button>
           )}
         </div>
+      </div>
+
+      {/* 0. Global Auto-Upload Toggle */}
+      <div
+        className="md-card outlined md-row-between"
+        style={{ padding: "14px 18px", flexWrap: "wrap", gap: 12 }}
+      >
+        <div>
+          <div style={{ fontWeight: 600, fontSize: 15 }}>全局自动投稿开关（免人工点「确认投稿」）</div>
+          <div className="md-card-subtitle">
+            开启后，所有已核验合规且压制出 MP4 的视频在文案生成后自动按模板缓冲模式（仅自己可见 / 定时延迟）投稿至 B 站并推送结果；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
+          </div>
+        </div>
+        <button
+          type="button"
+          className={`md-switch ${autoUploadAll ? "checked" : ""}`}
+          disabled={savingAutoUpload}
+          onClick={handleToggleAutoUploadAll}
+        />
       </div>
 
       {/* 1. Bilibili Publish Templates Manager */}

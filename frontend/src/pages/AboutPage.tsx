@@ -97,7 +97,20 @@ export const AboutPage: React.FC<Props> = ({
 
   const [tapCount, setTapCount] = useState(0);
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [exportingDiag, setExportingDiag] = useState(false);
   const lastTapRef = useRef<number>(0);
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiag(true);
+    try {
+      const filename = await api.downloadDiagnosticsBundle();
+      onToast(`已导出脱敏诊断日志包：${filename}`);
+    } catch (err) {
+      onToast(`导出诊断包失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExportingDiag(false);
+    }
+  };
 
   const handleIconTap = async () => {
     const now = Date.now();
@@ -205,6 +218,16 @@ export const AboutPage: React.FC<Props> = ({
           >
             <Icon name="refresh" size={16} className={checkingUpdate ? "md-spin" : undefined} />
             {checkingUpdate ? "检查中..." : "检查更新"}
+          </button>
+          <button
+            type="button"
+            className="md-btn tonal sm"
+            disabled={exportingDiag}
+            onClick={handleExportDiagnostics}
+            title="导出系统状态、任务日志与运行事件（自动脱敏 Cookies 与 API Key）"
+          >
+            <Icon name="storage" size={15} />
+            {exportingDiag ? "打包中..." : "导出诊断包"}
           </button>
           <a
             href="https://github.com/yisibuwang/auto-yaki"

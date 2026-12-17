@@ -285,7 +285,25 @@ export interface SystemStatus {
     system_proxy: string;
     effective_proxy: string;
   };
+  timeouts?: TimeoutSettings;
+  retry?: RetrySettings;
+  auto_upload_all?: boolean;
   data_dir: string;
+}
+
+export interface TimeoutSettings {
+  download_stall_minutes: number;
+  download_max_minutes: number;
+  render_stall_minutes: number;
+  render_max_minutes: number;
+  upload_max_minutes: number;
+}
+
+export interface RetrySettings {
+  enabled: boolean;
+  max_attempts: number;
+  base_delay_sec: number;
+  max_delay_sec: number;
 }
 
 export interface Vtuber {
@@ -309,6 +327,7 @@ export interface Vtuber {
   avatar_url?: string;
   avatar_cached?: boolean;
   avatar_version?: number;
+  auto_upload?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -334,6 +353,8 @@ export interface VideoRecord {
   bvid: string;
   keep_forever: boolean;
   cooldown_until: string;
+  retry_count?: number;
+  next_retry_at?: string;
   error_msg: string;
   created_at: string;
   updated_at: string;

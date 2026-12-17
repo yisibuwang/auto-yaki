@@ -1840,6 +1840,233 @@ def test_vtuber_channel_avatar_cache_ssrf_guard_and_active_cleanup_protection(
         VideoRenderer(RenderConfig()).render(dummy_in, dummy_ass, tmp_path / "out.mp4", cancel_event=cancel_evt)
 
 
+def test_auto_upload_notifications_backoff_retry_diagnostics_zip_and_timeouts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import io
+    import time
+    import zipfile
+    from app.pipeline import notifier as notifier_mod
+    from app.pipeline.upload_orchestrator import compute_backoff_delay_sec, is_retryable_error
+    from app.pipeline.uploader import BiliupUploader, UploadResult
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+    worker = app.state.worker
+
+    # 1) Configurable timeouts & retry policy round-trip + clamping + renderer application
+    r_set = client.put(
+        "/api/settings",
+        json={
+            "values": {
+                "timeouts": {
+                    "download_stall_minutes": 20,
+                    "download_max_minutes": 0,  # unlimited
+                    "render_stall_minutes": 12,
+                    "render_max_minutes": 480,
+                    "upload_max_minutes": 600,
+                },
+                "retry": {
+                    "enabled": True,
+                    "max_attempts": 2,
+                    "base_delay_sec": 30,
+                    "max_delay_sec": 300,
+                },
+                "notify": {
+                    "telegram_bot_token": "999888:SUPER_SECRET_TG_TOKEN",
+                    "telegram_chat_id": "123456",
+                    "generic_webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook-99999",
+                    "notify_on_review": True,
+                    "notify_on_upload_success": True,
+                    "notify_on_upload_failure": True,
+                },
+                "proxy": {
+                    "mode": "custom",
+                    "custom_proxy": "http://myuser:mypassword@127.0.0.1:7898",
+                },
+            }
+        },
+    )
+    assert r_set.status_code == 200
+    st = client.get("/api/system/status").json()
+    assert st["timeouts"]["download_max_minutes"] == 0
+    assert st["timeouts"]["download_stall_minutes"] == 20
+    assert st["timeouts"]["render_max_minutes"] == 480
+    assert st["timeouts"]["upload_max_minutes"] == 600
+    assert st["retry"]["max_attempts"] == 2
+    assert worker._get_renderer().config.timeout_sec == 480 * 60
+    assert worker._get_renderer().config.stall_timeout_sec == 12 * 60
+
+    # 2) Exponential backoff auto-retry & transient vs permanent error classification
+    assert is_retryable_error("ai", "MossProError: error_code 14001 model request failed") is True
+    assert is_retryable_error("download", "yt-dlp 下载卡死超时") is True
+    assert is_retryable_error("download", "ERROR: Private video") is False
+    assert is_retryable_error("upload", "network timeout") is False  # never blindly re-upload
+    assert compute_backoff_delay_sec(1, base_delay_sec=30, max_delay_sec=300) == 30
+    assert compute_backoff_delay_sec(2, base_delay_sec=30, max_delay_sec=300) == 60
+    assert compute_backoff_delay_sec(5, base_delay_sec=30, max_delay_sec=300) == 300
+
+    wd_retry = cfg.videos_dir / "youtube_retry_test"
+    wd_retry.mkdir(parents=True, exist_ok=True)
+    (wd_retry / "source.mp4").write_bytes(b"source-bytes")
+    v_rt, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="retry_test",
+        source_url="https://www.youtube.com/watch?v=retry_test",
+        vtuber_id=None,
+        title_orig="Retry Backoff Video",
+        status=VideoStatus.QUEUED_AI,
+    )
+    repo.update_video(v_rt.id, work_dir=str(wd_retry))
+
+    # First transient failure -> schedules attempt 1/2
+    run1 = repo.create_task_run(v_rt.id, "ai")
+    worker._handle_stage_failure(repo.get_video(v_rt.id), run1.id, "ai", RuntimeError("MossProError 14001"))  # type: ignore[arg-type]
+    v_after1 = repo.get_video(v_rt.id)
+    assert v_after1 is not None
+    assert v_after1.status == VideoStatus.FAILED
+    assert v_after1.retry_count == 1
+    assert v_after1.next_retry_at != ""
+
+    # Promote once backoff elapses -> smart breakpoint jumps directly to QUEUED_AI (keeps source.mp4)
+    promoted = worker.promote_ready_retries(now_iso="2099-01-01T00:00:00Z")
+    assert promoted == [v_rt.id]
+    v_prom = repo.get_video(v_rt.id)
+    assert v_prom is not None and v_prom.status == VideoStatus.QUEUED_AI and v_prom.next_retry_at == ""
+
+    # Second transient failure -> schedules attempt 2/2; third stops scheduling
+    run2 = repo.create_task_run(v_rt.id, "ai")
+    worker._handle_stage_failure(v_prom, run2.id, "ai", RuntimeError("HTTP 503"))
+    v_after2 = repo.get_video(v_rt.id)
+    assert v_after2 is not None and v_after2.retry_count == 2 and v_after2.next_retry_at != ""
+    worker.promote_ready_retries(now_iso="2099-01-01T00:00:00Z")
+    run3 = repo.create_task_run(v_rt.id, "ai")
+    worker._handle_stage_failure(repo.get_video(v_rt.id), run3.id, "ai", RuntimeError("HTTP 503"))  # type: ignore[arg-type]
+    v_after3 = repo.get_video(v_rt.id)
+    assert v_after3 is not None and v_after3.status == VideoStatus.FAILED and v_after3.next_retry_at == ""
+
+    # Permanent error never schedules auto-retry
+    v_perm, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="perm_err",
+        source_url="https://www.youtube.com/watch?v=perm_err",
+        vtuber_id=None,
+        title_orig="Permanent Error Video",
+        status=VideoStatus.QUEUED_DOWNLOAD,
+    )
+    run_p = repo.create_task_run(v_perm.id, "download")
+    worker._handle_stage_failure(v_perm, run_p.id, "download", RuntimeError("ERROR: Private video"))
+    v_perm_after = repo.get_video(v_perm.id)
+    assert v_perm_after is not None and v_perm_after.next_retry_at == "" and v_perm_after.retry_count == 0
+
+    # 3) Auto-upload at end of Stage 5 + Bilibili upload success/failure notifications
+    sent_notifications: list[tuple[str, str]] = []
+
+    def _fake_notify_send(self: Any, title: str, body: str, extra: Any = None) -> list[str]:
+        sent_notifications.append((title, body))
+        return ["webhook"]
+
+    monkeypatch.setattr(notifier_mod.Notifier, "send", _fake_notify_send)
+    monkeypatch.setattr(BiliupUploader, "is_available", lambda _self: True)
+
+    upload_should_fail = {"flag": False}
+
+    def _fake_bili_upload(self: BiliupUploader, req: Any, *, dry_run: bool = False, **kwargs: Any) -> UploadResult:
+        if dry_run:
+            return UploadResult(bvid="", stdout_tail="dry", command=["biliup"], dry_run=True)
+        if upload_should_fail["flag"]:
+            raise RuntimeError("mock biliup network error")
+        return UploadResult(bvid="BV1AutoUp9999", stdout_tail="ok", command=["biliup"], dry_run=False)
+
+    monkeypatch.setattr(BiliupUploader, "upload", _fake_bili_upload)
+
+    (cfg.cookies_dir).mkdir(parents=True, exist_ok=True)
+    (cfg.cookies_dir / "biliup_cookies.json").write_text('{"token_info":{"mid":777}}', encoding="utf-8")
+
+    r_vtb = client.post(
+        "/api/vtubers",
+        json={
+            "name": "自动烤肉姬",
+            "channel_id": "UCAutoUploadTest000001",
+            "channel_url": "https://www.youtube.com/channel/UCAutoUploadTest000001",
+            "primary_color": "#FF7EB6",
+            "allow_repost_confirmed": True,
+            "auto_upload": True,
+        },
+    )
+    assert r_vtb.status_code == 201
+    vtb_id = r_vtb.json()["id"]
+    assert r_vtb.json()["auto_upload"] is True
+
+    wd_auto = cfg.videos_dir / "youtube_auto_up"
+    wd_auto.mkdir(parents=True, exist_ok=True)
+    (wd_auto / "output.mp4").write_bytes(b"rendered-mp4" * 50)
+    v_auto, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="auto_up",
+        source_url="https://www.youtube.com/watch?v=auto_up",
+        vtuber_id=vtb_id,
+        title_orig="Auto Upload Stream",
+        status=VideoStatus.POST_PROCESSING,
+    )
+    repo.update_video(v_auto.id, work_dir=str(wd_auto))
+
+    # Run Stage 5 -> triggers auto-upload -> completes with BVID + sends upload_success notification
+    assert worker._run_post_processing(repo.get_video(v_auto.id)) is True  # type: ignore[arg-type]
+    for _ in range(50):
+        cur = repo.get_video(v_auto.id)
+        if cur and cur.status == VideoStatus.UPLOADED and any("B 站投稿成功" in t for t, _ in sent_notifications):
+            break
+        time.sleep(0.03)
+    v_auto_done = repo.get_video(v_auto.id)
+    assert v_auto_done is not None and v_auto_done.status == VideoStatus.UPLOADED
+    assert v_auto_done.bvid == "BV1AutoUp9999"
+    assert any("B 站投稿成功" in t and "BV1AutoUp9999" in b for t, b in sent_notifications)
+
+    # Also test upload failure notification (force re-upload with failure flag)
+    upload_should_fail["flag"] = True
+    r_fail_up = client.post(
+        f"/api/videos/{v_auto.id}/upload",
+        json={"publish_mode": "private", "delay_hours": 8, "force_reupload": True},
+    )
+    assert r_fail_up.status_code == 200
+    for _ in range(50):
+        if any("B 站投稿失败" in t for t, _ in sent_notifications):
+            break
+        time.sleep(0.03)
+    assert any("B 站投稿失败" in t and "mock biliup network error" in b for t, b in sent_notifications)
+
+    # 4) Redacted diagnostics ZIP export strips all secrets from settings & desktop.log
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.logs_dir / "desktop.log").write_text(
+        "INFO starting with Bearer abcdef1234567890 SESSDATA=secret_cookie_val sk-1234567890abcdef123456\n",
+        encoding="utf-8",
+    )
+    r_diag = client.get("/api/system/diagnostics/export")
+    assert r_diag.status_code == 200
+    assert r_diag.headers["content-type"] == "application/zip"
+    assert "auto-yaki-diagnostics-" in r_diag.headers["content-disposition"]
+
+    with zipfile.ZipFile(io.BytesIO(r_diag.content), "r") as zf:
+        names = set(zf.namelist())
+        assert {"summary.json", "desktop.log", "README.txt"}.issubset(names)
+        summary_raw = zf.read("summary.json").decode("utf-8")
+        log_raw = zf.read("desktop.log").decode("utf-8")
+        assert "SUPER_SECRET_TG_TOKEN" not in summary_raw
+        assert "secret-hook-99999" not in summary_raw
+        assert "mypassword" not in summary_raw
+        assert "secret_cookie_val" not in log_raw
+        assert "sk-1234567890abcdef123456" not in log_raw
+        assert "abcdef1234567890" not in log_raw
+        parsed_summary = json.loads(summary_raw)
+        assert parsed_summary["timeouts"]["download_max_minutes"] == 0
+        assert parsed_summary["retry"]["max_attempts"] == 2
+        assert len(parsed_summary["recent_videos"]) >= 2
+
+
+
 
 
 

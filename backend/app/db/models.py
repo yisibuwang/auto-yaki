@@ -148,6 +148,7 @@ class VtuberCreate(BaseModel):
     enabled: bool = Field(default=True)
     publish_template_id: int | None = Field(default=None)
     avatar_url: str = Field(default="", max_length=1024)  # 频道主页头像（本地缓存于 data/avatars）
+    auto_upload: bool = Field(default=False)  # 成品就绪后自动按缓冲模式投稿至 B 站
 
 
 class VtuberUpdate(BaseModel):
@@ -166,6 +167,7 @@ class VtuberUpdate(BaseModel):
     enabled: bool | None = None
     publish_template_id: int | None = None
     avatar_url: str | None = Field(default=None, max_length=1024)
+    auto_upload: bool | None = None
 
 
 class VtuberRecord(VtuberCreate):
@@ -195,6 +197,8 @@ class VideoRecord(BaseModel):
     bvid: str = ""
     keep_forever: bool = False
     cooldown_until: str = ""
+    retry_count: int = 0
+    next_retry_at: str = ""
     error_msg: str = ""
     created_at: str
     updated_at: str

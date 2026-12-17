@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS vtubers (
     enabled INTEGER NOT NULL DEFAULT 1,
     publish_template_id INTEGER,
     avatar_url TEXT NOT NULL DEFAULT '',
+    auto_upload INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, channel_id)
@@ -90,6 +91,8 @@ CREATE TABLE IF NOT EXISTS videos (
     bvid TEXT NOT NULL DEFAULT '',
     keep_forever INTEGER NOT NULL DEFAULT 0,
     cooldown_until TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT NOT NULL DEFAULT '',
     error_msg TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -150,6 +153,8 @@ class Database:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN publish_template_id INTEGER")
             if "avatar_url" not in cols:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
+            if "auto_upload" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN auto_upload INTEGER NOT NULL DEFAULT 0")
             tpl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(publish_templates)").fetchall()}
             if "title_template" not in tpl_cols:
                 conn.execute(
@@ -160,6 +165,10 @@ class Database:
                 conn.execute("ALTER TABLE videos ADD COLUMN nonoka_task_id TEXT NOT NULL DEFAULT ''")
             if "nonoka_task_sig" not in vid_cols:
                 conn.execute("ALTER TABLE videos ADD COLUMN nonoka_task_sig TEXT NOT NULL DEFAULT ''")
+            if "retry_count" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+            if "next_retry_at" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

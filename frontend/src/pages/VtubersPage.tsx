@@ -37,6 +37,7 @@ const EMPTY_FORM = {
   enabled: true,
   publish_template_id: null as number | null,
   avatar_url: "",
+  auto_upload: false,
 };
 
 export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) => {
@@ -96,6 +97,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       enabled: v.enabled,
       publish_template_id: v.publish_template_id ?? null,
       avatar_url: v.avatar_url || "",
+      auto_upload: Boolean(v.auto_upload),
     });
     setSheetOpen(true);
     api
@@ -239,6 +241,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         enabled: form.enabled,
         publish_template_id: form.publish_template_id,
         avatar_url: avatarUrl,
+        auto_upload: form.auto_upload,
       };
       if (editingId == null) {
         await api.createVtuber({
@@ -361,6 +364,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                   {v.keep_forever && (
                     <span className="md-status-pill primary">
                       <Icon name="lock" size={13} /> 永久保留
+                    </span>
+                  )}
+                  {v.auto_upload && (
+                    <span className="md-status-pill success">
+                      <Icon name="upload" size={13} /> 自动投稿
                     </span>
                   )}
                 </div>
@@ -678,6 +686,20 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     type="button"
                     className={`md-switch ${form.keep_forever ? "checked" : ""}`}
                     onClick={() => setForm({ ...form, keep_forever: !form.keep_forever })}
+                  />
+                </div>
+
+                <div className="md-row-between">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>成品就绪后自动投稿至 B 站</div>
+                    <div className="md-card-subtitle">
+                      免人工审片，严格按所绑模板的缓冲模式（仅自己可见/定时发布）与转载规范自动上传
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`md-switch ${form.auto_upload ? "checked" : ""}`}
+                    onClick={() => setForm({ ...form, auto_upload: !form.auto_upload })}
                   />
                 </div>
 

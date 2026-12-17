@@ -44,6 +44,32 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
   checkUpdate: () => req<UpdateCheckResult>("/api/system/check-update"),
+  downloadDiagnosticsBundle: async (): Promise<string> => {
+    const res = await fetch("/api/system/diagnostics/export");
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        detail = body.detail || detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    const cd = res.headers.get("content-disposition") || "";
+    const match = cd.match(/filename="?([^"]+)"?/i);
+    const filename = match ? match[1] : "auto-yaki-diagnostics.zip";
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return filename;
+  },
   getSystemFonts: () => req<string[]>("/api/system/fonts"),
 
   listSubtitlePresets: () => req<SubtitlePreset[]>("/api/subtitle-presets"),

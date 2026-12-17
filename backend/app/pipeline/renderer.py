@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -52,7 +52,8 @@ class RenderConfig(BaseModel):
     audio_bitrate: str = "192k"
     scale_height: int = 0  # 0 = original height
     max_bitrate_kbps: int = 0  # 0 = uncapped VBR/CRF
-    timeout_sec: int = 7200
+    timeout_sec: int = 21600  # 0 = unlimited total duration (default 6h)
+    stall_timeout_sec: int = 900  # 0 = disable stall check (default 15m without output)
 
 
 def parse_audio_bitrate_kbps(raw: str) -> float:
@@ -249,11 +250,35 @@ class VideoRenderer:
             errors="replace",
             **hidden_subprocess_kwargs(),
         )
-        deadline = time.monotonic() + max(60, int(self.config.timeout_sec))
+        started_mono = time.monotonic()
+        max_sec = max(0, int(self.config.timeout_sec))
+        stall_sec = max(0, int(self.config.stall_timeout_sec))
+        deadline = (started_mono + max(60, max_sec)) if max_sec > 0 else None
+        watch_lock = threading.Lock()
+        watch_state: dict[str, Any] = {"last_activity": started_mono, "timeout_reason": ""}
 
         def _watch() -> None:
             while proc.poll() is None:
-                if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() > deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                now_m = time.monotonic()
+                with watch_lock:
+                    idle = now_m - float(watch_state["last_activity"])
+                if stall_sec > 0 and idle > stall_sec:
+                    with watch_lock:
+                        watch_state["timeout_reason"] = "stall"
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                if deadline is not None and now_m > deadline:
+                    with watch_lock:
+                        watch_state["timeout_reason"] = "total"
                     try:
                         proc.terminate()
                     except OSError:
@@ -267,6 +292,8 @@ class VideoRenderer:
         assert proc.stderr is not None
         try:
             for raw_line in proc.stderr:
+                with watch_lock:
+                    watch_state["last_activity"] = time.monotonic()
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -287,8 +314,11 @@ class VideoRenderer:
             rc = proc.wait(timeout=15)
         if cancel_event is not None and cancel_event.is_set():
             raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
-        if time.monotonic() > deadline and rc != 0:
-            raise TimeoutError(f"FFmpeg 压制超时（超过 {self.config.timeout_sec} 秒）")
+        reason = str(watch_state["timeout_reason"])
+        if reason == "stall" and rc != 0:
+            raise TimeoutError(f"FFmpeg 连续 {max(1, stall_sec // 60)} 分钟无进度输出，已判定压制卡死超时")
+        if reason == "total" and rc != 0:
+            raise TimeoutError(f"FFmpeg 压制总耗时超过上限（{max(1, max_sec // 60)} 分钟）")
         return rc, tail
 
     def render(
