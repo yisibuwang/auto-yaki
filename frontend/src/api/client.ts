@@ -64,11 +64,16 @@ export const api = {
     req<{ deleted: boolean }>(`/api/subtitle-presets/${id}`, { method: "DELETE" }),
 
   listVtubers: () => req<Vtuber[]>("/api/vtubers"),
-  createVtuber: (payload: Omit<Vtuber, "id" | "created_at" | "updated_at">) =>
-    req<Vtuber>("/api/vtubers", { method: "POST", body: JSON.stringify(payload) }),
+  createVtuber: (
+    payload: Omit<Vtuber, "id" | "created_at" | "updated_at" | "avatar_cached" | "avatar_version">
+  ) => req<Vtuber>("/api/vtubers", { method: "POST", body: JSON.stringify(payload) }),
   updateVtuber: (id: number, patch: Partial<Vtuber>) =>
     req<Vtuber>(`/api/vtubers/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteVtuber: (id: number) => req<{ deleted: boolean }>(`/api/vtubers/${id}`, { method: "DELETE" }),
+  refreshVtuberAvatar: (id: number) =>
+    req<{ ok: boolean; avatar_url: string; vtuber: Vtuber | null }>(`/api/vtubers/${id}/avatar/refresh`, {
+      method: "POST",
+    }),
 
   listVideos: (status?: VideoStatus) =>
     req<VideoRecord[]>(status ? `/api/videos?status=${encodeURIComponent(status)}` : "/api/videos"),
@@ -139,10 +144,13 @@ export const api = {
     ),
 
   resolveYoutubeChannel: (input: string) =>
-    req<{ channel_id: string; channel_url: string; name: string }>("/api/youtube/resolve-channel", {
-      method: "POST",
-      body: JSON.stringify({ input }),
-    }),
+    req<{ channel_id: string; channel_url: string; name: string; avatar_url?: string }>(
+      "/api/youtube/resolve-channel",
+      {
+        method: "POST",
+        body: JSON.stringify({ input }),
+      }
+    ),
 
   getBilibiliPartitions: () => req<BilibiliPartition[]>("/api/bilibili/partitions"),
   listPublishTemplates: () => req<PublishTemplate[]>("/api/publish-templates"),

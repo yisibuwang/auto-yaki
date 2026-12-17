@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -18,7 +19,10 @@ from .api.routes import create_router
 from .config import AppConfig
 from .db.database import Database
 from .db.repository import Repository
+from .pipeline.avatar import backfill_missing_avatars
+from .pipeline.tool_installer import resolve_tool_executable
 from .system.autostart import AutostartManager
+from .system.proxy import resolve_effective_proxy
 from .worker.recovery import recover_interrupted_tasks
 from .worker.runner import EventHub, SerialWorker
 from .worker.scheduler import PollScheduler
@@ -53,6 +57,8 @@ def create_app(
     scheduler = PollScheduler(cfg, repo, events)
     autostart = AutostartManager()
 
+    avatar_stop = threading.Event()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         recovered = recover_interrupted_tasks(repo)
@@ -61,9 +67,27 @@ def create_app(
         if start_background:
             worker.start()
             scheduler.start()
+
+            def _backfill_avatars() -> None:
+                try:
+                    backfill_missing_avatars(
+                        repo=repo,
+                        avatars_dir=cfg.avatars_dir,
+                        proxy_resolver=lambda: resolve_effective_proxy(repo),
+                        yt_dlp_resolver=lambda: resolve_tool_executable(
+                            "yt-dlp", cfg.tools_dir, str((repo.get_setting("download", {}) or {}).get("yt_dlp_bin") or "")
+                        ) or "",
+                        on_updated=lambda vid: events.publish("vtuber.avatar_updated", {"vtuber_id": vid}),
+                        stop_event=avatar_stop,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=_backfill_avatars, name="avatar-backfill", daemon=True).start()
         try:
             yield
         finally:
+            avatar_stop.set()
             scheduler.stop()
             worker.stop()
             nonoka_sessions.shutdown()
@@ -77,7 +101,16 @@ def create_app(
         allow_headers=["*"],
     )
     app.include_router(
-        create_router(cfg, repo, worker, scheduler, events, autostart=autostart, nonoka_sessions=nonoka_sessions)
+        create_router(
+            cfg,
+            repo,
+            worker,
+            scheduler,
+            events,
+            autostart=autostart,
+            nonoka_sessions=nonoka_sessions,
+            enable_background_avatar_sync=start_background,
+        )
     )
     app.state.config = cfg
     app.state.repo = repo

@@ -14,6 +14,13 @@ _RECOVERY_MAP: dict[VideoStatus, VideoStatus] = {
 }
 
 
+_RECOVERY_MESSAGES: dict[VideoStatus, str] = {
+    VideoStatus.DOWNLOADING: "上次程序在下载原片期间退出，已自动重新排队继续下载",
+    VideoStatus.PROCESSING_AI: "上次程序在 AI 听译期间退出，已自动重新排队（支持继承 Nonoka 断点缓存）",
+    VideoStatus.UPLOADING: "上次程序在 B 站投稿上传期间退出，已安全退回待审片；请先核对 B 站创作中心后再决定是否重传",
+}
+
+
 def recover_interrupted_tasks(repo: Repository) -> dict[str, int]:
     """Reset stranded in-flight videos and mark open task_runs as interrupted."""
     recovered: dict[str, int] = {}
@@ -26,7 +33,7 @@ def recover_interrupted_tasks(repo: Repository) -> dict[str, int]:
             repo.update_video(
                 v.id,
                 status=target,
-                error_msg=f"Recovered from interrupted {stranded.value} at startup",
+                error_msg=_RECOVERY_MESSAGES.get(stranded, f"上次程序在 {stranded.value} 期间退出，已自动恢复"),
             )
             count += 1
         if count:

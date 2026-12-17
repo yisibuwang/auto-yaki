@@ -147,6 +147,7 @@ class VtuberCreate(BaseModel):
     keep_forever: bool = Field(default=False)
     enabled: bool = Field(default=True)
     publish_template_id: int | None = Field(default=None)
+    avatar_url: str = Field(default="", max_length=1024)  # 频道主页头像（本地缓存于 data/avatars）
 
 
 class VtuberUpdate(BaseModel):
@@ -164,6 +165,7 @@ class VtuberUpdate(BaseModel):
     keep_forever: bool | None = None
     enabled: bool | None = None
     publish_template_id: int | None = None
+    avatar_url: str | None = Field(default=None, max_length=1024)
 
 
 class VtuberRecord(VtuberCreate):

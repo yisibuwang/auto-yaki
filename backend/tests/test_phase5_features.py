@@ -1722,6 +1722,125 @@ def test_async_bilibili_upload_progress_render_estimate_and_subtitle_preset_sync
     assert client.post(f"/api/videos/{rec.id}/upload", json={"publish_mode": "private"}).status_code == 409
 
 
+def test_vtuber_channel_avatar_cache_ssrf_guard_and_active_cleanup_protection(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import io
+    import threading
+    from app.api import routes as routes_mod
+    from app.pipeline import avatar as avatar_mod
+    from app.pipeline.cleaner import DiskCleaner
+    from app.pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer
+
+    # 1) Avatar URL extraction, normalization & SSRF host allow-list
+    sample_html = (
+        '<html><head><meta property="og:title" content="Lunlun" />'
+        '<meta property="og:image" content="https://yt3.googleusercontent.com/abc123=s900-c-k-c0x00ffffff-no-rj" />'
+        "</head></html>"
+    )
+    extracted = avatar_mod.extract_avatar_url_from_html(sample_html)
+    assert extracted == "https://yt3.googleusercontent.com/abc123=s256-c-k-c0x00ffffff-no-rj"
+    assert avatar_mod.is_allowed_avatar_host(extracted) is True
+    assert avatar_mod.is_allowed_avatar_host("http://127.0.0.1:18920/api/settings") is False
+    assert avatar_mod.is_allowed_avatar_host("https://evil.example.com/pic.png") is False
+
+    # Prepare a valid 320x200 JPEG payload to verify square 256x256 PNG crop/cache
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 200), (71, 155, 255)).save(buf, format="JPEG")
+    fake_jpg = buf.getvalue()
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+
+    # 2) SSRF guard on `/api/youtube/avatar-preview`
+    r_bad = client.get("/api/youtube/avatar-preview", params={"url": "http://127.0.0.1:18920/api/settings"})
+    assert r_bad.status_code == 400
+
+    # 3) Create VTB -> refresh avatar -> verify PNG cached + serialized metadata + cleanup on delete
+    r_vtb = client.post(
+        "/api/vtubers",
+        json={
+            "name": "ルンルン",
+            "channel_id": "UCzNXpqpdvlibmNc1JpM1o4g",
+            "channel_url": "https://www.youtube.com/channel/UCzNXpqpdvlibmNc1JpM1o4g",
+            "primary_color": "#479BFF",
+        },
+    )
+    assert r_vtb.status_code == 201
+    vtb_id = r_vtb.json()["id"]
+    assert r_vtb.json()["avatar_cached"] is False
+    assert client.get(f"/api/vtubers/{vtb_id}/avatar").status_code == 404
+
+    monkeypatch.setattr(
+        avatar_mod,
+        "fetch_channel_avatar_url",
+        lambda *_a, **_kw: "https://yt3.googleusercontent.com/abc123=s256-c-k-c0x00ffffff-no-rj",
+    )
+    monkeypatch.setattr(avatar_mod, "download_image_bytes", lambda *_a, **_kw: (fake_jpg, "image/jpeg"))
+    monkeypatch.setattr(routes_mod, "download_image_bytes", lambda *_a, **_kw: (fake_jpg, "image/jpeg"))
+
+    r_ref = client.post(f"/api/vtubers/{vtb_id}/avatar/refresh")
+    assert r_ref.status_code == 200
+    assert r_ref.json()["ok"] is True
+    assert r_ref.json()["vtuber"]["avatar_cached"] is True
+    assert r_ref.json()["vtuber"]["avatar_version"] > 0
+
+    r_img = client.get(f"/api/vtubers/{vtb_id}/avatar")
+    assert r_img.status_code == 200
+    assert r_img.headers["content-type"].startswith("image/png")
+    with Image.open(io.BytesIO(r_img.content)) as cached_im:
+        assert cached_im.size == (256, 256)
+
+    # Preview proxy works for allow-listed Google CDN URL
+    r_prev = client.get(
+        "/api/youtube/avatar-preview",
+        params={"url": "https://yt3.googleusercontent.com/abc123=s256-c-k-c0x00ffffff-no-rj"},
+    )
+    assert r_prev.status_code == 200
+    assert r_prev.content == fake_jpg
+
+    # Deleting VTB removes cached avatar PNG
+    cached_file = avatar_mod.avatar_path_for(cfg.avatars_dir, vtb_id)
+    assert cached_file.is_file()
+    assert client.delete(f"/api/vtubers/{vtb_id}").status_code == 200
+    assert not cached_file.exists()
+
+    # 4) Active-task storage cleanup protection (cannot wipe media of UPLOADING/RENDERING video)
+    wd = cfg.videos_dir / "youtube_active_guard"
+    wd.mkdir(parents=True, exist_ok=True)
+    mp4 = wd / "output.mp4"
+    mp4.write_bytes(b"0" * 4096)
+    v_act, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="active_guard",
+        source_url="https://www.youtube.com/watch?v=active_guard",
+        vtuber_id=None,
+        title_orig="Active Guard Video",
+        status=VideoStatus.UPLOADING,
+    )
+    repo.update_video(v_act.id, work_dir=str(wd))
+
+    r_clean = client.post("/api/storage/cleanup", json={"video_row_ids": [v_act.id], "force": True})
+    assert r_clean.status_code == 409
+    assert mp4.is_file()
+    # Direct DiskCleaner.clean_video also refuses active statuses even with force=True
+    assert DiskCleaner(repo, cfg.videos_dir).clean_video(repo.get_video(v_act.id), force=True) == 0  # type: ignore[arg-type]
+    assert mp4.is_file()
+
+    # 5) Render cancellation honors pre-set cancel_event immediately
+    dummy_in = tmp_path / "in.mp4"
+    dummy_ass = tmp_path / "sub.ass"
+    dummy_in.write_bytes(b"mp4")
+    dummy_ass.write_text("[Script Info]\n", encoding="utf-8")
+    cancel_evt = threading.Event()
+    cancel_evt.set()
+    with pytest.raises(RenderCancelledError):
+        VideoRenderer(RenderConfig()).render(dummy_in, dummy_ass, tmp_path / "out.mp4", cancel_event=cancel_evt)
+
+
+
 
 
 

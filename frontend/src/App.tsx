@@ -158,6 +158,7 @@ export const App: React.FC = () => {
           "worker.state",
           "monitor.polled",
           "storage.cleaned",
+          "vtuber.avatar_updated",
         ].includes(ev.type)
       ) {
         refreshAll();

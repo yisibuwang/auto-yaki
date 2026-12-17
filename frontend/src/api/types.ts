@@ -306,6 +306,9 @@ export interface Vtuber {
   keep_forever: boolean;
   enabled: boolean;
   publish_template_id?: number | null;
+  avatar_url?: string;
+  avatar_cached?: boolean;
+  avatar_version?: number;
   created_at: string;
   updated_at: string;
 }

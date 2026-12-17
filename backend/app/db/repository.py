@@ -95,6 +95,7 @@ class Repository:
             keep_forever=bool(row["keep_forever"]),
             enabled=bool(row["enabled"]),
             publish_template_id=row["publish_template_id"],
+            avatar_url=row["avatar_url"] if "avatar_url" in row.keys() else "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -108,8 +109,8 @@ class Repository:
                     name, channel_id, channel_url, platform, primary_color, secondary_color,
                     knowledge_subject, badge_text, bili_tid, bili_tags_json,
                     max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
-                    keep_forever, enabled, publish_template_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    keep_forever, enabled, publish_template_id, avatar_url, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -128,6 +129,7 @@ class Repository:
                     int(data.keep_forever),
                     int(data.enabled),
                     data.publish_template_id,
+                    data.avatar_url,
                     now,
                     now,
                 ),

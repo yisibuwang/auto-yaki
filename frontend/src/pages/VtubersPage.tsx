@@ -9,6 +9,7 @@ import type {
   Vtuber,
 } from "../api/types";
 import { Icon } from "../components/Icon";
+import { VtuberAvatar } from "../components/VtuberAvatar";
 import { oshiTonalStyle } from "../theme/color";
 
 interface Props {
@@ -35,6 +36,7 @@ const EMPTY_FORM = {
   keep_forever: false,
   enabled: true,
   publish_template_id: null as number | null,
+  avatar_url: "",
 };
 
 export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) => {
@@ -43,6 +45,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [resolving, setResolving] = useState(false);
+  const [refreshingAvatarId, setRefreshingAvatarId] = useState<number | null>(null);
   const [voiceprints, setVoiceprints] = useState<VoiceprintRecord[]>([]);
   const [uploadingVp, setUploadingVp] = useState(false);
   const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
@@ -92,6 +95,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       keep_forever: v.keep_forever,
       enabled: v.enabled,
       publish_template_id: v.publish_template_id ?? null,
+      avatar_url: v.avatar_url || "",
     });
     setSheetOpen(true);
     api
@@ -114,8 +118,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         channel_id: res.channel_id,
         channel_url: res.channel_url,
         name: prev.name.trim() ? prev.name : res.name || prev.name,
+        avatar_url: res.avatar_url || prev.avatar_url,
       }));
-      onToast(`解析成功：${res.name || res.channel_id}`);
+      onToast(
+        `解析成功：${res.name || res.channel_id}${res.avatar_url ? "（已获取频道头像）" : ""}`
+      );
     } catch (err) {
       onToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -166,10 +173,27 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
     onToast("已移除声纹样本");
   };
 
+  const handleRefreshAvatar = async (vtuberId: number) => {
+    setRefreshingAvatarId(vtuberId);
+    try {
+      const res = await api.refreshVtuberAvatar(vtuberId);
+      if (res.avatar_url) {
+        setForm((prev) => ({ ...prev, avatar_url: res.avatar_url }));
+      }
+      await onRefresh();
+      onToast("已从频道主页更新最新头像");
+    } catch (err) {
+      onToast(`刷新头像失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRefreshingAvatarId(null);
+    }
+  };
+
   const handleSave = async () => {
     let cid = form.channel_id.trim();
     let curl = form.channel_url.trim();
     let vname = form.name.trim();
+    let avatarUrl = form.avatar_url.trim();
 
     // Auto-resolve transparently if user pasted a URL/@handle and clicked Save directly
     if (!cid && form.channel_input.trim()) {
@@ -179,6 +203,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         cid = res.channel_id;
         curl = res.channel_url;
         if (!vname && res.name) vname = res.name;
+        if (!avatarUrl && res.avatar_url) avatarUrl = res.avatar_url;
       } catch (err) {
         setSaving(false);
         onToast(`自动解析频道链接失败：${err instanceof Error ? err.message : String(err)}`);
@@ -213,6 +238,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         keep_forever: form.keep_forever,
         enabled: form.enabled,
         publish_template_id: form.publish_template_id,
+        avatar_url: avatarUrl,
       };
       if (editingId == null) {
         await api.createVtuber({
@@ -290,24 +316,19 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 }}
               >
                 <div className="md-row-between">
-                  <div className="md-row">
-                    <span
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: "50%",
-                        background: v.primary_color,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        color: "#fff",
-                        fontWeight: 700,
-                      }}
-                    >
-                      {v.name.slice(0, 1)}
-                    </span>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 16 }}>{v.name}</div>
+                  <div className="md-row" style={{ minWidth: 0 }}>
+                    <VtuberAvatar vtuber={v} size={44} />
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 16,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {v.name}
+                      </div>
                       <div className="md-card-subtitle tabular-nums">{v.channel_id}</div>
                     </div>
                   </div>
@@ -370,6 +391,60 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 </button>
               </div>
               <div className="md-side-sheet-body">
+                {(() => {
+                  const editingVtb = editingId != null ? vtubers.find((x) => x.id === editingId) : null;
+                  const previewUrl =
+                    editingId == null && form.avatar_url
+                      ? `/api/youtube/avatar-preview?url=${encodeURIComponent(form.avatar_url)}`
+                      : undefined;
+                  return (
+                    <div
+                      className="md-card md-row-between"
+                      style={{
+                        padding: "10px 14px",
+                        borderRadius: 14,
+                        border: "1px solid var(--md-sys-color-outline-variant)",
+                        gap: 12,
+                      }}
+                    >
+                      <div className="md-row" style={{ gap: 12, minWidth: 0 }}>
+                        <VtuberAvatar
+                          vtuber={editingVtb}
+                          previewSrc={previewUrl}
+                          fallbackName={form.name || "V"}
+                          primaryColor={form.primary_color}
+                          size={48}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 14 }}>频道主页头像</div>
+                          <div className="md-card-subtitle" style={{ fontSize: 12 }}>
+                            {editingVtb?.avatar_cached
+                              ? "已从 YouTube 主页缓存到本地"
+                              : form.avatar_url
+                              ? "已解析主页头像，保存后自动缓存"
+                              : "解析频道链接后自动同步主页头像"}
+                          </div>
+                        </div>
+                      </div>
+                      {editingId != null && (
+                        <button
+                          type="button"
+                          className="md-btn tonal sm"
+                          disabled={refreshingAvatarId === editingId}
+                          onClick={() => handleRefreshAvatar(editingId)}
+                        >
+                          <Icon
+                            name="refresh"
+                            size={15}
+                            className={refreshingAvatarId === editingId ? "md-spin" : undefined}
+                          />
+                          {refreshingAvatarId === editingId ? "刷新中..." : "刷新头像"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {editingId == null && (
                   <label className="md-field">
                     <span className="md-field-label">YouTube 频道链接 / @handle *（自动计算 Channel ID）</span>

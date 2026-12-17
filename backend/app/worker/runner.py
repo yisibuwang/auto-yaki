@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import threading
@@ -17,6 +18,7 @@ from ..adapters.nonoka_library import (
     compute_nonoka_fingerprint,
     generate_nonoka_media_id,
     is_valid_nonoka_media_id,
+    probe_media_info,
     register_in_nonoka_library,
 )
 from ..adapters.nonoka_sidecar import ManagedNonokaAdapter, NonokaSessionManager
@@ -30,10 +32,10 @@ from ..pipeline.ass_colorizer import (
     render_document_to_srt,
     sample_subtitle_lines,
 )
-from ..pipeline.downloader import DownloadConfig, YouTubeDownloader
+from ..pipeline.downloader import DownloadCancelledError, DownloadConfig, YouTubeDownloader
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
 from ..pipeline.notifier import NotificationConfig, Notifier
-from ..pipeline.renderer import RenderConfig, VideoRenderer
+from ..pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
 from ..system.proxy import resolve_effective_proxy
@@ -194,6 +196,7 @@ class SerialWorker:
         self._active_line: str = ""
         self._active_ai_adapter: SubtitleEngineAdapter | None = None
         self._active_ai_task_id: str = ""
+        self._active_stage_cancel: threading.Event | None = None
         self._cancel_requested: set[int] = set()
         self._active_upload: dict[str, Any] | None = None
         self._upload_cancel_events: dict[int, threading.Event] = {}
@@ -208,6 +211,11 @@ class SerialWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            if self._active_stage_cancel is not None:
+                self._active_stage_cancel.set()
+            for evt in list(self._upload_cancel_events.values()):
+                evt.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
@@ -287,11 +295,13 @@ class SerialWorker:
             if video_id is None:
                 self._active_ai_adapter = None
                 self._active_ai_task_id = ""
+                self._active_stage_cancel = None
 
     def cancel_video(self, video_row_id: int) -> dict[str, Any]:
         """Cancel a queued, uploading, or currently running video task cleanly."""
         adapter_to_cancel: SubtitleEngineAdapter | None = None
         task_id_to_cancel = ""
+        stage_cancel_evt: threading.Event | None = None
         upload_cancel_evt: threading.Event | None = None
         is_active = False
         with self._lock:
@@ -303,6 +313,7 @@ class SerialWorker:
                 self._cancel_requested.add(video_row_id)
                 adapter_to_cancel = self._active_ai_adapter
                 task_id_to_cancel = self._active_ai_task_id
+                stage_cancel_evt = self._active_stage_cancel
 
         if upload_cancel_evt is not None:
             upload_cancel_evt.set()
@@ -310,6 +321,8 @@ class SerialWorker:
             return {"video_id": video_row_id, "status": "cancel_requested", "was_active": True}
 
         if is_active:
+            if stage_cancel_evt is not None:
+                stage_cancel_evt.set()
             if adapter_to_cancel is not None and task_id_to_cancel:
                 try:
                     adapter_to_cancel.cancel_task(task_id_to_cancel)
@@ -447,21 +460,49 @@ class SerialWorker:
             max_height=int(dl_cfg_raw.get("max_height") or 1080),
         )
         downloader = YouTubeDownloader(dl_cfg)
+        stage_cancel = threading.Event()
+        with self._lock:
+            self._active_stage_cancel = stage_cancel
         try:
             def _progress(pct: float, line: str) -> None:
-                self._set_active(video.id, "download", pct)
+                self._set_active(video.id, "download", pct, line)
                 self.events.publish(
                     "task.progress",
                     {"video_id": video.id, "stage": "download", "progress_pct": pct, "line": line},
                 )
 
-            result = downloader.download(video.source_url, work_dir, on_progress=_progress)
-            self.repo.update_video(
-                video.id,
-                status=VideoStatus.QUEUED_AI,
-                work_dir=str(Path(result.video_path).parent),
-                error_msg="",
+            result = downloader.download(
+                video.source_url,
+                work_dir,
+                on_progress=_progress,
+                cancel_event=stage_cancel,
             )
+            # Backfill missing duration/title/description from downloaded info.json or ffprobe
+            patch_fields: dict[str, Any] = {
+                "status": VideoStatus.QUEUED_AI,
+                "work_dir": str(Path(result.video_path).parent),
+                "error_msg": "",
+            }
+            info = load_info_json(result.info_json_path)
+            if not video.duration_sec or video.duration_sec <= 0:
+                info_dur = int(round(float(info.get("duration") or 0)))
+                if info_dur <= 0:
+                    ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+                    ffprobe_exec = (
+                        str(ffprobe_cand)
+                        if (ffprobe_cand and ffprobe_cand.is_file())
+                        else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+                    )
+                    probed_dur, _, _ = probe_media_info(Path(result.video_path), ffprobe_bin=ffprobe_exec)
+                    info_dur = int(round(probed_dur))
+                if info_dur > 0:
+                    patch_fields["duration_sec"] = info_dur
+            if (not video.title_orig or video.title_orig == video.video_id) and info.get("title"):
+                patch_fields["title_orig"] = str(info["title"]).strip()
+            if not video.desc_orig and info.get("description"):
+                patch_fields["desc_orig"] = str(info["description"])
+
+            self.repo.update_video(video.id, **patch_fields)
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
                 "task.completed",
@@ -473,12 +514,19 @@ class SerialWorker:
                 },
             )
             return True
+        except DownloadCancelledError as exc:
+            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
+            self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": str(exc)})
+            return True
         except Exception as exc:  # noqa: BLE001
             self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
             self.events.publish("task.failed", {"video_id": video.id, "stage": "download", "error": str(exc)})
             return True
         finally:
+            with self._lock:
+                self._cancel_requested.discard(video.id)
             self._set_active(None, "", 0.0)
 
     # ------------------------------------------------------------------
@@ -678,7 +726,7 @@ class SerialWorker:
                 stage_name = str(snap.get("stage") or "")
                 pct, prog_msg = parse_task_progress(snap.get("progress"), last_pct)
                 last_pct = pct
-                self._set_active(video.id, f"ai:{stage_name or state}", pct)
+                self._set_active(video.id, f"ai:{stage_name or state}", pct, prog_msg)
 
                 ev_resp = adapter.get_task_events(task_id, after=cursor)
                 next_cursor = ev_resp.get("next_cursor")
@@ -870,9 +918,16 @@ class SerialWorker:
                 thumb_src = work_dir / "source.jpg"
                 if det.data_dir and source_mp4.is_file():
                     try:
-                        ffprobe_bin = resolve_tool_executable("ffmpeg", self.config.tools_dir)
+                        render_raw = self.repo.get_setting("render", {}) or {}
+                        ffprobe_bin = resolve_tool_executable(
+                            "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+                        )
                         ffprobe_cand = Path(ffprobe_bin).with_name("ffprobe.exe") if ffprobe_bin else None
-                        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+                        ffprobe_exec = (
+                            str(ffprobe_cand)
+                            if (ffprobe_cand and ffprobe_cand.is_file())
+                            else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+                        )
                         register_in_nonoka_library(
                             nonoka_data_dir=Path(det.data_dir),
                             media_path=source_mp4,
@@ -939,21 +994,25 @@ class SerialWorker:
         ass_path = work_dir / "final.ass"
         output_mp4 = work_dir / "output.mp4"
         renderer = self._get_renderer()
+        stage_cancel = threading.Event()
+        with self._lock:
+            self._active_stage_cancel = stage_cancel
         try:
             def _progress(pct: float, line: str) -> None:
-                self._set_active(video.id, "render", pct)
+                self._set_active(video.id, "render", pct, line)
                 self.events.publish(
                     "task.progress",
                     {"video_id": video.id, "stage": "render", "progress_pct": pct, "line": line},
                 )
 
-            res = renderer.render(
-                source_mp4,
-                ass_path,
-                output_mp4,
-                duration_sec=float(video.duration_sec or 0),
-                on_progress=_progress,
-            )
+            render_kwargs: dict[str, Any] = {
+                "duration_sec": float(video.duration_sec or 0),
+                "on_progress": _progress,
+            }
+            if "cancel_event" in inspect.signature(renderer.render).parameters:
+                render_kwargs["cancel_event"] = stage_cancel
+
+            res = renderer.render(source_mp4, ass_path, output_mp4, **render_kwargs)
             self.repo.update_video(video.id, status=VideoStatus.POST_PROCESSING, error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
@@ -966,12 +1025,19 @@ class SerialWorker:
                 },
             )
             return True
+        except RenderCancelledError as exc:
+            self.repo.update_video(video.id, status=VideoStatus.SKIPPED, error_msg=str(exc))
+            self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
+            self.events.publish("task.cancelled", {"video_id": video.id, "stage": "render", "message": str(exc)})
+            return True
         except Exception as exc:  # noqa: BLE001
             self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="failed", error_detail=str(exc))
             self.events.publish("task.failed", {"video_id": video.id, "stage": "render", "error": str(exc)})
             return True
         finally:
+            with self._lock:
+                self._cancel_requested.discard(video.id)
             self._set_active(None, "", 0.0)
 
     # ------------------------------------------------------------------
@@ -1051,9 +1117,16 @@ class SerialWorker:
                     src_mp4 = cands[0] if cands else src_mp4
                 if det.data_dir and src_mp4.is_file():
                     try:
-                        ffprobe_bin = resolve_tool_executable("ffmpeg", self.config.tools_dir)
+                        render_raw = self.repo.get_setting("render", {}) or {}
+                        ffprobe_bin = resolve_tool_executable(
+                            "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+                        )
                         ffprobe_cand = Path(ffprobe_bin).with_name("ffprobe.exe") if ffprobe_bin else None
-                        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+                        ffprobe_exec = (
+                            str(ffprobe_cand)
+                            if (ffprobe_cand and ffprobe_cand.is_file())
+                            else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+                        )
                         register_in_nonoka_library(
                             nonoka_data_dir=Path(det.data_dir),
                             media_path=src_mp4,

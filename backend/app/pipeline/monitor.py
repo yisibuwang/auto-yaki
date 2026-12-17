@@ -17,6 +17,12 @@ from ..db.models import VideoStatus, VtuberRecord
 from ..db.repository import Repository
 from ..system.process import hidden_subprocess_kwargs
 from ..system.proxy import apply_httpx_proxy_kwargs, ytdlp_proxy_args
+from .avatar import (
+    BROWSER_HEADERS,
+    extract_avatar_url_from_html,
+    fetch_channel_avatar_url,
+    pick_avatar_from_ytdlp_meta,
+)
 
 _CHANNEL_ID_RE = re.compile(r"\b(UC[0-9A-Za-z_-]{22})\b")
 _YOUTUBE_VIDEO_PATTERNS = (
@@ -86,7 +92,7 @@ def resolve_youtube_channel(
     yt_dlp_bin: str = "yt-dlp",
     timeout: float = 15.0,
 ) -> dict[str, str]:
-    """Resolve any YouTube channel URL / @handle / video URL into `{channel_id, channel_url, name}`."""
+    """Resolve any YouTube channel URL / @handle / video URL into `{channel_id, channel_url, name, avatar_url}`."""
     raw = url_or_handle.strip()
     if not raw:
         raise ValueError("请输入 YouTube 频道链接或 @handle")
@@ -96,8 +102,8 @@ def resolve_youtube_channel(
     if direct and ("/channel/" in raw or raw == direct.group(1)):
         cid = direct.group(1)
         url = f"https://www.youtube.com/channel/{cid}"
-        name = _fetch_channel_title(url, proxy=proxy, timeout=min(8.0, timeout))
-        return {"channel_id": cid, "channel_url": url, "name": name}
+        name, avatar_url = _fetch_channel_page_meta(url, proxy=proxy, timeout=min(10.0, timeout))
+        return {"channel_id": cid, "channel_url": url, "name": name, "avatar_url": avatar_url}
 
     # Normalize @handle or bare path
     if raw.startswith("@"):
@@ -107,11 +113,13 @@ def resolve_youtube_channel(
     else:
         target_url = raw
 
-    # 2) Fast HTML scrape for canonical channelId & og:title
+    is_video_url = bool(parse_youtube_video_id(target_url))
+
+    # 2) Fast HTML scrape for canonical channelId, og:title, and channel avatar
     kwargs: dict[str, Any] = {
         "timeout": timeout,
         "follow_redirects": True,
-        "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        "headers": BROWSER_HEADERS,
     }
     apply_httpx_proxy_kwargs(kwargs, proxy)
     try:
@@ -126,11 +134,17 @@ def resolve_youtube_channel(
                         cid = m.group(1)
                         break
                 if cid:
-                    name = _extract_title_from_html(body)
+                    chan_url = f"https://www.youtube.com/channel/{cid}"
+                    if is_video_url:
+                        name, avatar_url = _fetch_channel_page_meta(chan_url, proxy=proxy, timeout=min(10.0, timeout))
+                    else:
+                        name = _extract_title_from_html(body)
+                        avatar_url = extract_avatar_url_from_html(body)
                     return {
                         "channel_id": cid,
-                        "channel_url": f"https://www.youtube.com/channel/{cid}",
+                        "channel_url": chan_url,
                         "name": name,
+                        "avatar_url": avatar_url,
                     }
     except Exception:  # noqa: BLE001 - fall back to yt-dlp below
         pass
@@ -155,10 +169,15 @@ def resolve_youtube_channel(
             cid = str(meta.get("channel_id") or meta.get("uploader_id") or "")
             if cid.startswith("UC"):
                 name = str(meta.get("channel") or meta.get("uploader") or "")
+                chan_url = f"https://www.youtube.com/channel/{cid}"
+                avatar_url = pick_avatar_from_ytdlp_meta(meta)
+                if not avatar_url:
+                    avatar_url = fetch_channel_avatar_url(chan_url, proxy=proxy, timeout=min(10.0, timeout))
                 return {
                     "channel_id": cid,
-                    "channel_url": f"https://www.youtube.com/channel/{cid}",
+                    "channel_url": chan_url,
                     "name": name,
+                    "avatar_url": avatar_url,
                 }
         except (json.JSONDecodeError, IndexError):
             pass
@@ -179,17 +198,22 @@ def _extract_title_from_html(body: str) -> str:
     return ""
 
 
-def _fetch_channel_title(url: str, *, proxy: str = "", timeout: float = 8.0) -> str:
-    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+def _fetch_channel_page_meta(url: str, *, proxy: str = "", timeout: float = 10.0) -> tuple[str, str]:
+    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True, "headers": BROWSER_HEADERS}
     apply_httpx_proxy_kwargs(kwargs, proxy)
     try:
         with httpx.Client(**kwargs) as client:
             resp = client.get(url)
-            if resp.status_code < 400:
-                return _extract_title_from_html(resp.text)
+            if resp.status_code < 400 and resp.text:
+                return _extract_title_from_html(resp.text), extract_avatar_url_from_html(resp.text)
     except Exception:  # noqa: BLE001
         pass
-    return ""
+    return "", ""
+
+
+def _fetch_channel_title(url: str, *, proxy: str = "", timeout: float = 8.0) -> str:
+    title, _avatar = _fetch_channel_page_meta(url, proxy=proxy, timeout=timeout)
+    return title
 
 _ATOM_NS = {
     "atom": "http://www.w3.org/2005/Atom",

@@ -59,6 +59,8 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
       onToast(`策略清理完成：释放 ${formatBytes(rep.freed_bytes)}（共 ${rep.cleaned_video_ids.length} 条）`);
       await load();
       await onRefreshGlobal();
+    } catch (err) {
+      onToast(`策略清理失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -76,6 +78,8 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
       onToast(`手动释放完成：共释放 ${formatBytes(rep.freed_bytes)}`);
       await load();
       await onRefreshGlobal();
+    } catch (err) {
+      onToast(`释放缓存失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -258,12 +262,21 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
             <tbody>
               {summary.items.map((item) => {
                 const pinned = item.keep_forever || item.vtuber_keep_forever;
+                const isBusyStatus = [
+                  "DOWNLOADING",
+                  "PROCESSING_AI",
+                  "COLORING_ASS",
+                  "RENDERING",
+                  "POST_PROCESSING",
+                  "UPLOADING",
+                ].includes(item.status);
                 return (
                   <tr key={item.video_row_id}>
                     <td>
                       <input
                         type="checkbox"
-                        disabled={item.reclaimable_bytes === 0}
+                        disabled={item.reclaimable_bytes === 0 || isBusyStatus}
+                        title={isBusyStatus ? "该任务正在处理或上传中，暂不可清理缓存" : undefined}
                         checked={selectedIds.includes(item.video_row_id)}
                         onChange={() => toggleSelect(item.video_row_id)}
                       />

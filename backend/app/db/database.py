@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS vtubers (
     keep_forever INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     publish_template_id INTEGER,
+    avatar_url TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, channel_id)
@@ -147,6 +148,8 @@ class Database:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(vtubers)").fetchall()}
             if "publish_template_id" not in cols:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN publish_template_id INTEGER")
+            if "avatar_url" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
             tpl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(publish_templates)").fetchall()}
             if "title_template" not in tpl_cols:
                 conn.execute(

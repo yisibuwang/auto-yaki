@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -12,6 +14,10 @@ from pydantic import BaseModel
 from ..system.process import hidden_subprocess_kwargs
 
 _TIME_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})")
+
+
+class RenderCancelledError(RuntimeError):
+    """Raised when an active FFmpeg render is cancelled by the user or app shutdown."""
 
 
 def escape_ffmpeg_filter_path(path: Path) -> str:
@@ -232,6 +238,7 @@ class VideoRenderer:
         *,
         duration_sec: float,
         on_progress: Callable[[float, str], None] | None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, list[str]]:
         proc = subprocess.Popen(
             cmd,
@@ -242,22 +249,46 @@ class VideoRenderer:
             errors="replace",
             **hidden_subprocess_kwargs(),
         )
+        deadline = time.monotonic() + max(60, int(self.config.timeout_sec))
+
+        def _watch() -> None:
+            while proc.poll() is None:
+                if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() > deadline:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                time.sleep(0.25)
+
+        threading.Thread(target=_watch, name="ffmpeg-watch", daemon=True).start()
+
         tail: list[str] = []
         assert proc.stderr is not None
-        for raw_line in proc.stderr:
-            line = raw_line.strip()
-            if not line:
-                continue
-            tail.append(line)
-            if len(tail) > 40:
-                tail = tail[-40:]
-            if on_progress is not None and duration_sec > 0:
-                m = _TIME_RE.search(line)
-                if m:
-                    elapsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 100.0
-                    pct = min(99.9, max(0.0, (elapsed / duration_sec) * 100.0))
-                    on_progress(pct, line)
-        rc = proc.wait(timeout=self.config.timeout_sec)
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                tail.append(line)
+                if len(tail) > 40:
+                    tail = tail[-40:]
+                if on_progress is not None and duration_sec > 0:
+                    m = _TIME_RE.search(line)
+                    if m:
+                        elapsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 100.0
+                        pct = min(99.9, max(0.0, (elapsed / duration_sec) * 100.0))
+                        on_progress(pct, line)
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+            rc = proc.wait(timeout=15)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
+        if time.monotonic() > deadline and rc != 0:
+            raise TimeoutError(f"FFmpeg 压制超时（超过 {self.config.timeout_sec} 秒）")
         return rc, tail
 
     def render(
@@ -268,6 +299,7 @@ class VideoRenderer:
         *,
         duration_sec: float = 0.0,
         on_progress: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RenderResult:
         if not input_video.is_file():
             raise FileNotFoundError(f"Input video not found: {input_video}")
@@ -278,11 +310,22 @@ class VideoRenderer:
         attempts = [True, False] if self.config.prefer_nvenc else [False]
         last_err = ""
         for use_nvenc in attempts:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
             encoder_label = "h264_nvenc" if use_nvenc else "libx264"
             tmp_out = output_video.with_suffix(".tmp.mp4")
             tmp_out.unlink(missing_ok=True)
             cmd = self.build_command(input_video, ass_path, tmp_out, use_nvenc=use_nvenc)
-            rc, tail = self._run_once(cmd, duration_sec=duration_sec, on_progress=on_progress)
+            try:
+                rc, tail = self._run_once(
+                    cmd,
+                    duration_sec=duration_sec,
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                )
+            except RenderCancelledError:
+                tmp_out.unlink(missing_ok=True)
+                raise
             if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 tmp_out.replace(output_video)
                 return RenderResult(

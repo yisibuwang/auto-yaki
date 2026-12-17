@@ -4,6 +4,7 @@ import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
 import { VideoStatusPill } from "../components/StatusPill";
+import { VtuberAvatar } from "../components/VtuberAvatar";
 import { formatDuration } from "../theme/color";
 
 interface Props {
@@ -347,16 +348,20 @@ export const QueuePage: React.FC<Props> = ({
                     </td>
                     <td>
                       {vtb ? (
-                        <span className="md-row" style={{ gap: 6 }}>
-                          <span
-                            style={{
-                              width: 10,
-                              height: 10,
-                              borderRadius: "50%",
-                              background: vtb.primary_color,
-                              display: "inline-block",
-                            }}
-                          />
+                        <span className="md-row" style={{ gap: 8 }}>
+                          {vtb.avatar_cached ? (
+                            <VtuberAvatar vtuber={vtb} size={24} />
+                          ) : (
+                            <span
+                              style={{
+                                width: 10,
+                                height: 10,
+                                borderRadius: "50%",
+                                background: vtb.primary_color,
+                                display: "inline-block",
+                              }}
+                            />
+                          )}
                           {vtb.name}
                         </span>
                       ) : (

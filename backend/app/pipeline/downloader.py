@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -15,6 +17,10 @@ from ..system.process import hidden_subprocess_kwargs
 from ..system.proxy import ytdlp_proxy_args
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+
+class DownloadCancelledError(RuntimeError):
+    """Raised when an active yt-dlp download is cancelled by the user or app shutdown."""
 
 
 class DownloadConfig(BaseModel):
@@ -114,6 +120,7 @@ class YouTubeDownloader:
         work_dir: Path,
         *,
         on_progress: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DownloadResult:
         work_dir.mkdir(parents=True, exist_ok=True)
         cmd, env, four_gates = self.build_command(url, work_dir)
@@ -127,17 +134,43 @@ class YouTubeDownloader:
             env=env,
             **hidden_subprocess_kwargs(),
         )
+        deadline = time.monotonic() + max(60, int(self.config.timeout_sec))
+
+        def _watch() -> None:
+            while proc.poll() is None:
+                if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() > deadline:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+                time.sleep(0.25)
+
+        threading.Thread(target=_watch, name="ytdlp-watch", daemon=True).start()
+
         lines: list[str] = []
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip()
-            lines.append(line)
-            if on_progress is not None:
-                match = _PROGRESS_RE.search(line)
-                if match:
-                    on_progress(float(match.group(1)), line)
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip()
+                lines.append(line)
+                if len(lines) > 200:
+                    lines = lines[-200:]
+                if on_progress is not None:
+                    match = _PROGRESS_RE.search(line)
+                    if match:
+                        on_progress(float(match.group(1)), line)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            returncode = proc.wait(timeout=15)
 
-        returncode = proc.wait(timeout=self.config.timeout_sec)
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("视频下载已由用户取消")
+        if time.monotonic() > deadline and returncode != 0:
+            raise TimeoutError(f"yt-dlp 下载超时（超过 {self.config.timeout_sec} 秒）")
         if returncode != 0:
             tail = "\n".join(lines[-15:])
             raise RuntimeError(f"yt-dlp failed (exit {returncode}):\n{tail}")

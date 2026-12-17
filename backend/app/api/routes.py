@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel
 
@@ -46,8 +46,13 @@ from ..db.models import (
     VtuberUpdate,
 )
 from ..db.repository import Repository
+from ..pipeline.avatar import (
+    avatar_path_for,
+    cache_vtuber_avatar,
+    download_image_bytes,
+)
 from ..pipeline.bilibili_auth import poll_tv_qrcode, request_tv_qrcode
-from ..pipeline.cleaner import DiskCleaner
+from ..pipeline.cleaner import ACTIVE_CLEANUP_BLOCKED_STATUSES, DiskCleaner
 from ..pipeline.monitor import (
     parse_youtube_video_id,
     probe_single_video_url,
@@ -203,6 +208,7 @@ def create_router(
     *,
     autostart: AutostartManager | None = None,
     nonoka_sessions: NonokaSessionManager | None = None,
+    enable_background_avatar_sync: bool = True,
 ) -> APIRouter:
     router = APIRouter()
     autostart_mgr = autostart or AutostartManager()
@@ -584,6 +590,18 @@ def create_router(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/api/youtube/avatar-preview")
+    def preview_youtube_avatar(url: str = Query(..., min_length=8)) -> Response:
+        """Proxy an allow-listed YouTube avatar CDN image so preview works cleanly behind local proxies."""
+        proxy = resolve_effective_proxy(repo)
+        try:
+            data, ctype = download_image_bytes(url, proxy=proxy, timeout=12.0)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"预览头像加载失败：{exc}") from exc
+        return Response(content=data, media_type=ctype, headers={"Cache-Control": "private, max-age=3600"})
+
     # ------------------------------------------------------------------
     # Bilibili Partitions & Publish Templates
     # ------------------------------------------------------------------
@@ -671,31 +689,114 @@ def create_router(
         }
 
     # ------------------------------------------------------------------
-    # VTubers CRUD
+    # VTubers CRUD & Channel Avatars
     # ------------------------------------------------------------------
+    def _serialize_vtuber(v: Any) -> dict[str, Any]:
+        data = v.model_dump()
+        path = avatar_path_for(config.avatars_dir, v.id)
+        if path.is_file():
+            try:
+                mtime = int(path.stat().st_mtime_ns // 1_000_000)
+            except OSError:
+                mtime = 0
+            data["avatar_cached"] = True
+            data["avatar_version"] = mtime
+        else:
+            data["avatar_cached"] = False
+            data["avatar_version"] = 0
+        return data
+
+    def _yt_dlp_for_avatar() -> str:
+        dl_cfg = repo.get_setting("download", {}) or {}
+        return resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")) or ""
+
+    def _cache_avatar_async(vtuber_id: int, avatar_url: str = "") -> None:
+        if not enable_background_avatar_sync:
+            return
+
+        def _worker() -> None:
+            res = cache_vtuber_avatar(
+                repo=repo,
+                avatars_dir=config.avatars_dir,
+                vtuber_id=vtuber_id,
+                proxy=resolve_effective_proxy(repo),
+                yt_dlp_bin=_yt_dlp_for_avatar(),
+                avatar_url=avatar_url,
+            )
+            if res.get("ok"):
+                events.publish("vtuber.avatar_updated", {"vtuber_id": vtuber_id})
+
+        threading.Thread(target=_worker, name=f"avatar-cache-{vtuber_id}", daemon=True).start()
+
     @router.get("/api/vtubers")
     def list_vtubers() -> list[dict[str, Any]]:
-        return [v.model_dump() for v in repo.list_vtubers()]
+        return [_serialize_vtuber(v) for v in repo.list_vtubers()]
 
     @router.post("/api/vtubers", status_code=201)
     def create_vtuber(payload: VtuberCreate) -> dict[str, Any]:
         try:
-            return repo.create_vtuber(payload).model_dump()
+            created = repo.create_vtuber(payload)
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="VTuber channel already exists") from exc
+        _cache_avatar_async(created.id, avatar_url=created.avatar_url)
+        return _serialize_vtuber(created)
 
     @router.patch("/api/vtubers/{vtuber_id}")
     def update_vtuber(vtuber_id: int, payload: VtuberUpdate) -> dict[str, Any]:
+        before = repo.get_vtuber(vtuber_id)
+        if before is None:
+            raise HTTPException(status_code=404, detail="VTuber not found")
         updated = repo.update_vtuber(vtuber_id, payload)
         if updated is None:
             raise HTTPException(status_code=404, detail="VTuber not found")
-        return updated.model_dump()
+        url_changed = (payload.channel_url is not None and payload.channel_url != before.channel_url) or (
+            payload.avatar_url is not None and payload.avatar_url != before.avatar_url
+        )
+        if url_changed or not avatar_path_for(config.avatars_dir, vtuber_id).is_file():
+            _cache_avatar_async(
+                vtuber_id,
+                avatar_url=updated.avatar_url if payload.avatar_url is not None else ("" if payload.channel_url is not None else updated.avatar_url),
+            )
+        return _serialize_vtuber(updated)
 
     @router.delete("/api/vtubers/{vtuber_id}")
     def delete_vtuber(vtuber_id: int) -> dict[str, bool]:
         if not repo.delete_vtuber(vtuber_id):
             raise HTTPException(status_code=404, detail="VTuber not found")
+        avatar_path_for(config.avatars_dir, vtuber_id).unlink(missing_ok=True)
         return {"deleted": True}
+
+    @router.get("/api/vtubers/{vtuber_id}/avatar")
+    def get_vtuber_avatar(vtuber_id: int) -> FileResponse:
+        if repo.get_vtuber(vtuber_id) is None:
+            raise HTTPException(status_code=404, detail="VTuber not found")
+        path = avatar_path_for(config.avatars_dir, vtuber_id)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Avatar not cached yet")
+        return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+    @router.post("/api/vtubers/{vtuber_id}/avatar/refresh")
+    def refresh_vtuber_avatar(vtuber_id: int) -> dict[str, Any]:
+        """Re-fetch a VTuber's avatar from their channel homepage and refresh local cache."""
+        if repo.get_vtuber(vtuber_id) is None:
+            raise HTTPException(status_code=404, detail="VTuber not found")
+        res = cache_vtuber_avatar(
+            repo=repo,
+            avatars_dir=config.avatars_dir,
+            vtuber_id=vtuber_id,
+            proxy=resolve_effective_proxy(repo),
+            yt_dlp_bin=_yt_dlp_for_avatar(),
+            avatar_url="",
+        )
+        if not res["ok"]:
+            raise HTTPException(status_code=502, detail=res["error"] or "刷新头像失败")
+        events.publish("vtuber.avatar_updated", {"vtuber_id": vtuber_id})
+        latest = repo.get_vtuber(vtuber_id)
+        return {
+            "ok": True,
+            "avatar_url": res["avatar_url"],
+            "vtuber": _serialize_vtuber(latest) if latest else None,
+        }
 
     # ------------------------------------------------------------------
     # Multi-VTB Voiceprint Bank (WeSpeaker ResNet34 256-dim)
@@ -1421,6 +1522,17 @@ def create_router(
     def trigger_storage_cleanup(payload: ManualCleanupPayload) -> dict[str, Any]:
         cleaner = DiskCleaner(repo, config.videos_dir)
         if payload.video_row_ids is not None:
+            snap = worker.snapshot()
+            active_vid = snap.get("active_video_id")
+            for vid in payload.video_row_ids:
+                rec = repo.get_video(vid)
+                if rec is None:
+                    continue
+                if rec.status in ACTIVE_CLEANUP_BLOCKED_STATUSES or active_vid == vid or worker.is_uploading(vid):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"视频「{rec.title_zh or rec.title_orig or rec.video_id}」正在处理或投稿上传中，请等待完成或先取消任务后再清理缓存。",
+                    )
             report = cleaner.clean_video_ids(payload.video_row_ids, force=payload.force)
         else:
             report = cleaner.run_policy()

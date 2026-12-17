@@ -13,6 +13,14 @@ from ..db.repository import Repository
 
 LARGE_MEDIA_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".wav", ".flac", ".ogg", ".m4a", ".part"}
 PROTECTED_ARCHIVE_NAMES = {"final.ass", "final.srt", "source.info.json", "cover_marked.jpg", "source.jpg"}
+ACTIVE_CLEANUP_BLOCKED_STATUSES = {
+    VideoStatus.DOWNLOADING,
+    VideoStatus.PROCESSING_AI,
+    VideoStatus.COLORING_ASS,
+    VideoStatus.RENDERING,
+    VideoStatus.POST_PROCESSING,
+    VideoStatus.UPLOADING,
+}
 
 
 class VideoStorageEntry(BaseModel):
@@ -151,6 +159,8 @@ class DiskCleaner:
 
     def clean_video(self, video: VideoRecord, *, force: bool = False) -> int:
         """Delete large media files for one video while preserving subtitle/metadata archives."""
+        if video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES:
+            return 0
         vtb_pins = self._vtuber_pin_map()
         if not force and (video.keep_forever or vtb_pins.get(video.vtuber_id or -1, False)):
             return 0
