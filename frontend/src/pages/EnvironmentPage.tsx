@@ -21,7 +21,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
   const [finesubWorkDir, setFinesubWorkDir] = useState("");
   const [finesubExtraArgs, setFinesubExtraArgs] = useState("");
 
-  // 2. Global proxy & tool chain one-click downloader
+  // 2. Network proxy mode (system / custom / none) & tool chain one-click downloader
+  const [proxyMode, setProxyMode] = useState<"system" | "custom" | "none">("system");
   const [proxy, setProxy] = useState("");
   const [tools, setTools] = useState<ToolCatalogItem[]>([]);
 
@@ -66,7 +67,14 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
         setFinesubWorkDir(fs.work_dir || "");
         setFinesubExtraArgs(fs.extra_args || "");
 
-        setProxy(String(s.proxy || ""));
+        const savedProxy = String(s.proxy || "");
+        const savedMode = String(s.proxy_mode || "").toLowerCase();
+        setProxy(savedProxy);
+        if (savedMode === "system" || savedMode === "custom" || savedMode === "none") {
+          setProxyMode(savedMode);
+        } else {
+          setProxyMode(savedProxy ? "custom" : "system");
+        }
         setPotServerHome(String(dl.pot_server_home || ""));
       })
       .catch(() => {});
@@ -91,6 +99,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           work_dir: finesubWorkDir.trim(),
           extra_args: finesubExtraArgs.trim(),
         },
+        proxy_mode: proxyMode,
         proxy: proxy.trim(),
         download: {
           ...prevDl,
@@ -336,25 +345,106 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
         )}
       </div>
 
-      {/* 2. Tool Chain One-Click Auto-Download & Global Proxy */}
+      {/* 2. Network Proxy Mode (System / Custom / Direct) */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 className="md-card-title">2. 网络代理</h3>
+            <p className="md-card-subtitle">
+              统一作用于 YouTube 追更/下载、一键下载工具链、GitHub 更新检查与通知推送（保存环境配置后生效）。
+            </p>
+          </div>
+          <div className="md-row" style={{ flexWrap: "wrap", gap: 10 }}>
+            <span
+              className={`md-status-pill ${
+                system?.proxy?.effective_proxy ? "primary" : "neutral"
+              }`}
+            >
+              {system?.proxy?.mode === "none"
+                ? "当前：直连（不使用代理）"
+                : system?.proxy?.effective_proxy
+                  ? `当前：${system.proxy.effective_proxy}（${
+                      system.proxy.mode === "custom" ? "自定义代理" : "系统代理"
+                    }）`
+                  : "当前：未开启系统代理（直连）"}
+            </span>
+            <div className="md-segmented">
+              <button
+                type="button"
+                className={`md-segmented-item ${proxyMode === "system" ? "active" : ""}`}
+                onClick={() => setProxyMode("system")}
+              >
+                {proxyMode === "system" && <Icon name="check" size={15} />}
+                跟随系统代理
+              </button>
+              <button
+                type="button"
+                className={`md-segmented-item ${proxyMode === "custom" ? "active" : ""}`}
+                onClick={() => setProxyMode("custom")}
+              >
+                {proxyMode === "custom" && <Icon name="check" size={15} />}
+                自定义代理
+              </button>
+              <button
+                type="button"
+                className={`md-segmented-item ${proxyMode === "none" ? "active" : ""}`}
+                onClick={() => setProxyMode("none")}
+              >
+                {proxyMode === "none" && <Icon name="check" size={15} />}
+                不使用代理
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {proxyMode === "system" && (
+          <div className="md-card" style={{ padding: "10px 14px" }}>
+            <div className="md-card-subtitle">
+              {system?.proxy?.system_proxy ? (
+                <>
+                  已自动检测到 Windows 系统代理：
+                  <strong style={{ color: "var(--md-sys-color-on-surface)", marginLeft: 4 }}>
+                    {system.proxy.system_proxy}
+                  </strong>
+                  （系统代理开关变动时自动跟随）
+                </>
+              ) : (
+                "当前未检测到已开启的 Windows 系统代理，将默认直连网络；开启系统代理后会自动生效。"
+              )}
+            </div>
+          </div>
+        )}
+
+        {proxyMode === "custom" && (
+          <label className="md-field">
+            <span className="md-field-label">自定义代理地址（支持 http:// / https:// / socks5://）</span>
+            <input
+              className="md-input"
+              value={proxy}
+              onChange={(e) => setProxy(e.target.value)}
+              placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+            />
+          </label>
+        )}
+
+        {proxyMode === "none" && (
+          <div className="md-card" style={{ padding: "10px 14px" }}>
+            <div className="md-card-subtitle">
+              已强制直连网络，即使系统开启了全局代理也会忽略。
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3. Tool Chain One-Click Auto-Download */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="md-row-between" style={{ flexWrap: "wrap" }}>
           <div>
-            <h3 className="md-card-title">2. 环境工具链与一键下载</h3>
+            <h3 className="md-card-title">3. 环境工具链与一键下载</h3>
             <p className="md-card-subtitle">
-              自动下载官方 Windows x64 二进制到 `data/tools/`（支持走右侧全局代理），无需手动配置系统环境变量。
+              自动下载官方 Windows x64 二进制到 `data/tools/`（自动沿用上方网络代理设置），无需手动配置系统环境变量。
             </p>
           </div>
-          <label className="md-row" style={{ gap: 8 }}>
-            <span className="md-field-label">全局网络代理：</span>
-            <input
-              className="md-input"
-              style={{ width: 220, padding: "6px 12px" }}
-              value={proxy}
-              onChange={(e) => setProxy(e.target.value)}
-              placeholder="http://127.0.0.1:7890"
-            />
-          </label>
         </div>
 
         <div className="md-grid-2">
@@ -419,11 +509,11 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
         </div>
       </div>
 
-      {/* 3. YouTube Download Auth (Cookies & PO Token) */}
+      {/* 4. YouTube Download Auth (Cookies & PO Token) */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="md-row-between">
           <div>
-            <h3 className="md-card-title">3. YouTube 下载鉴权（Cookies 与 PO Token）</h3>
+            <h3 className="md-card-title">4. YouTube 下载鉴权（Cookies 与 PO Token）</h3>
             <p className="md-card-subtitle">
               用于绕过 YouTube 下载风控与 403 限流；支持直接粘贴 Netscape `cookies.txt` 原文或导入文件，保存后不回显明文。
             </p>

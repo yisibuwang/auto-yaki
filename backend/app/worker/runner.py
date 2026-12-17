@@ -34,6 +34,7 @@ from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.renderer import RenderConfig, VideoRenderer
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
+from ..system.proxy import resolve_effective_proxy
 
 
 class EventHub:
@@ -261,7 +262,7 @@ class SerialWorker:
         dl_cfg = DownloadConfig(
             yt_dlp_bin=yt_dlp_bin,
             ffmpeg_bin=ffmpeg_bin,
-            proxy=str(self.repo.get_setting("proxy", "") or ""),
+            proxy=resolve_effective_proxy(self.repo),
             cookies_file=cookies_file,
             pot_server_home=str(dl_cfg_raw.get("pot_server_home") or ""),
             pot_plugin_dir=str(dl_cfg_raw.get("pot_plugin_dir") or ""),
@@ -723,7 +724,7 @@ class SerialWorker:
                         telegram_chat_id=str(notify_raw.get("telegram_chat_id") or ""),
                         discord_webhook_url=str(notify_raw.get("discord_webhook_url") or ""),
                         generic_webhook_url=str(notify_raw.get("generic_webhook_url") or ""),
-                        proxy=str(self.repo.get_setting("proxy", "") or ""),
+                        proxy=resolve_effective_proxy(self.repo),
                     )
                 )
                 try:

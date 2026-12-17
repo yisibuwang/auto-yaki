@@ -12,6 +12,7 @@ from typing import Callable
 from pydantic import BaseModel
 
 from ..system.process import hidden_subprocess_kwargs
+from ..system.proxy import ytdlp_proxy_args
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 
@@ -74,8 +75,7 @@ class YouTubeDownloader:
             "-o",
             output_template,
         ]
-        if self.config.proxy:
-            cmd.extend(["--proxy", self.config.proxy])
+        cmd.extend(ytdlp_proxy_args(self.config.proxy))
         if self.config.ffmpeg_bin and Path(self.config.ffmpeg_bin).is_file():
             cmd.extend(["--ffmpeg-location", str(Path(self.config.ffmpeg_bin).parent)])
 

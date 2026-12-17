@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from .proxy import apply_httpx_proxy_kwargs
+
 APP_VERSION = "V1.0"
 GITHUB_REPO = "yisibuwang/auto-yaki"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -47,8 +49,7 @@ def check_github_update(
             "User-Agent": f"Auto-Yaki/{current_version.lstrip('vV')}",
         },
     }
-    if proxy:
-        kwargs["proxy"] = proxy
+    apply_httpx_proxy_kwargs(kwargs, proxy)
 
     try:
         with httpx.Client(**kwargs) as client:

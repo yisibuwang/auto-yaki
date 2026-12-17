@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 import httpx
 
+from ..system.proxy import apply_httpx_proxy_kwargs
+
 TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "id": "yt-dlp",
@@ -125,8 +127,7 @@ def install_tool(
         "timeout": httpx.Timeout(60.0, read=600.0),
         "headers": {"User-Agent": "Auto-Yaki/1.0.0"},
     }
-    if proxy:
-        client_kwargs["proxy"] = proxy
+    apply_httpx_proxy_kwargs(client_kwargs, proxy)
 
     target_dir = tools_dir / tool_id
     target_dir.mkdir(parents=True, exist_ok=True)

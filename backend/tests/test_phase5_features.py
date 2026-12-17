@@ -887,6 +887,53 @@ def test_monitor_interval_granular_subtitle_presets_and_title_template(tmp_path:
     assert tpl_resp.json()["title_template"] == "{prefix}[{date}] {vtuber_name}｜{title_zh}"
 
 
+def test_proxy_modes_system_custom_and_direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.system import proxy as proxy_mod
+
+    # Normalization handles bare host:port & Windows semicolon registry strings
+    assert proxy_mod.normalize_proxy_url("127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert (
+        proxy_mod.normalize_proxy_url("http=127.0.0.1:7890;https=127.0.0.1:7891")
+        == "http://127.0.0.1:7891"
+    )
+    assert proxy_mod.normalize_proxy_url("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
+
+    monkeypatch.setattr(proxy_mod, "detect_system_proxy", lambda: "http://127.0.0.1:7890")
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # 1) Default fresh install follows system proxy
+    st0 = client.get("/api/system/status").json()
+    assert st0["proxy"]["mode"] == "system"
+    assert st0["proxy"]["system_proxy"] == "http://127.0.0.1:7890"
+    assert st0["proxy"]["effective_proxy"] == "http://127.0.0.1:7890"
+    assert proxy_mod.resolve_effective_proxy(app.state.repo) == "http://127.0.0.1:7890"
+
+    # 2) Custom proxy overrides system proxy
+    client.put("/api/settings", json={"values": {"proxy_mode": "custom", "proxy": "127.0.0.1:10809"}})
+    st1 = client.get("/api/system/status").json()
+    assert st1["proxy"]["mode"] == "custom"
+    assert st1["proxy"]["effective_proxy"] == "http://127.0.0.1:10809"
+    assert proxy_mod.ytdlp_proxy_args(proxy_mod.resolve_effective_proxy(app.state.repo)) == [
+        "--proxy",
+        "http://127.0.0.1:10809",
+    ]
+
+    # 3) Direct / none mode disables both httpx trust_env and yt-dlp proxy
+    client.put("/api/settings", json={"values": {"proxy_mode": "none", "proxy": "127.0.0.1:10809"}})
+    st2 = client.get("/api/system/status").json()
+    assert st2["proxy"]["mode"] == "none"
+    assert st2["proxy"]["effective_proxy"] == ""
+    eff = proxy_mod.resolve_effective_proxy(app.state.repo)
+    assert eff == "direct"
+    kw = proxy_mod.apply_httpx_proxy_kwargs({}, eff)
+    assert kw.get("trust_env") is False and "proxy" not in kw
+    assert proxy_mod.ytdlp_proxy_args(eff) == ["--proxy", ""]
+
+
+
 
 
 

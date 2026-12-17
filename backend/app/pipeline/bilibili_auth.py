@@ -17,6 +17,8 @@ from urllib.parse import urlencode
 import httpx
 import segno
 
+from ..system.proxy import apply_httpx_proxy_kwargs
+
 _BILITV_APPKEY = "4409e2ce8ffd12b8"
 _BILITV_APPSEC = "59b43e04ad6965f34319062b478f83dd"
 
@@ -48,8 +50,7 @@ def _build_client(proxy: str = "", timeout: float = 15.0) -> httpx.Client:
         "follow_redirects": True,
         "headers": _DEFAULT_HEADERS,
     }
-    if proxy:
-        kwargs["proxy"] = proxy
+    apply_httpx_proxy_kwargs(kwargs, proxy)
     return httpx.Client(**kwargs)
 
 

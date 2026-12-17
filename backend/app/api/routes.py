@@ -64,6 +64,7 @@ from ..system.autostart import AutostartManager
 from ..system.file_dialog import pick_local_file
 from ..system.fonts import list_system_fonts
 from ..system.process import hidden_subprocess_kwargs
+from ..system.proxy import resolve_effective_proxy, resolve_proxy_info
 from ..system.updater import APP_VERSION, check_github_update
 from ..worker.runner import EventHub, SerialWorker
 from ..worker.scheduler import PollScheduler
@@ -260,6 +261,7 @@ def create_router(
             },
             "cleanup_policy": cleanup_policy.model_dump(),
             "monitor": scheduler.get_monitor_config(),
+            "proxy": resolve_proxy_info(repo),
             "data_dir": str(config.data_dir),
         }
 
@@ -296,7 +298,7 @@ def create_router(
 
     @router.get("/api/system/check-update")
     def check_update() -> dict[str, Any]:
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
         return check_github_update(current_version=APP_VERSION, proxy=proxy)
 
     @router.get("/api/system/nonoka-settings")
@@ -400,7 +402,7 @@ def create_router(
                 "error": "",
             }
 
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
 
         def _worker() -> None:
             def _prog(pct: float, msg: str) -> None:
@@ -506,7 +508,7 @@ def create_router(
 
     @router.post("/api/bilibili/qr/start")
     def start_bilibili_qr() -> dict[str, str]:
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
         try:
             return request_tv_qrcode(proxy=proxy)
         except Exception as exc:  # noqa: BLE001
@@ -514,7 +516,7 @@ def create_router(
 
     @router.post("/api/bilibili/qr/poll")
     def poll_bilibili_qr(payload: BiliQrPollPayload) -> dict[str, Any]:
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
         dest = config.cookies_dir / "biliup_cookies.json"
         try:
             res = poll_tv_qrcode(payload.auth_code, dest, proxy=proxy)
@@ -526,7 +528,7 @@ def create_router(
 
     @router.post("/api/youtube/resolve-channel")
     def resolve_channel(payload: ResolveChannelPayload) -> dict[str, str]:
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
         dl_cfg = repo.get_setting("download", {}) or {}
         yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")) or "yt-dlp"
         try:
@@ -897,7 +899,7 @@ def create_router(
             raise HTTPException(status_code=404, detail="所选 VTB 档案不存在")
 
         dl_cfg = repo.get_setting("download", {}) or {}
-        proxy = str(repo.get_setting("proxy", "") or "")
+        proxy = resolve_effective_proxy(repo)
         in_app_cookies = config.cookies_dir / "youtube_cookies.txt"
         cookies_file = str(dl_cfg.get("cookies_file") or "")
         if not cookies_file and in_app_cookies.is_file():
@@ -1206,7 +1208,7 @@ def create_router(
                 telegram_chat_id=str(notify_raw.get("telegram_chat_id") or ""),
                 discord_webhook_url=str(notify_raw.get("discord_webhook_url") or ""),
                 generic_webhook_url=str(notify_raw.get("generic_webhook_url") or ""),
-                proxy=str(repo.get_setting("proxy", "") or ""),
+                proxy=resolve_effective_proxy(repo),
             )
         )
         try:

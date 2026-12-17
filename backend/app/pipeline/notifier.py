@@ -6,6 +6,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
+from ..system.proxy import apply_httpx_proxy_kwargs
+
 
 class NotificationConfig(BaseModel):
     telegram_bot_token: str = ""
@@ -23,8 +25,7 @@ class Notifier:
         """Send notification across all configured channels; returns list of delivered channels."""
         delivered: list[str] = []
         kwargs: dict[str, Any] = {"timeout": 15.0}
-        if self.config.proxy:
-            kwargs["proxy"] = self.config.proxy
+        apply_httpx_proxy_kwargs(kwargs, self.config.proxy)
 
         with httpx.Client(**kwargs) as client:
             if self.config.telegram_bot_token and self.config.telegram_chat_id:

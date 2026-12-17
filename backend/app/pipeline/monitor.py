@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from ..db.models import VideoStatus, VtuberRecord
 from ..db.repository import Repository
 from ..system.process import hidden_subprocess_kwargs
+from ..system.proxy import apply_httpx_proxy_kwargs, ytdlp_proxy_args
 
 _CHANNEL_ID_RE = re.compile(r"\b(UC[0-9A-Za-z_-]{22})\b")
 _YOUTUBE_VIDEO_PATTERNS = (
@@ -48,8 +49,7 @@ def probe_single_video_url(
     Returns `(metadata_dict, stderr_message)`.
     """
     cmd = [yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
-    if proxy:
-        cmd.extend(["--proxy", proxy])
+    cmd.extend(ytdlp_proxy_args(proxy))
     if cookies_file:
         cmd.extend(["--cookies", cookies_file])
     cmd.append(url)
@@ -113,8 +113,7 @@ def resolve_youtube_channel(
         "follow_redirects": True,
         "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
     }
-    if proxy:
-        kwargs["proxy"] = proxy
+    apply_httpx_proxy_kwargs(kwargs, proxy)
     try:
         with httpx.Client(**kwargs) as client:
             resp = client.get(target_url)
@@ -138,8 +137,7 @@ def resolve_youtube_channel(
 
     # 3) Fallback via yt-dlp single JSON probe
     cmd = [yt_dlp_bin, "--dump-single-json", "--playlist-items", "1", "--skip-download", "--no-warnings"]
-    if proxy:
-        cmd.extend(["--proxy", proxy])
+    cmd.extend(ytdlp_proxy_args(proxy))
     cmd.append(target_url)
     completed = subprocess.run(
         cmd,
@@ -183,8 +181,7 @@ def _extract_title_from_html(body: str) -> str:
 
 def _fetch_channel_title(url: str, *, proxy: str = "", timeout: float = 8.0) -> str:
     kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
-    if proxy:
-        kwargs["proxy"] = proxy
+    apply_httpx_proxy_kwargs(kwargs, proxy)
     try:
         with httpx.Client(**kwargs) as client:
             resp = client.get(url)
@@ -310,8 +307,7 @@ class YouTubeMonitor:
     def fetch_rss_candidates(self, channel_id: str, timeout: float = 15.0) -> list[DiscoveredVideo]:
         url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
         kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
-        if self.proxy:
-            kwargs["proxy"] = self.proxy
+        apply_httpx_proxy_kwargs(kwargs, self.proxy)
         with httpx.Client(**kwargs) as client:
             resp = client.get(url)
             resp.raise_for_status()
@@ -320,8 +316,7 @@ class YouTubeMonitor:
     def probe_video_metadata(self, video_url: str, timeout: float = 30.0) -> dict[str, Any]:
         """Run `yt-dlp --dump-json --no-playlist --skip-download` for accurate status/duration."""
         cmd = [self.yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
-        if self.proxy:
-            cmd.extend(["--proxy", self.proxy])
+        cmd.extend(ytdlp_proxy_args(self.proxy))
         if self.cookies_file:
             cmd.extend(["--cookies", self.cookies_file])
         cmd.append(video_url)

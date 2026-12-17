@@ -244,6 +244,12 @@ export interface SystemStatus {
     poll_interval_minutes: number;
     post_stream_cooldown_minutes: number;
   };
+  proxy?: {
+    mode: "system" | "custom" | "none";
+    custom_proxy: string;
+    system_proxy: string;
+    effective_proxy: string;
+  };
   data_dir: string;
 }
 
