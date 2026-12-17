@@ -1349,6 +1349,68 @@ def test_nonoka_task_inheritance_resume_retry_completed_and_fresh_rerun(tmp_path
     assert fake.starts == 2
 
 
+def test_voiceprint_ts_discovery_ocr_preservation_and_llm_json_extract(tmp_path: Path) -> None:
+    from app.adapters.base import EngineDetectionResult
+    from app.db.models import NonokaStatus
+    from app.pipeline.ass_colorizer import colorize_document
+    from app.pipeline.metadata import extract_json_object
+    from app.pipeline.voiceprint import find_nonoka_wespeaker_runtime
+
+    # 1) Nonoka TorchScript `.ts` speaker-embedding discovery with `current.json` pointer
+    rt = tmp_path / "runtime"
+    py_ver = rt / "layers" / "python" / "v_active"
+    py_ver.mkdir(parents=True)
+    (py_ver / "python.exe").write_bytes(b"py")
+    (rt / "layers" / "python" / "current.json").write_text('{"version": "v_active"}', encoding="utf-8")
+
+    retired_py = rt / "layers" / "python" / "v_old.retired"
+    retired_py.mkdir(parents=True)
+    (retired_py / "python.exe").write_bytes(b"old")
+
+    mod_ver = rt / "layers" / "models" / "m_active"
+    snap = mod_ver / "huggingface" / "hub" / "models--spurtcarl--finesub-speaker-embedding" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "wespeaker-cuda.ts").write_bytes(b"ts-cuda")
+    (snap / "wespeaker-cpu.ts").write_bytes(b"ts-cpu")
+    (rt / "layers" / "models" / "current.json").write_text('{"version": "m_active"}', encoding="utf-8")
+
+    det = EngineDetectionResult(status=NonokaStatus.READY, message="ok", install_dir=str(rt))
+    py_found, model_found = find_nonoka_wespeaker_runtime(det)
+    assert py_found == py_ver / "python.exe"
+    assert model_found == snap / "wespeaker-cuda.ts"
+
+    # 2) Robust LLM JSON extraction handles prose prefix & markdown code fences
+    raw_llm = '好的，以下是翻译结果：\n```json\n{"title_zh": "早安杂谈", "summary_zh": "轻松聊天"}\n```\n希望有帮助！'
+    parsed = extract_json_object(raw_llm)
+    assert parsed == {"title_zh": "早安杂谈", "summary_zh": "轻松聊天"}
+
+    # 3) `colorize_document` leaves `ocr*` tracks untouched and preserves non-conflicting styles
+    doc = {
+        "schema": 1,
+        "rev": 2,
+        "subtitles": [{"t0": 0.0, "t1": 2.0, "ja": "おはよう", "zh": "早上好"}],
+        "track_meta": {"name": "s0", "ja": {"hidden": False, "style": "origin"}, "zh": {"hidden": False, "style": "cn"}},
+        "tracks": [
+            {"id": "diar1", "name": "s1", "zh": {"hidden": False, "style": "cn"}, "ja": {"hidden": False, "style": "origin"}, "segs": []},
+            {"id": "ocr0", "name": "屏幕文字", "zh": {"hidden": False, "style": "OCR_Top"}, "ja": {"hidden": True, "style": "OCR_Raw"}, "segs": []},
+        ],
+        "styles": (
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: OCR_Top,Noto Sans SC,44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,8,20,20,20,1\n"
+        ),
+    }
+    colored = colorize_document(doc, main_speaker_name="ルンルン", primary_color="#479BFF", secondary_color="#FF6A9F")
+    assert "Style: OCR_Top," in colored["styles"]
+    assert "Style: Main_CN," in colored["styles"]
+    ocr_track = next(t for t in colored["tracks"] if t["id"] == "ocr0")
+    diar_track = next(t for t in colored["tracks"] if t["id"] == "diar1")
+    assert ocr_track["zh"]["style"] == "OCR_Top"
+    assert ocr_track["ja"]["hidden"] is True
+    assert diar_track["zh"]["style"] == "Guest_CN"
+
+
+
 
 
 

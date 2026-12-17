@@ -130,13 +130,16 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
     if (editingId == null) return;
     setUploadingVp(true);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 1) {
-        binary += String.fromCharCode(bytes[i]);
-      }
-      const b64 = window.btoa(binary);
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || "");
+          const comma = result.indexOf(",");
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(reader.error || new Error("读取音频文件失败"));
+        reader.readAsDataURL(file);
+      });
       await api.enrollVoiceprint(editingId, { filename: file.name, content_base64: b64 });
       const latest = await api.listVoiceprints(editingId);
       setVoiceprints(latest);

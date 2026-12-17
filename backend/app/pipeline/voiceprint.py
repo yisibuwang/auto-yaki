@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 import subprocess
 import tempfile
@@ -123,12 +124,25 @@ def find_nonoka_wespeaker_runtime(detection: EngineDetectionResult) -> tuple[Pat
         if asr_python is not None:
             break
 
-    # Prefer active `layers/models/<current>` for WeSpeaker ResNet34 checkpoint
+    # Prefer active `layers/models/<current>` for WeSpeaker ResNet34 checkpoint.
+    # Nonoka packages TorchScript checkpoints (`wespeaker-cuda.ts` / `wespeaker-cpu.ts`) under
+    # `huggingface/hub/models--spurtcarl--finesub-speaker-embedding/snapshots/<rev>/`;
+    # also keep fallback patterns for legacy `.bin` / `.pt` layouts.
     model_path: Path | None = None
     models_layer = _resolve_active_layer_dir(layers_root, "models")
+    patterns = (
+        "**/wespeaker-cuda.ts",
+        "**/wespeaker-cpu.ts",
+        "**/*speaker-embedding*/**/*.ts",
+        "**/wespeaker*.ts",
+        "**/*speaker-embedding*/**/*.bin",
+        "**/*speaker-embedding*/**/*.pt",
+        "**/wespeaker*.bin",
+        "**/wespeaker*.pt",
+    )
     for search_root in ([models_layer, layers_root] if models_layer is not None else [layers_root]):
-        for pattern in ("**/speaker-embedding/**/*.bin", "**/speaker-embedding/**/*.pt", "**/wespeaker*.bin", "**/wespeaker*.pt"):
-            found = [p for p in search_root.glob(pattern) if not _is_inactive(p)]
+        for pattern in patterns:
+            found = [p for p in search_root.glob(pattern) if p.is_file() and not _is_inactive(p)]
             if found:
                 model_path = found[0]
                 break
@@ -139,7 +153,7 @@ def find_nonoka_wespeaker_runtime(detection: EngineDetectionResult) -> tuple[Pat
 
 
 _EXTRACT_HELPER_CODE = r"""
-import json, sys, wave, struct
+import json, sys, wave
 from pathlib import Path
 
 model_path = Path(sys.argv[1])
@@ -151,6 +165,17 @@ import numpy as np
 import torch
 from finesub.speech.diarization.diarizen_embed import embed
 
+device = "cuda" if torch.cuda.is_available() else "cpu"
+# Match CUDA/CPU TorchScript checkpoint when Nonoka provides both siblings (`wespeaker-cuda.ts` & `wespeaker-cpu.ts`)
+if model_path.suffix.lower() == ".ts":
+    preferred = model_path.parent / ("wespeaker-cuda.ts" if device == "cuda" else "wespeaker-cpu.ts")
+    if preferred.is_file():
+        model_path = preferred
+    elif model_path.name == "wespeaker-cuda.ts" and device != "cuda":
+        alt = model_path.parent / "wespeaker-cpu.ts"
+        if alt.is_file():
+            model_path = alt
+
 with wave.open(str(wav_path), "rb") as wf:
     nframes = wf.getnframes()
     raw = wf.readframes(nframes)
@@ -159,7 +184,6 @@ with wave.open(str(wav_path), "rb") as wf:
 waveform = torch.from_numpy(samples).unsqueeze(0)
 # Single active speaker mask across whole clip
 seg = np.ones((1, max(10, int(len(samples) / 256)), 1), dtype=np.float32)
-device = "cuda" if torch.cuda.is_available() else "cpu"
 vecs = embed(model_path, waveform, seg, device=device, exclude_overlap=False, only_active=False)
 vec = vecs[0, 0]
 if np.isnan(vec).any():
@@ -332,10 +356,9 @@ def match_tracks_to_vtubers(
                         max_tokens=128,
                         temperature=0.0,
                     )
-                    content = str(resp.get("content") or "").strip().strip("`")
-                    if content.lower().startswith("json"):
-                        content = content[4:].strip()
-                    picked_id = json.loads(content).get("vtuber_id")
+                    content = str(resp.get("content") or "").strip()
+                    m_obj = re.search(r"\{[\s\S]*\}", content)
+                    picked_id = json.loads(m_obj.group(0) if m_obj else content).get("vtuber_id")
                     for sim, vid, name, color in scored:
                         if vid == picked_id:
                             results[track_id] = TrackMatchResult(
@@ -369,6 +392,7 @@ def resolve_collab_track_colors(
     mentioned_text: str = "",
     adapter: SubtitleEngineAdapter | None = None,
     embedding_extractor: Callable[[Path, float, float], list[float]] | None = None,
+    ffmpeg_bin: str = "ffmpeg",
 ) -> dict[str, tuple[str, str]]:
     """Extract per-track voiceprints from `media_path` and map `track_id -> (name, hex_color)`."""
     tracks = list(document.get("tracks") or [])
@@ -382,6 +406,8 @@ def resolve_collab_track_colors(
         tmp_root = Path(tmpdir)
         for track in tracks:
             tid = str(track.get("id") or "")
+            if tid.startswith("ocr"):
+                continue
             segs = list(track.get("segs") or [])
             if not tid or not segs:
                 continue
@@ -393,7 +419,13 @@ def resolve_collab_track_colors(
                 if embedding_extractor is not None:
                     vec = embedding_extractor(media_path, t0, dur)
                 else:
-                    wav = extract_wav_clip(media_path, tmp_root / f"{tid}.wav", start_sec=t0, duration_sec=dur)
+                    wav = extract_wav_clip(
+                        media_path,
+                        tmp_root / f"{tid}.wav",
+                        start_sec=t0,
+                        duration_sec=dur,
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
                     vec = extract_embedding_via_nonoka(wav, detection)
                 track_embeddings[tid] = vec
                 track_samples[tid] = [

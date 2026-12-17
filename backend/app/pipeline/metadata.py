@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -244,6 +245,40 @@ def build_compliant_description(
     return text[:2000]
 
 
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the first valid JSON object from an LLM response (handling markdown fences & prose)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # 1) Prefer fenced ```json ... ``` block when present
+    fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw, re.IGNORECASE)
+    if fence:
+        try:
+            parsed = json.loads(fence.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    # 2) Direct JSON parse
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # 3) Fallback to outer `{ ... }` span
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(raw[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
 def translate_metadata(
     *,
     orig_title: str,
@@ -281,11 +316,7 @@ def translate_metadata(
                 temperature=0.3,
             )
             content = str(resp.get("content") or "").strip()
-            if content.startswith("```"):
-                content = content.strip("`")
-                if content.lower().startswith("json"):
-                    content = content[4:].strip()
-            parsed = json.loads(content)
+            parsed = extract_json_object(content)
             if isinstance(parsed, dict):
                 if parsed.get("title_zh"):
                     translated_title = str(parsed["title_zh"])

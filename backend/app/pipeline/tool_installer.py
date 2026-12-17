@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import zipfile
@@ -10,6 +11,7 @@ from typing import Any, Callable
 
 import httpx
 
+from ..adapters.nonoka_detector import default_nonoka_data_dir, resolve_runtime_dir
 from ..system.proxy import apply_httpx_proxy_kwargs
 
 TOOL_CATALOG: list[dict[str, Any]] = [
@@ -48,8 +50,31 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 
+def _find_in_nonoka_tools_layer(exe_name: str) -> str:
+    """Fallback probe into Nonoka Sub X's managed tools layer (ffmpeg/ffprobe/node) if installed."""
+    try:
+        data_dir = default_nonoka_data_dir()
+        if data_dir is None or not data_dir.is_dir():
+            return ""
+        tools_layer = resolve_runtime_dir(data_dir) / "layers" / "tools"
+        if not tools_layer.is_dir():
+            return ""
+        search_root = tools_layer
+        pointer = tools_layer / "current.json"
+        if pointer.is_file():
+            ver = str(json.loads(pointer.read_text(encoding="utf-8")).get("version") or "").strip()
+            if ver and (tools_layer / ver).is_dir():
+                search_root = tools_layer / ver
+        for match in search_root.rglob(exe_name):
+            if match.is_file() and not any(part.endswith((".retired", ".unpack")) for part in match.parts):
+                return str(match)
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
 def resolve_tool_executable(tool_id: str, tools_dir: Path, configured_bin: str = "") -> str:
-    """Resolve an external tool: explicit path -> managed `data/tools/<id>` -> system PATH."""
+    """Resolve an external tool: explicit path -> managed `data/tools/<id>` -> system PATH -> Nonoka tools layer."""
     if configured_bin:
         cfg_path = Path(configured_bin).expanduser()
         if cfg_path.is_file():
@@ -71,7 +96,12 @@ def resolve_tool_executable(tool_id: str, tools_dir: Path, configured_bin: str =
                 return str(match)
 
     from_path = shutil.which(tool_id) or shutil.which(exe_name)
-    return from_path or ""
+    if from_path:
+        return from_path
+
+    if tool_id in {"ffmpeg", "ffprobe", "node"}:
+        return _find_in_nonoka_tools_layer(exe_name)
+    return ""
 
 
 def _stream_download(

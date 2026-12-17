@@ -280,12 +280,27 @@ def colorize_document(
     for track_id, (_disp, color_hex) in (track_speaker_colors or {}).items():
         extra_colors[track_id] = color_hex
 
-    updated["styles"] = build_styles_section(
+    generated_styles = build_styles_section(
         primary_color=primary_color,
         secondary_color=secondary_color,
         extra_speaker_colors=extra_colors,
         profile=prof,
     )
+    # Preserve non-conflicting existing styles (e.g. Nonoka OCR screen-text styles)
+    generated_names = {
+        ln.split(":", 1)[1].split(",", 1)[0].strip()
+        for ln in generated_styles.splitlines()
+        if ln.startswith("Style:")
+    }
+    preserved_lines: list[str] = []
+    for raw_ln in str(document.get("styles") or "").splitlines():
+        if raw_ln.startswith("Style:"):
+            sname = raw_ln.split(":", 1)[1].split(",", 1)[0].strip()
+            if sname and sname not in generated_names:
+                preserved_lines.append(raw_ln)
+    if preserved_lines:
+        generated_styles = generated_styles.rstrip("\n") + "\n" + "\n".join(preserved_lines) + "\n"
+    updated["styles"] = generated_styles
 
     meta = copy.deepcopy(updated.get("track_meta") or {})
     meta["name"] = main_speaker_name
@@ -296,6 +311,9 @@ def colorize_document(
     tracks = list(updated.get("tracks") or [])
     for track in tracks:
         tid = str(track.get("id") or "")
+        # Keep Nonoka on-screen text OCR tracks untouched so their positioning/styles stay intact
+        if tid.startswith("ocr"):
+            continue
         if track_speaker_colors and tid in track_speaker_colors:
             disp_name, _color = track_speaker_colors[tid]
             safe_key = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in tid)

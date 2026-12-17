@@ -653,6 +653,10 @@ class SerialWorker:
                 ]
                 info = load_info_json(work_dir / "source.info.json")
                 hint_text = f"{video.title_orig} {info.get('title', '')} {info.get('description', '')}"
+                render_raw = self.repo.get_setting("render", {}) or {}
+                vp_ffmpeg = resolve_tool_executable(
+                    "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+                ) or "ffmpeg"
                 track_speaker_colors = resolve_collab_track_colors(
                     document=doc,
                     media_path=source_mp4,
@@ -661,6 +665,7 @@ class SerialWorker:
                     mentioned_text=hint_text,
                     adapter=adapter if session_started else None,
                     embedding_extractor=self._embedding_extractor,
+                    ffmpeg_bin=vp_ffmpeg,
                 )
 
             colored = colorize_document(
@@ -906,13 +911,15 @@ class SerialWorker:
                     )
                 )
                 try:
-                    notifier.send(
+                    delivered = notifier.send(
                         f"熟肉已就绪待审：{meta.title_zh}",
                         f"原链接：{video.source_url}\n\n抽样字幕：\n{sample_preview or '(无)'}",
                         extra={"video_row_id": video.id},
                     )
-                except Exception:  # noqa: BLE001 - notification failure never fails the pipeline
-                    pass
+                    if delivered:
+                        self.events.publish("notify.sent", {"video_id": video.id, "channels": delivered})
+                except Exception as n_exc:  # noqa: BLE001 - notification failure never fails the pipeline
+                    self.events.publish("notify.failed", {"video_id": video.id, "error": str(n_exc)})
 
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(

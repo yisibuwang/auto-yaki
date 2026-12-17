@@ -594,9 +594,10 @@ def create_router(
 
         media_id = video.nonoka_video_id if is_valid_nonoka_media_id(video.nonoka_video_id) else generate_nonoka_media_id()
         thumb_src = work_dir / "source.jpg"
-        ffmpeg_bin = resolve_tool_executable("ffmpeg", config.tools_dir)
+        render_cfg = repo.get_setting("render", {}) or {}
+        ffmpeg_bin = resolve_tool_executable("ffmpeg", config.tools_dir, str(render_cfg.get("ffmpeg_bin") or ""))
         ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
-        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else (resolve_tool_executable("ffprobe", config.tools_dir) or "ffprobe")
         entry = register_in_nonoka_library(
             nonoka_data_dir=Path(det.data_dir),
             media_path=source_mp4,
@@ -695,16 +696,23 @@ def create_router(
                 data_dir_override=nonoka_cfg.get("data_dir") or None,
                 source_dir_override=nonoka_cfg.get("source_dir") or None,
                 python_override=nonoka_cfg.get("python_path") or None,
+                skip_process_check=True,
             )
             detection = detector.detect()
             if not detection.can_run_ai:
                 raise HTTPException(status_code=503, detail=detection.message)
+            render_cfg = repo.get_setting("render", {}) or {}
+            ffmpeg_bin = resolve_tool_executable(
+                "ffmpeg", config.tools_dir, str(render_cfg.get("ffmpeg_bin") or "")
+            ) or "ffmpeg"
             wav_clip = vtb_dir / f"{uuid.uuid4().hex[:8]}_16k.wav"
             try:
-                extract_wav_clip(source_audio, wav_clip, start_sec=0.0, duration_sec=30.0)
+                extract_wav_clip(source_audio, wav_clip, start_sec=0.0, duration_sec=30.0, ffmpeg_bin=ffmpeg_bin)
                 vec = extract_embedding_via_nonoka(wav_clip, detection)
             except Exception as exc:  # noqa: BLE001
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                wav_clip.unlink(missing_ok=True)
 
         record = repo.create_voiceprint(
             vtuber_id=vtuber_id,

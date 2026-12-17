@@ -69,8 +69,17 @@ export const ReviewPage: React.FC<Props> = ({
         setBundle(data);
         setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
         setDescZh(data.video.desc_zh || "");
-        setBiliTid(data.vtuber?.bili_tid ?? 21);
-        setBiliTagsText((data.vtuber?.bili_tags || ["VTuber", "AI熟肉"]).join(", "));
+        const boundTpl =
+          templates.find((t) => t.id === data.vtuber?.publish_template_id) ||
+          templates.find((t) => t.is_default);
+        setBiliTid(data.vtuber?.bili_tid ?? boundTpl?.bili_tid ?? 21);
+        setBiliTagsText(
+          (data.vtuber?.bili_tags?.length ? data.vtuber.bili_tags : boundTpl?.bili_tags || ["VTuber", "AI熟肉"]).join(", ")
+        );
+        if (boundTpl) {
+          setPublishMode(boundTpl.publish_mode);
+          setDelayHours(boundTpl.delay_hours);
+        }
         setKeepForever(data.video.keep_forever);
         setDryRunCmd("");
       })
@@ -78,7 +87,7 @@ export const ReviewPage: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, templates]);
 
   const applyTemplate = (tplId: number) => {
     const tpl = templates.find((t) => t.id === tplId);
@@ -99,8 +108,9 @@ export const ReviewPage: React.FC<Props> = ({
     if (!nextTitle) {
       nextTitle = tpl.title_prefix ? `${tpl.title_prefix}${baseTitle}` : baseTitle;
     }
+    const existingSummary = descZh.split("────────")[0]?.trim() || "";
     const renderedDesc = tpl.desc_template
-      .replaceAll("{summary}", "")
+      .replaceAll("{summary}", existingSummary)
       .replaceAll("{orig_title}", bundle.video.title_orig || "")
       .replaceAll("{author}", vtbName)
       .replaceAll("{vtuber_name}", vtbName)
@@ -252,7 +262,7 @@ export const ReviewPage: React.FC<Props> = ({
                 <img
                   src={`/api/videos/${bundle.video.id}/media/${
                     bundle.files["cover_marked.jpg"] ? "cover_marked.jpg" : "source.jpg"
-                  }`}
+                  }?t=${encodeURIComponent(bundle.video.updated_at || "")}`}
                   alt="cover preview"
                   style={{ width: "100%", borderRadius: 12, display: "block", marginBottom: 12 }}
                 />
@@ -262,8 +272,9 @@ export const ReviewPage: React.FC<Props> = ({
 
               {bundle.files["output.mp4"] && (
                 <video
+                  key={bundle.video.updated_at}
                   controls
-                  src={`/api/videos/${bundle.video.id}/media/output.mp4`}
+                  src={`/api/videos/${bundle.video.id}/media/output.mp4?t=${encodeURIComponent(bundle.video.updated_at || "")}`}
                   style={{ width: "100%", borderRadius: 12, background: "#000" }}
                 />
               )}
