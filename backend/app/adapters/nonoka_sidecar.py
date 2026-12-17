@@ -156,12 +156,17 @@ def build_nonoka_task_payload(
     projection = req.projection if req.projection in {"document", "none"} else "document"
     knowledge = req.knowledge if req.knowledge in _KNOWLEDGE_MODES else "read"
     corr_media = req.correction_media if req.correction_media in {"text", "audio", "video"} else "audio"
+    corr_retrieval = (
+        req.correction_retrieval if req.correction_retrieval in {"none", "local", "native"} else "none"
+    )
     corr_diff = (
         req.correction_difficulty
         if req.correction_difficulty in {"quality", "intermediate", "efficiency"}
         else "intermediate"
     )
     corr_fast = req.correction_fast if req.correction_fast in {"auto", "off"} else "auto"
+    corr_extra_style = str(req.correction_extra_style or "").strip()[:4000]
+    corr_extra_info = str(req.correction_extra_info or "").strip()[:4000]
 
     source: dict[str, Any] = {
         "kind": "local_file",
@@ -176,6 +181,18 @@ def build_nonoka_task_payload(
     if req.fingerprint:
         source["fingerprint"] = str(req.fingerprint).strip()
 
+    correction_block: dict[str, Any] = {
+        "enabled": target in {"translated-srt", "final-srt"},
+        "media": corr_media,
+        "retrieval": corr_retrieval,
+        "difficulty": corr_diff,
+        "fast": corr_fast,
+    }
+    if corr_extra_style:
+        correction_block["extra_style"] = corr_extra_style
+    if corr_extra_info:
+        correction_block["extra_info"] = corr_extra_info
+
     payload: dict[str, Any] = {
         "schema": 1,
         "provider": "local",
@@ -187,11 +204,8 @@ def build_nonoka_task_payload(
         "separate": bool(req.separate),
         "projection": projection,
         "knowledge": knowledge,
-        "correction": {
-            "media": corr_media,
-            "difficulty": corr_diff,
-            "fast": corr_fast,
-        },
+        "cleanup_intermediate": bool(req.cleanup_intermediate),
+        "correction": correction_block,
     }
 
     diarization_block = _build_diarization_block(
@@ -487,6 +501,10 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
         """Retry a `failed`/`cancelled` Nonoka task in-place, preserving CallCache & LLM checkpoints."""
         return self._request("POST", f"/v1/tasks/{task_id}/retry", timeout=60.0)
 
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Request cancellation of a running/queued Nonoka task."""
+        return self._request("POST", f"/v1/tasks/{task_id}/cancel", timeout=30.0)
+
     def get_task_events(self, task_id: str, after: int = 0) -> dict[str, Any]:
         return self._request("GET", f"/v1/tasks/{task_id}/events", params={"after": after})
 
@@ -692,6 +710,12 @@ class ManagedNonokaAdapter(SubtitleEngineAdapter):
 
     def retry_task(self, task_id: str) -> dict[str, Any]:
         return self._require().retry_task(task_id)
+
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        return self._require().cancel_task(task_id)
+
+    def list_knowledge_entries(self) -> list[dict[str, Any]]:
+        return self._require().list_knowledge_entries()
 
     def list_tasks(self, limit: int = 100) -> dict[str, Any]:
         return self._require().list_tasks(limit=limit)

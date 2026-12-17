@@ -56,12 +56,17 @@ export const SettingsPage: React.FC<Props> = ({
   const [aiTarget, setAiTarget] = useState("final-srt");
   const [aiSeparate, setAiSeparate] = useState(true);
   const [aiDiarization, setAiDiarization] = useState("acoustics");
+  const [aiMaxSpeakers, setAiMaxSpeakers] = useState("");
   const [aiDevice, setAiDevice] = useState("cuda");
   const [aiGpuTier, setAiGpuTier] = useState("auto");
   const [aiKnowledge, setAiKnowledge] = useState("read");
   const [finesubLlmModel, setFinesubLlmModel] = useState("");
   const [correctionMedia, setCorrectionMedia] = useState("audio");
+  const [correctionRetrieval, setCorrectionRetrieval] = useState("none");
   const [correctionDifficulty, setCorrectionDifficulty] = useState("intermediate");
+  const [correctionFast, setCorrectionFast] = useState("auto");
+  const [correctionExtraStyle, setCorrectionExtraStyle] = useState("");
+  const [correctionExtraInfo, setCorrectionExtraInfo] = useState("");
   const [maxHeight, setMaxHeight] = useState(1080);
   const [preferNvenc, setPreferNvenc] = useState(true);
   const [renderCrf, setRenderCrf] = useState(21);
@@ -139,12 +144,17 @@ export const SettingsPage: React.FC<Props> = ({
         setAiTarget(String(ai.target || "final-srt"));
         setAiSeparate(ai.separate !== false);
         setAiDiarization(String(ai.diarization || "acoustics"));
+        setAiMaxSpeakers(ai.diarization_max_speakers != null && ai.diarization_max_speakers !== "" ? String(ai.diarization_max_speakers) : "");
         setAiDevice(String(ai.device || "cuda"));
         setAiGpuTier(String(ai.gpu_tier || "auto"));
         setAiKnowledge(String(ai.knowledge || "read"));
         setFinesubLlmModel(String(ai.llm_model || ""));
         setCorrectionMedia(String(ai.correction_media || "audio"));
+        setCorrectionRetrieval(String(ai.correction_retrieval || "none"));
         setCorrectionDifficulty(String(ai.correction_difficulty || "intermediate"));
+        setCorrectionFast(String(ai.correction_fast || "auto"));
+        setCorrectionExtraStyle(String(ai.correction_extra_style || ""));
+        setCorrectionExtraInfo(String(ai.correction_extra_info || ""));
 
         setPreferNvenc(rn.prefer_nvenc !== false);
         setRenderCrf(Number(rn.crf) || 21);
@@ -164,9 +174,15 @@ export const SettingsPage: React.FC<Props> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      // Preserve `download.pot_server_home` & `cookies_file` managed on EnvironmentPage
+      // Preserve `download.*` & `render.ffmpeg_bin` managed on EnvironmentPage
       const latest = await api.getSettings();
       const prevDl = (latest.download as Record<string, unknown>) || {};
+      const prevRender = (latest.render as Record<string, unknown>) || {};
+      const parsedMaxSpeakers = aiMaxSpeakers.trim() ? Number(aiMaxSpeakers.trim()) : null;
+      const validMaxSpeakers =
+        parsedMaxSpeakers !== null && Number.isInteger(parsedMaxSpeakers) && parsedMaxSpeakers >= 1 && parsedMaxSpeakers <= 32
+          ? parsedMaxSpeakers
+          : null;
       await api.saveSettings({
         download: {
           ...prevDl,
@@ -178,15 +194,21 @@ export const SettingsPage: React.FC<Props> = ({
           target: aiTarget,
           separate: aiSeparate,
           diarization: aiDiarization,
+          diarization_max_speakers: validMaxSpeakers,
           device: aiDevice,
           gpu_tier: aiGpuTier,
           knowledge: aiKnowledge,
           // In Nonoka mode keep per-task llm_model blank so it strictly obeys Nonoka's global route!
           llm_model: engineBackend === "finesub" ? finesubLlmModel.trim() : "",
           correction_media: correctionMedia,
+          correction_retrieval: correctionRetrieval,
           correction_difficulty: correctionDifficulty,
+          correction_fast: correctionFast,
+          correction_extra_style: correctionExtraStyle.trim(),
+          correction_extra_info: correctionExtraInfo.trim(),
         },
         render: {
+          ...prevRender,
           prefer_nvenc: preferNvenc,
           crf: Number(renderCrf) || 21,
           scale_height: Number(renderScaleHeight) || 0,
@@ -591,6 +613,19 @@ export const SettingsPage: React.FC<Props> = ({
           </label>
 
           <label className="md-field">
+            <span className="md-field-label">资料检索模式（与 Nonoka 同步）</span>
+            <select
+              className="md-select"
+              value={correctionRetrieval}
+              onChange={(e) => setCorrectionRetrieval(e.target.value)}
+            >
+              <option value="none">none（关闭联网检索，最稳最快）</option>
+              <option value="native">native（模型原生检索，适合 Antigravity CLI / Gemini）</option>
+              <option value="local">local（本地外部检索，需 Exa / Tavily / Gemini Key）</option>
+            </select>
+          </label>
+
+          <label className="md-field">
             <span className="md-field-label">翻译纠错质量档位</span>
             <select
               className="md-select"
@@ -604,17 +639,43 @@ export const SettingsPage: React.FC<Props> = ({
           </label>
 
           <label className="md-field">
-            <span className="md-field-label">说话人分轨模式</span>
+            <span className="md-field-label">快速纠错模式（Fast）</span>
             <select
               className="md-select"
-              value={aiDiarization}
-              onChange={(e) => setAiDiarization(e.target.value)}
+              value={correctionFast}
+              onChange={(e) => setCorrectionFast(e.target.value)}
             >
-              <option value="acoustics">acoustics（声学声纹分轨）</option>
-              <option value="judge-text">judge-text（文本语义辅助分轨）</option>
-              <option value="judge-audio">judge-audio（音频多模态校对分轨）</option>
-              <option value="off">off（关闭分轨）</option>
+              <option value="auto">auto（自动按时长判断）</option>
+              <option value="off">off（关闭快模式，逐窗精校）</option>
             </select>
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">说话人分轨模式 / 人数上限</span>
+            <div className="md-row" style={{ gap: 8 }}>
+              <select
+                className="md-select"
+                style={{ flex: 1 }}
+                value={aiDiarization}
+                onChange={(e) => setAiDiarization(e.target.value)}
+              >
+                <option value="acoustics">acoustics（声学声纹分轨）</option>
+                <option value="judge-text">judge-text（文本语义辅助分轨）</option>
+                <option value="judge-audio">judge-audio（音频多模态校对分轨）</option>
+                <option value="off">off（关闭分轨）</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={32}
+                className="md-input tabular-nums"
+                style={{ width: 96 }}
+                value={aiMaxSpeakers}
+                onChange={(e) => setAiMaxSpeakers(e.target.value)}
+                placeholder="人数自动"
+                title="最大说话人数（1～32），留空自动识别"
+              />
+            </div>
           </label>
 
           <label className="md-field">
@@ -628,6 +689,7 @@ export const SettingsPage: React.FC<Props> = ({
                 <option value="auto">auto（自动检测）</option>
                 <option value="entry">entry（轻量）</option>
                 <option value="standard">standard（标准）</option>
+                <option value="standard_large_vram">standard_large_vram（进阶）</option>
                 <option value="high">high（高性能）</option>
                 <option value="cpu">cpu</option>
               </select>
@@ -674,6 +736,29 @@ export const SettingsPage: React.FC<Props> = ({
                 <option value={720}>720p</option>
               </select>
             </div>
+          </label>
+        </div>
+
+        <div className="md-grid-2">
+          <label className="md-field">
+            <span className="md-field-label">全局翻译风格指引（可选，同步 Nonoka `extra_style`）</span>
+            <textarea
+              className="md-textarea"
+              rows={2}
+              value={correctionExtraStyle}
+              onChange={(e) => setCorrectionExtraStyle(e.target.value)}
+              placeholder="例如：口语自然、贴近 VTB 熟肉语境，保留角色常用口癖与英文名"
+            />
+          </label>
+          <label className="md-field">
+            <span className="md-field-label">全局额外背景说明（可选，同步 Nonoka `extra_info`）</span>
+            <textarea
+              className="md-textarea"
+              rows={2}
+              value={correctionExtraInfo}
+              onChange={(e) => setCorrectionExtraInfo(e.target.value)}
+              placeholder="例如：所属企划/事务所背景、常见联动对象或梗说明（可留空）"
+            />
           </label>
         </div>
 

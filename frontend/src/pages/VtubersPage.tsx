@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { BilibiliPartition, PublishTemplate, VoiceprintRecord, Vtuber } from "../api/types";
+import type {
+  BilibiliPartition,
+  NonokaKnowledgeEntry,
+  PublishTemplate,
+  VoiceprintRecord,
+  Vtuber,
+} from "../api/types";
 import { Icon } from "../components/Icon";
 import { oshiTonalStyle } from "../theme/color";
 
@@ -41,6 +47,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   const [uploadingVp, setUploadingVp] = useState(false);
   const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
+  const [knowledgeEntries, setKnowledgeEntries] = useState<NonokaKnowledgeEntry[]>([]);
+  const [loadingKnowledge, setLoadingKnowledge] = useState(false);
 
   useEffect(() => {
     Promise.all([api.getBilibiliPartitions(), api.listPublishTemplates()])
@@ -451,15 +459,71 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       placeholder="留空保持干净原封面"
                     />
                   </label>
-                  <label className="md-field" style={{ flex: 1 }}>
-                    <span className="md-field-label">Nonoka 术语知识库标签</span>
-                    <input
-                      className="md-input"
-                      value={form.knowledge_subject}
-                      onChange={(e) => setForm({ ...form, knowledge_subject: e.target.value })}
-                      placeholder="选填，如 hololive"
-                    />
-                  </label>
+                </div>
+
+                <div className="md-field">
+                  <div className="md-row-between">
+                    <span className="md-field-label">Nonoka 术语知识库主体（支持逗号填写多个，如：ルンルン, にじさんじ）</span>
+                    <button
+                      type="button"
+                      className="md-btn text sm"
+                      disabled={loadingKnowledge}
+                      onClick={async () => {
+                        setLoadingKnowledge(true);
+                        try {
+                          const res = await api.getNonokaKnowledge();
+                          setKnowledgeEntries(res.entries || []);
+                          onToast(
+                            res.entries?.length
+                              ? `已载入 ${res.entries.length} 个 Nonoka 知识库主体，点击即可添加`
+                              : "当前 Nonoka 知识库暂无条目，可直接手动输入名称"
+                          );
+                        } catch (err) {
+                          onToast(`载入知识库失败：${err instanceof Error ? err.message : String(err)}`);
+                        } finally {
+                          setLoadingKnowledge(false);
+                        }
+                      }}
+                    >
+                      {loadingKnowledge ? "载入中..." : "从 Nonoka 知识库点选"}
+                    </button>
+                  </div>
+                  <input
+                    className="md-input"
+                    value={form.knowledge_subject}
+                    onChange={(e) => setForm({ ...form, knowledge_subject: e.target.value })}
+                    placeholder="选填，多个主题用逗号分隔，例如：ルンルン, にじさんじ"
+                  />
+                  {knowledgeEntries.length > 0 && (
+                    <div className="md-row" style={{ flexWrap: "wrap", gap: 6, marginTop: 4 }}>
+                      {knowledgeEntries.slice(0, 24).map((entry) => {
+                        const existingList = form.knowledge_subject
+                          .split(/[,，、;；\r\n]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        const selected = existingList.some(
+                          (s) => s.toLowerCase() === entry.name.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={entry.id || entry.name}
+                            type="button"
+                            className={`md-chip ${selected ? "selected" : ""}`}
+                            style={{ height: 26, fontSize: 12 }}
+                            onClick={() => {
+                              const next = selected
+                                ? existingList.filter((s) => s.toLowerCase() !== entry.name.toLowerCase())
+                                : [...existingList, entry.name];
+                              setForm({ ...form, knowledge_subject: next.join(", ") });
+                            }}
+                          >
+                            {selected && <Icon name="check" size={12} />}
+                            {entry.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="md-row">

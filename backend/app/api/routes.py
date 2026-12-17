@@ -363,6 +363,19 @@ def create_router(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @router.get("/api/system/nonoka-knowledge")
+    def get_nonoka_knowledge() -> dict[str, Any]:
+        """List existing Nonoka Sub X knowledge-base subjects (sharing active sidecar)."""
+        try:
+            with session_mgr.lease(_build_detector(), startup_timeout_sec=20.0, refresh_caps=False) as (adapter, _caps):
+                entries = adapter.list_knowledge_entries()
+                return {"entries": entries}
+        except NonokaSidecarError as exc:
+            status_code = 503 if exc.code in _UNAVAILABLE_NONOKA_CODES else 502
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     # ------------------------------------------------------------------
     # Tool Catalog & One-Click Downloader
     # ------------------------------------------------------------------
@@ -819,7 +832,7 @@ def create_router(
                 if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
             ) if work_dir.is_dir() else False
             runs = repo.list_task_runs(video_row_id)
-            last_failed_stage = next((r.stage for r in runs if r.status == "failed"), "")
+            last_failed_stage = next((r.stage for r in runs if r.status in {"failed", "cancelled"}), "")
             if has_source and (fresh or last_failed_stage == "ai"):
                 next_status = VideoStatus.QUEUED_AI
             elif has_source and last_failed_stage == "colorize":
@@ -828,6 +841,8 @@ def create_router(
                 next_status = VideoStatus.RENDERING
             elif has_source and last_failed_stage == "post_process":
                 next_status = VideoStatus.POST_PROCESSING
+            elif has_source and bool(video.nonoka_task_id):
+                next_status = VideoStatus.QUEUED_AI
             else:
                 next_status = VideoStatus.QUEUED_DOWNLOAD
         patch: dict[str, Any] = {"status": next_status, "error_msg": ""}
@@ -846,6 +861,39 @@ def create_router(
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")
         return updated.model_dump()
+
+    @router.post("/api/videos/{video_row_id}/cancel")
+    def cancel_video(video_row_id: int) -> dict[str, Any]:
+        """Cancel a queued or actively running video task safely."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        return worker.cancel_video(video_row_id)
+
+    @router.delete("/api/videos/{video_row_id}")
+    def delete_video(video_row_id: int, delete_files: bool = False) -> dict[str, Any]:
+        """Delete a non-active video record from the queue (optionally deleting its cached files)."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        snap = worker.snapshot()
+        if snap.get("active_video_id") == video_row_id:
+            raise HTTPException(status_code=409, detail="该任务正在执行中，请先点击「取消」等待停止后再删除。")
+        files_deleted = False
+        if delete_files:
+            work_dir = _video_work_dir(video)
+            try:
+                resolved_root = config.videos_dir.resolve()
+                resolved_work = work_dir.resolve()
+                if resolved_work != resolved_root and resolved_root in resolved_work.parents and resolved_work.is_dir():
+                    shutil.rmtree(resolved_work, ignore_errors=True)
+                    files_deleted = not resolved_work.exists()
+            except OSError:
+                files_deleted = False
+        deleted = repo.delete_video(video_row_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Video not found")
+        return {"deleted": True, "files_deleted": files_deleted}
 
     @router.post("/api/videos/{video_row_id}/upload")
     def upload_video(video_row_id: int, payload: ManualUploadPayload) -> dict[str, Any]:

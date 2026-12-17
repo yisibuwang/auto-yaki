@@ -56,8 +56,19 @@ export const QueuePage: React.FC<Props> = ({
   const [urlTitle, setUrlTitle] = useState("");
   const [submittingUrl, setSubmittingUrl] = useState(false);
   const [showDevImport, setShowDevImport] = useState(false);
+  const [expandedErrId, setExpandedErrId] = useState<number | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const vtbMap = new Map(vtubers.map((v) => [v.id, v]));
+  const ACTIVE_STATUSES = new Set<VideoStatus>([
+    "WAITING_COOLDOWN",
+    "QUEUED_DOWNLOAD",
+    "DOWNLOADING",
+    "QUEUED_AI",
+    "PROCESSING_AI",
+    "COLORING_ASS",
+    "RENDERING",
+    "POST_PROCESSING",
+  ]);
 
   useEffect(() => {
     if (autoOpenUrlForm) {
@@ -123,6 +134,38 @@ export const QueuePage: React.FC<Props> = ({
       await onRefresh();
     } catch (err) {
       onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleCancel = async (v: VideoRecord) => {
+    if (!window.confirm(`确定取消任务「${v.title_zh || v.title_orig || v.video_id}」吗？\n（已完成的 Nonoka 阶段缓存仍会保留，后续可续跑）`)) {
+      return;
+    }
+    try {
+      const res = await api.cancelVideo(v.id);
+      onToast(
+        res.was_active
+          ? `已向引擎发送取消指令，任务正在安全停止：${v.video_id}`
+          : `已取消排队任务：${v.video_id}`
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(`取消失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDelete = async (v: VideoRecord) => {
+    const cleanFiles = (v.status === "FAILED" || v.status === "SKIPPED") && !v.keep_forever;
+    const msg = cleanFiles
+      ? `确定删除任务「${v.title_zh || v.title_orig || v.video_id}」并清理其本地缓存文件吗？`
+      : `确定从队列移除记录「${v.title_zh || v.title_orig || v.video_id}」吗？（不会删除已成品目录）`;
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await api.deleteVideo(v.id, cleanFiles);
+      onToast(res.files_deleted ? `已删除任务并清理缓存：${v.video_id}` : `已移除任务记录：${v.video_id}`);
+      await onRefresh();
+    } catch (err) {
+      onToast(`删除失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -327,19 +370,28 @@ export const QueuePage: React.FC<Props> = ({
                       {v.bvid ? (
                         <span className="md-status-pill success tabular-nums">{v.bvid}</span>
                       ) : v.error_msg ? (
-                        <span
+                        <button
+                          type="button"
+                          onClick={() => setExpandedErrId(expandedErrId === v.id ? null : v.id)}
                           style={{
                             color: "var(--md-sys-color-error)",
                             fontSize: 12,
                             display: "block",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            textAlign: "left",
+                            background: "transparent",
+                            border: "none",
+                            padding: 0,
+                            cursor: "pointer",
+                            maxWidth: "100%",
+                            overflow: expandedErrId === v.id ? "visible" : "hidden",
+                            textOverflow: expandedErrId === v.id ? "clip" : "ellipsis",
+                            whiteSpace: expandedErrId === v.id ? "pre-wrap" : "nowrap",
+                            wordBreak: "break-word",
                           }}
-                          title={v.error_msg}
+                          title="点击展开/收起完整说明"
                         >
                           {v.error_msg}
-                        </span>
+                        </button>
                       ) : (
                         <span className="md-card-subtitle">-</span>
                       )}
@@ -351,7 +403,16 @@ export const QueuePage: React.FC<Props> = ({
                             审片
                           </button>
                         )}
-                        {["PENDING_REVIEW", "UPLOADED", "FAILED"].includes(v.status) && v.work_dir && (
+                        {ACTIVE_STATUSES.has(v.status) && (
+                          <button
+                            className="md-btn outlined sm"
+                            onClick={() => handleCancel(v)}
+                            title="安全中止排队或运行中的任务"
+                          >
+                            取消
+                          </button>
+                        )}
+                        {["PENDING_REVIEW", "UPLOADED", "FAILED", "SKIPPED"].includes(v.status) && v.work_dir && (
                           <button
                             className="md-btn tonal sm"
                             onClick={() => handleRecolor(v)}
@@ -360,7 +421,7 @@ export const QueuePage: React.FC<Props> = ({
                             重配色压制
                           </button>
                         )}
-                        {v.status === "FAILED" && (
+                        {(v.status === "FAILED" || v.status === "SKIPPED") && (
                           <>
                             <button
                               className="md-btn outlined sm"
@@ -379,6 +440,15 @@ export const QueuePage: React.FC<Props> = ({
                               </button>
                             )}
                           </>
+                        )}
+                        {!ACTIVE_STATUSES.has(v.status) && v.status !== "UPLOADING" && (
+                          <button
+                            className="md-icon-btn"
+                            onClick={() => handleDelete(v)}
+                            title="删除任务记录"
+                          >
+                            <Icon name="delete" size={16} />
+                          </button>
                         )}
                       </div>
                     </td>

@@ -49,8 +49,12 @@ class SubtitleTaskRequest(BaseModel):
     transcription_engine: str | None = None
     llm_model: str = ""
     correction_media: str = "audio"  # text | audio | video
+    correction_retrieval: str = "none"  # none | local | native
     correction_difficulty: str = "intermediate"  # quality | intermediate | efficiency
     correction_fast: str = "auto"  # auto | off
+    correction_extra_style: str = ""
+    correction_extra_info: str = ""
+    cleanup_intermediate: bool = False
 
 
 class SubtitleEngineAdapter(ABC):
@@ -79,6 +83,10 @@ class SubtitleEngineAdapter(ABC):
     def retry_task(self, task_id: str) -> dict[str, Any]:
         """Retry a failed or cancelled task in-place reusing cached cloud ASR & LLM checkpoints."""
         raise NotImplementedError("This subtitle engine adapter does not support task retry")
+
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Request cancellation of a running task on the external engine."""
+        raise NotImplementedError("This subtitle engine adapter does not support task cancel")
 
     def list_tasks(self, limit: int = 100) -> dict[str, Any]:
         """List recent tasks managed by the external engine."""

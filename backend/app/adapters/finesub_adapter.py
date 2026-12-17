@@ -182,13 +182,28 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
         diarize = (req.diarization or "off").strip().lower()
         if diarize in {"off", "acoustics", "judge-text", "judge-audio"}:
             cmd.extend(["--diarize", diarize])
+        if (
+            isinstance(req.diarization_max_speakers, int)
+            and not isinstance(req.diarization_max_speakers, bool)
+            and 1 <= req.diarization_max_speakers <= 32
+            and diarize != "off"
+        ):
+            cmd.extend(["--diarize-max-speakers", str(req.diarization_max_speakers)])
         knowledge = (req.knowledge or "none").strip().lower()
         if knowledge in {"none", "read", "update"}:
             cmd.extend(["--knowledge", knowledge])
         if req.correction_media in {"text", "audio", "video"}:
             cmd.extend(["--llm-media", req.correction_media])
+        if req.correction_retrieval in {"none", "local", "native"}:
+            cmd.extend(["--llm-retrieval", req.correction_retrieval])
         if req.correction_difficulty in {"quality", "intermediate", "efficiency"}:
             cmd.extend(["--llm-difficulty", req.correction_difficulty])
+        if req.correction_fast in {"auto", "off"}:
+            cmd.extend(["--llm-fast", req.correction_fast])
+        if req.correction_extra_style.strip():
+            cmd.extend(["--extra-style", req.correction_extra_style.strip()[:4000]])
+        if req.correction_extra_info.strip():
+            cmd.extend(["--extra-info", req.correction_extra_info.strip()[:4000]])
         if req.llm_model:
             cmd.extend(["--llm-model", req.llm_model.strip()])
         if self._extra_args:
@@ -215,6 +230,8 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
             "progress": 0.05,
             "events": [],
             "error": None,
+            "proc": None,
+            "cancelled": False,
         }
         with self._lock:
             self._tasks[task_id] = state
@@ -231,6 +248,11 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     cwd=det.data_dir or str(req.media_path.parent),
                     **hidden_subprocess_kwargs(),
                 )
+                with self._lock:
+                    state["proc"] = proc
+                    was_cancelled = bool(state.get("cancelled"))
+                if was_cancelled:
+                    proc.terminate()
                 assert proc.stdout is not None
                 cursor = 0
                 tail: list[str] = []
@@ -245,6 +267,11 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     with self._lock:
                         state["events"].append({"cursor": cursor, "type": "log", "message": line})
                 rc = proc.wait()
+                with self._lock:
+                    if state.get("cancelled"):
+                        state["state"] = "cancelled"
+                        state["error"] = {"message": "Cancelled by user"}
+                        return
                 if rc != 0:
                     raise RuntimeError(f"FineSub exited with code {rc}: " + " | ".join(tail[-5:]))
 
@@ -256,11 +283,33 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     state["progress"] = 1.0
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
-                    state["state"] = "failed"
-                    state["error"] = {"message": str(exc)}
+                    if state.get("cancelled"):
+                        state["state"] = "cancelled"
+                        state["error"] = {"message": "Cancelled by user"}
+                    else:
+                        state["state"] = "failed"
+                        state["error"] = {"message": str(exc)}
+            finally:
+                with self._lock:
+                    state["proc"] = None
 
         threading.Thread(target=_runner, name=f"finesub-{task_id[:8]}", daemon=True).start()
         return {"task_id": task_id, "state": "running"}
+
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        proc: subprocess.Popen[str] | None = None
+        with self._lock:
+            st = self._tasks.get(task_id)
+            if not st:
+                return {"task_id": task_id, "state": "cancelled"}
+            st["cancelled"] = True
+            proc = st.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return {"task_id": task_id, "state": "cancelled"}
 
     @staticmethod
     def _load_output_document(out_dir: Path, *, video_id: str, title: str) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -36,6 +37,31 @@ from ..pipeline.renderer import RenderConfig, VideoRenderer
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
 from ..system.proxy import resolve_effective_proxy
+
+
+def parse_knowledge_subjects(raw: str) -> list[str]:
+    """Split comma/Chinese-comma/newline separated knowledge subject tags into unique names."""
+    parts = [p.strip() for p in re.split(r"[,，、;；\r\n]+", raw or "") if p.strip()]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in parts:
+        key = item.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result[:8]
+
+
+def _parse_optional_int(value: Any, *, min_val: int, max_val: int) -> int | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if min_val <= parsed <= max_val:
+        return parsed
+    return None
 
 
 def compute_ai_task_signature(engine_backend: str, req: SubtitleTaskRequest) -> str:
@@ -165,6 +191,9 @@ class SerialWorker:
         self._active_video_id: int | None = None
         self._active_stage: str = ""
         self._active_progress: float = 0.0
+        self._active_ai_adapter: SubtitleEngineAdapter | None = None
+        self._active_ai_task_id: str = ""
+        self._cancel_requested: set[int] = set()
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -204,6 +233,42 @@ class SerialWorker:
             self._active_video_id = video_id
             self._active_stage = stage
             self._active_progress = progress
+            if video_id is None:
+                self._active_ai_adapter = None
+                self._active_ai_task_id = ""
+
+    def cancel_video(self, video_row_id: int) -> dict[str, Any]:
+        """Cancel a queued or currently running video task cleanly."""
+        adapter_to_cancel: SubtitleEngineAdapter | None = None
+        task_id_to_cancel = ""
+        is_active = False
+        with self._lock:
+            if self._active_video_id == video_row_id:
+                is_active = True
+                self._cancel_requested.add(video_row_id)
+                adapter_to_cancel = self._active_ai_adapter
+                task_id_to_cancel = self._active_ai_task_id
+
+        if is_active:
+            if adapter_to_cancel is not None and task_id_to_cancel:
+                try:
+                    adapter_to_cancel.cancel_task(task_id_to_cancel)
+                except (NotImplementedError, Exception):  # noqa: BLE001
+                    pass
+            self.events.publish("task.cancel_requested", {"video_id": video_row_id})
+            return {"video_id": video_row_id, "status": "cancel_requested", "was_active": True}
+
+        updated = self.repo.update_video(
+            video_row_id,
+            status=VideoStatus.SKIPPED,
+            error_msg="已由用户取消",
+        )
+        self.events.publish("task.cancelled", {"video_id": video_row_id, "stage": "queue"})
+        return {
+            "video_id": video_row_id,
+            "status": updated.status.value if updated else VideoStatus.SKIPPED.value,
+            "was_active": False,
+        }
 
     def _build_detector(self) -> NonokaDetector:
         nonoka_cfg = self.repo.get_setting("nonoka", {}) or {}
@@ -406,6 +471,8 @@ class SerialWorker:
                 fp = compute_nonoka_fingerprint(source_mp4)
             except OSError:
                 fp = ""
+            knowledge_subjects = parse_knowledge_subjects(vtuber.knowledge_subject) if vtuber else []
+            max_speakers = _parse_optional_int(ai_cfg.get("diarization_max_speakers"), min_val=1, max_val=32)
             task_req = SubtitleTaskRequest(
                 media_path=source_mp4,
                 video_id=nonoka_vid,
@@ -418,14 +485,18 @@ class SerialWorker:
                 gpu_tier=str(ai_cfg.get("gpu_tier") or "auto"),
                 separate=bool(ai_cfg.get("separate", True)),
                 diarization=str(ai_cfg.get("diarization") or "acoustics"),
+                diarization_max_speakers=max_speakers,
                 projection="document",
-                knowledge=str(ai_cfg.get("knowledge") or ("read" if vtuber and vtuber.knowledge_subject else "none")),
-                knowledge_subjects=[vtuber.knowledge_subject] if vtuber and vtuber.knowledge_subject else [],
+                knowledge=str(ai_cfg.get("knowledge") or ("read" if knowledge_subjects else "none")),
+                knowledge_subjects=knowledge_subjects,
                 transcription_engine=str(ai_cfg.get("transcription_engine") or "") or None,
                 llm_model=str(ai_cfg.get("llm_model") or "").strip(),
                 correction_media=str(ai_cfg.get("correction_media") or "audio"),
+                correction_retrieval=str(ai_cfg.get("correction_retrieval") or "none"),
                 correction_difficulty=str(ai_cfg.get("correction_difficulty") or "intermediate"),
                 correction_fast=str(ai_cfg.get("correction_fast") or "auto"),
+                correction_extra_style=str(ai_cfg.get("correction_extra_style") or ""),
+                correction_extra_info=str(ai_cfg.get("correction_extra_info") or ""),
             )
 
             engine_backend = self._engine_backend()
@@ -499,6 +570,9 @@ class SerialWorker:
             )
             if task_id:
                 self.repo.set_task_run_nonoka_id(run.id, task_id)
+                with self._lock:
+                    self._active_ai_adapter = adapter
+                    self._active_ai_task_id = task_id
 
             if resumed_mode:
                 mode_labels = {
@@ -524,9 +598,20 @@ class SerialWorker:
             last_prog_emit = 0.0
             last_event_msg = ""
 
+            cancelled_by_user = False
             while reused_completed_doc is None:
                 if self._stop_event.is_set():
                     raise RuntimeError("Worker stopped while AI task was running")
+                with self._lock:
+                    if video.id in self._cancel_requested:
+                        cancelled_by_user = True
+                if cancelled_by_user:
+                    if task_id:
+                        try:
+                            adapter.cancel_task(task_id)
+                        except (NotImplementedError, Exception):  # noqa: BLE001
+                            pass
+                    break
                 snap = adapter.get_task_status(task_id)
                 state = str(snap.get("state") or "")
                 stage_name = str(snap.get("stage") or "")
@@ -565,11 +650,39 @@ class SerialWorker:
 
                 if state == "completed":
                     break
-                if state in {"failed", "cancelled", "interrupted"}:
+                if state == "cancelled":
+                    with self._lock:
+                        if video.id in self._cancel_requested:
+                            cancelled_by_user = True
+                    if cancelled_by_user:
+                        break
+                    err_obj = snap.get("error") or {}
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
+                if state in {"failed", "interrupted"}:
                     err_obj = snap.get("error") or {}
                     err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                     raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
                 time.sleep(self._ai_poll_interval_sec)
+
+            if cancelled_by_user:
+                self.repo.update_video(
+                    video.id,
+                    nonoka_video_id=nonoka_vid,
+                    nonoka_task_id=task_id,
+                    nonoka_task_sig=task_sig,
+                    status=VideoStatus.SKIPPED,
+                    error_msg="已由用户取消",
+                )
+                self.repo.finish_task_run(
+                    run.id,
+                    status="cancelled",
+                    progress_pct=last_pct,
+                    nonoka_task_id=task_id or None,
+                    error_detail="Cancelled by user",
+                )
+                self.events.publish("task.cancelled", {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id})
+                return True
 
             # Fetch projected document & cache locally so subsequent stages work even if Nonoka closes.
             doc = reused_completed_doc if reused_completed_doc is not None else adapter.get_document(nonoka_vid)
@@ -600,6 +713,8 @@ class SerialWorker:
             self.events.publish("task.failed", {"video_id": video.id, "stage": "ai", "error": str(exc)})
             return True
         finally:
+            with self._lock:
+                self._cancel_requested.discard(video.id)
             adapter.stop_session()
             self._set_active(None, "", 0.0)
 

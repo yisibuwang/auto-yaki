@@ -5,6 +5,7 @@ import type {
   CookieStatusItem,
   LiveEvent,
   NonokaCapabilities,
+  NonokaKnowledgeEntry,
   NonokaSettingsSnapshot,
   PublishMode,
   PublishTemplate,
@@ -83,6 +84,15 @@ export const api = {
     });
   },
   recolorVideo: (id: number) => req<VideoRecord>(`/api/videos/${id}/recolor`, { method: "POST" }),
+  cancelVideo: (id: number) =>
+    req<{ video_id: number; status: string; was_active: boolean }>(`/api/videos/${id}/cancel`, {
+      method: "POST",
+    }),
+  deleteVideo: (id: number, deleteFiles = false) =>
+    req<{ deleted: boolean; files_deleted: boolean }>(
+      `/api/videos/${id}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" }
+    ),
   uploadVideo: (
     id: number,
     payload: { publish_mode: PublishMode; delay_hours: number; tid?: number; tags?: string[]; dry_run?: boolean }
@@ -171,6 +181,7 @@ export const api = {
     }),
 
   getNonokaCapabilities: () => req<NonokaCapabilities>("/api/system/nonoka-capabilities"),
+  getNonokaKnowledge: () => req<{ entries: NonokaKnowledgeEntry[] }>("/api/system/nonoka-knowledge"),
   getNonokaSettings: () => req<NonokaSettingsSnapshot>("/api/system/nonoka-settings"),
   updateNonokaSettings: (keys: Record<string, string | null>) =>
     req<NonokaSettingsSnapshot>("/api/system/nonoka-settings", {

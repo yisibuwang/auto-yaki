@@ -350,6 +350,13 @@ class Repository:
             row = conn.execute("SELECT * FROM videos WHERE id = ?", (row_id,)).fetchone()
         return self._row_to_video(row) if row else None
 
+    def delete_video(self, row_id: int) -> bool:
+        """Delete a video record and its associated task run history."""
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM task_runs WHERE video_row_id = ?", (row_id,))
+            cur = conn.execute("DELETE FROM videos WHERE id = ?", (row_id,))
+            return cur.rowcount > 0
+
     # ------------------------------------------------------------------
     # Task Runs
     # ------------------------------------------------------------------

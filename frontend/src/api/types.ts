@@ -193,6 +193,14 @@ export interface ToolCatalogItem {
   };
 }
 
+export interface NonokaKnowledgeEntry {
+  id: string;
+  name: string;
+  category?: string;
+  aliases?: string;
+  description?: string;
+}
+
 export interface NonokaCapabilities {
   transcription_engines: Array<{
     id: string;

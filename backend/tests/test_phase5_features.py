@@ -1410,6 +1410,174 @@ def test_voiceprint_ts_discovery_ocr_preservation_and_llm_json_extract(tmp_path:
     assert diar_track["zh"]["style"] == "Guest_CN"
 
 
+def test_nonoka_correction_parity_multi_knowledge_cancel_and_delete(tmp_path: Path) -> None:
+    import threading
+    import time
+    from app.adapters.base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
+    from app.adapters.finesub_adapter import FinesubDetector, FinesubExternalAdapter
+    from app.adapters.nonoka_sidecar import build_nonoka_task_payload
+    from app.db.models import NonokaStatus
+    from app.worker.runner import EventHub, SerialWorker, parse_knowledge_subjects
+
+    # 1) Full Nonoka correction contract parity + multi-subject parsing
+    subjects = parse_knowledge_subjects("ルンルン, にじさんじ、ルンルン\nふらっふぃい")
+    assert subjects == ["ルンルン", "にじさんじ", "ふらっふぃい"]
+
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"mp4")
+    req = SubtitleTaskRequest(
+        media_path=media,
+        video_id="loc_abc123456789",
+        title="【朝雑】テスト",
+        target="final-srt",
+        language="ja",
+        diarization="acoustics",
+        diarization_max_speakers=3,
+        knowledge="update",
+        knowledge_subjects=subjects,
+        correction_media="video",
+        correction_retrieval="native",
+        correction_difficulty="quality",
+        correction_fast="off",
+        correction_extra_style="口语自然，保留口癖",
+        correction_extra_info="彩虹社日常杂谈",
+        cleanup_intermediate=False,
+    )
+    existing_kb = [
+        {"id": "kb-lunlun", "name": "ルンルン", "category": "streamer"},
+        {"id": "kb-niji", "name": "にじさんじ", "category": "topic"},
+    ]
+    payload = build_nonoka_task_payload(req, knowledge_entries=existing_kb)
+    assert payload["correction"] == {
+        "enabled": True,
+        "media": "video",
+        "retrieval": "native",
+        "difficulty": "quality",
+        "fast": "off",
+        "extra_style": "口语自然，保留口癖",
+        "extra_info": "彩虹社日常杂谈",
+    }
+    assert payload["diarization"] == {"level": "acoustics", "max_speakers": 3}
+    assert payload["cleanup_intermediate"] is False
+    assert [s["subject"] for s in payload["knowledge_subjects"]] == ["ルンルン", "にじさんじ", "ふらっふぃい"]
+    assert payload["knowledge_subjects"][0]["id"] == "kb-lunlun"
+    assert payload["knowledge_subjects"][1]["kind"] == "topic"
+
+    # FineSub CLI adapter passes matching flags
+    fs_adapter = FinesubExternalAdapter(FinesubDetector())
+    fs_cmd = fs_adapter.build_command(["finesub"], req, tmp_path / "fs_out")
+    assert "--llm-retrieval" in fs_cmd and fs_cmd[fs_cmd.index("--llm-retrieval") + 1] == "native"
+    assert "--llm-fast" in fs_cmd and fs_cmd[fs_cmd.index("--llm-fast") + 1] == "off"
+    assert "--diarize-max-speakers" in fs_cmd and fs_cmd[fs_cmd.index("--diarize-max-speakers") + 1] == "3"
+    assert "--extra-style" in fs_cmd
+    assert "--extra-info" in fs_cmd
+
+    # 2) Cancel queued + cancel actively running AI task + delete video record & work_dir
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+
+    # Queued video cancel & delete with files
+    wd1 = cfg.videos_dir / "youtube_cancel_q"
+    wd1.mkdir(parents=True, exist_ok=True)
+    (wd1 / "source.mp4").write_bytes(b"cached")
+    rec_q, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="cancel_q",
+        source_url="https://www.youtube.com/watch?v=cancel_q",
+        vtuber_id=None,
+        title_orig="Queued Cancel Test",
+        status=VideoStatus.QUEUED_DOWNLOAD,
+    )
+    repo.update_video(rec_q.id, work_dir=str(wd1))
+    r_cancel_q = client.post(f"/api/videos/{rec_q.id}/cancel")
+    assert r_cancel_q.status_code == 200
+    assert r_cancel_q.json()["was_active"] is False
+    assert repo.get_video(rec_q.id).status == VideoStatus.SKIPPED  # type: ignore[union-attr]
+
+    r_del_q = client.delete(f"/api/videos/{rec_q.id}?delete_files=true")
+    assert r_del_q.status_code == 200
+    assert r_del_q.json() == {"deleted": True, "files_deleted": True}
+    assert not wd1.exists()
+    assert repo.get_video(rec_q.id) is None
+
+    # Active AI task cancel forwards to adapter.cancel_task and preserves nonoka_task_id
+    wd2 = cfg.videos_dir / "youtube_cancel_ai"
+    wd2.mkdir(parents=True, exist_ok=True)
+    (wd2 / "source.mp4").write_bytes(b"active-video")
+    rec_ai, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="cancel_ai",
+        source_url="https://www.youtube.com/watch?v=cancel_ai",
+        vtuber_id=None,
+        title_orig="Active AI Cancel Test",
+        status=VideoStatus.QUEUED_AI,
+    )
+    repo.update_video(rec_ai.id, work_dir=str(wd2))
+
+    started_evt = threading.Event()
+    cancelled_ids: list[str] = []
+
+    class _CancellableFakeNonoka(SubtitleEngineAdapter):
+        def detect(self) -> EngineDetectionResult:
+            return EngineDetectionResult(status=NonokaStatus.READY, message="ok")
+
+        def start_session(self) -> dict[str, Any]:
+            return {}
+
+        def stop_session(self) -> None:
+            return None
+
+        def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
+            started_evt.set()
+            return {"task_id": "task_cancel_01", "state": "running"}
+
+        def cancel_task(self, task_id: str) -> dict[str, Any]:
+            cancelled_ids.append(task_id)
+            return {"task_id": task_id, "state": "cancelled"}
+
+        def get_task_status(self, task_id: str) -> dict[str, Any]:
+            state = "cancelled" if task_id in cancelled_ids else "running"
+            return {"task_id": task_id, "state": state, "stage": "translated-srt", "progress": 0.2}
+
+        def get_task_events(self, task_id: str, after: int = 0) -> dict[str, Any]:
+            return {"events": [], "next_cursor": after}
+
+        def get_document(self, video_id: str) -> dict[str, Any]:
+            return {}
+
+        def save_document(self, video_id: str, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+        def llm_complete(self, *, role: str, messages: list[dict[str, str]], max_tokens: int = 2048, temperature: float | None = None) -> dict[str, Any]:
+            return {"content": "{}"}
+
+    worker = app.state.worker
+    worker._adapter_factory = lambda: _CancellableFakeNonoka()
+    worker._ai_poll_interval_sec = 0.02
+
+    t = threading.Thread(target=worker.run_once, daemon=True)
+    t.start()
+    assert started_evt.wait(timeout=3.0)
+    time.sleep(0.05)
+
+    # Deleting while active must be rejected with 409
+    assert client.delete(f"/api/videos/{rec_ai.id}").status_code == 409
+
+    r_cancel_ai = client.post(f"/api/videos/{rec_ai.id}/cancel")
+    assert r_cancel_ai.status_code == 200
+    assert r_cancel_ai.json()["was_active"] is True
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert "task_cancel_01" in cancelled_ids
+    v_after = repo.get_video(rec_ai.id)
+    assert v_after is not None
+    assert v_after.status == VideoStatus.SKIPPED
+    assert v_after.nonoka_task_id == "task_cancel_01"
+
+
+
 
 
 
