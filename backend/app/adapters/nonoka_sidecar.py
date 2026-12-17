@@ -4,16 +4,238 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import httpx
 
 from ..system.process import hidden_subprocess_kwargs
 from .base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
 from .nonoka_detector import NonokaDetector
+
+_PIPELINE_TARGETS = ("vocal", "aligned", "stable", "raw-srt", "translated-srt", "final-srt")
+_DIARIZE_MIN_INDEX = _PIPELINE_TARGETS.index("stable")
+_DIARIZE_LEVELS = ("off", "acoustics", "judge-text", "judge-audio")
+_KNOWLEDGE_MODES = ("none", "read", "update")
+_KNOWLEDGE_KINDS = ("streamer", "work", "topic")
+_LLM_ROLES = ("lightweight", "general_capable")
+_TRANSCRIPTION_ENGINE_ALIASES = {
+    "gemini-35t": "gemini-transcribe",
+    "gemini_35t": "gemini-transcribe",
+    "gemini_transcribe": "gemini-transcribe",
+    "moss_pro": "moss-pro",
+    "moss_local": "moss-local",
+}
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+def _sanitize_task_title(raw_title: str) -> str:
+    """Sanitize title for Nonoka `source.title` (used by FineSub as `<title>.srt` filename)."""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (raw_title or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned[:80]
+
+
+def _normalize_device(device: str, gpu_tier: str) -> str:
+    tier = (gpu_tier or "").strip().lower()
+    if tier == "cpu":
+        return "cpu"
+    norm = (device or "cuda").strip().lower()
+    if norm in {"cuda", "cpu"}:
+        return norm
+    if norm.startswith("cuda:") and norm.split(":", 1)[1].strip().isdigit():
+        return f"cuda:{norm.split(':', 1)[1].strip()}"
+    return "cuda"
+
+
+def _build_diarization_block(
+    level_raw: str,
+    *,
+    target: str,
+    max_speakers: int | None = None,
+) -> dict[str, Any] | None:
+    """Build Nonoka's `diarization` object (`local_provider.normalize_diarization`)."""
+    level = (level_raw or "off").strip().lower()
+    if level not in _DIARIZE_LEVELS or level == "off":
+        return None
+    if target not in _PIPELINE_TARGETS or _PIPELINE_TARGETS.index(target) < _DIARIZE_MIN_INDEX:
+        return None
+    block: dict[str, Any] = {"level": level}
+    if isinstance(max_speakers, int) and not isinstance(max_speakers, bool) and 1 <= max_speakers <= 32:
+        block["max_speakers"] = max_speakers
+    return block
+
+
+def _build_knowledge_subjects(
+    raw_subjects: Sequence[str | Mapping[str, Any]],
+    *,
+    knowledge: str,
+    existing_entries: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Build Nonoka's `knowledge_subjects` object list (`local_provider._normalize_knowledge_subjects`).
+
+    Under `knowledge="read"`, Nonoka rejects subjects without an existing store `id`; we resolve
+    known names against `POST /v1/knowledge` (`action="list"`) and omit unresolved names so `read`
+    tasks still run using automatic keyword lookup rather than failing validation.
+    """
+    if knowledge == "none" or not raw_subjects:
+        return []
+
+    by_id: dict[str, Mapping[str, Any]] = {}
+    by_name: dict[str, Mapping[str, Any]] = {}
+    for entry in existing_entries or ():
+        eid = str(entry.get("id") or "").strip()
+        ename = str(entry.get("name") or "").strip()
+        if eid:
+            by_id[eid] = entry
+        if ename:
+            by_name[ename.casefold()] = entry
+
+    subjects: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_subjects:
+        if len(subjects) >= 8:
+            break
+        if isinstance(item, Mapping):
+            name = str(item.get("subject") or item.get("name") or "").strip()[:120]
+            if not name:
+                continue
+            kind = str(item.get("kind") or "streamer").strip()
+            if kind not in _KNOWLEDGE_KINDS:
+                kind = "streamer"
+            ident = str(item.get("id") or "").strip()
+            if not ident:
+                matched = by_name.get(name.casefold())
+                if matched:
+                    ident = str(matched.get("id") or "").strip()
+                    if str(matched.get("category") or "") != "streamer" and kind == "streamer":
+                        kind = "topic"
+            if not ident and knowledge != "update":
+                continue
+            obj: dict[str, str] = {"kind": kind, "subject": name}
+            if ident:
+                obj["id"] = ident
+            for extra_key, limit in (("aliases", 300), ("description", 1200)):
+                val = str(item.get(extra_key) or "").strip()
+                if val:
+                    obj[extra_key] = val[:limit]
+        else:
+            name = str(item or "").strip()[:120]
+            if not name:
+                continue
+            matched = by_id.get(name) or by_name.get(name.casefold())
+            if matched:
+                ident = str(matched.get("id") or "").strip()
+                matched_name = str(matched.get("name") or name).strip()[:120]
+                kind = "streamer" if str(matched.get("category") or "") == "streamer" else "topic"
+                obj = {"kind": kind, "subject": matched_name, "id": ident}
+            elif knowledge == "update":
+                obj = {"kind": "streamer", "subject": name}
+            else:
+                continue
+
+        dedup_key = obj.get("id") or f"new:{obj['subject'].casefold()}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        subjects.append(obj)
+    return subjects
+
+
+def build_nonoka_task_payload(
+    req: SubtitleTaskRequest,
+    *,
+    knowledge_entries: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a strict schema-1 `POST /v1/tasks` payload matching Nonoka `validate_request`."""
+    target = req.target if req.target in _PIPELINE_TARGETS else "final-srt"
+    projection = req.projection if req.projection in {"document", "none"} else "document"
+    knowledge = req.knowledge if req.knowledge in _KNOWLEDGE_MODES else "read"
+    corr_media = req.correction_media if req.correction_media in {"text", "audio", "video"} else "audio"
+    corr_diff = (
+        req.correction_difficulty
+        if req.correction_difficulty in {"quality", "intermediate", "efficiency"}
+        else "intermediate"
+    )
+    corr_fast = req.correction_fast if req.correction_fast in {"auto", "off"} else "auto"
+
+    source: dict[str, Any] = {
+        "kind": "local_file",
+        "path": str(req.media_path.resolve()),
+        "video_id": req.video_id,
+    }
+    safe_title = _sanitize_task_title(req.title)
+    if safe_title:
+        source["title"] = safe_title
+    if req.duration_sec and req.duration_sec > 0:
+        source["duration"] = float(req.duration_sec)
+    if req.fingerprint:
+        source["fingerprint"] = str(req.fingerprint).strip()
+
+    payload: dict[str, Any] = {
+        "schema": 1,
+        "provider": "local",
+        "source": source,
+        "target": target,
+        "language": (req.language or "ja").strip() or "ja",
+        "device": _normalize_device(req.device, req.gpu_tier),
+        "gpu_tier": (req.gpu_tier or "auto").strip() or "auto",
+        "separate": bool(req.separate),
+        "projection": projection,
+        "knowledge": knowledge,
+        "correction": {
+            "media": corr_media,
+            "difficulty": corr_diff,
+            "fast": corr_fast,
+        },
+    }
+
+    diarization_block = _build_diarization_block(
+        req.diarization,
+        target=target,
+        max_speakers=req.diarization_max_speakers,
+    )
+    if diarization_block is not None:
+        payload["diarization"] = diarization_block
+
+    subjects = _build_knowledge_subjects(
+        req.knowledge_subjects,
+        knowledge=knowledge,
+        existing_entries=knowledge_entries,
+    )
+    if subjects:
+        payload["knowledge_subjects"] = subjects
+
+    engine_id = (req.transcription_engine or "").strip()
+    if engine_id:
+        engine_id = _TRANSCRIPTION_ENGINE_ALIASES.get(engine_id.lower(), engine_id)
+        payload["transcription"] = {"engine": engine_id}
+    if req.llm_model:
+        payload["llm_model"] = req.llm_model.strip()
+    return payload
+
+
+def build_nonoka_llm_payload(
+    *,
+    role: str,
+    messages: list[dict[str, str]],
+    max_tokens: int = 2048,
+    temperature: float | None = None,
+) -> dict[str, Any]:
+    """Build a strict `POST /v1/llm/complete` payload matching Nonoka `_validate_llm_request`."""
+    safe_role = role if role in _LLM_ROLES else "lightweight"
+    clamped_tokens = max(1, min(32_768, int(max_tokens)))
+    payload: dict[str, Any] = {
+        "role": safe_role,
+        "messages": messages,
+        "max_tokens": clamped_tokens,
+    }
+    if temperature is not None:
+        payload["temperature"] = max(0.0, min(2.0, float(temperature)))
+    return payload
 
 
 class NonokaSidecarError(RuntimeError):
@@ -234,35 +456,20 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
     def update_settings_keys(self, keys: dict[str, Any]) -> dict[str, Any]:
         return self._request("PUT", "/v1/settings/keys", json_body={"keys": keys})
 
+    def list_knowledge_entries(self) -> list[dict[str, Any]]:
+        """Query existing knowledge-base subjects via `POST /v1/knowledge` (`action='list'`)."""
+        try:
+            resp = self._request("POST", "/v1/knowledge", json_body={"action": "list"}, timeout=20.0)
+            entries = resp.get("entries")
+            return list(entries) if isinstance(entries, list) else []
+        except NonokaSidecarError:
+            return []
+
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "schema": 1,
-            "provider": "local",
-            "source": {
-                "kind": "local_file",
-                "path": str(req.media_path.resolve()),
-                "video_id": req.video_id,
-            },
-            "target": req.target,
-            "language": req.language,
-            "device": req.device,
-            "gpu_tier": req.gpu_tier,
-            "separate": req.separate,
-            "diarization": req.diarization,
-            "projection": req.projection,
-            "knowledge": req.knowledge,
-            "correction": {
-                "media": req.correction_media,
-                "difficulty": req.correction_difficulty,
-                "fast": req.correction_fast,
-            },
-        }
-        if req.knowledge_subjects:
-            payload["knowledge_subjects"] = list(req.knowledge_subjects)
-        if req.transcription_engine:
-            payload["transcription"] = {"engine": req.transcription_engine}
-        if req.llm_model:
-            payload["llm_model"] = req.llm_model
+        knowledge_entries: list[dict[str, Any]] | None = None
+        if req.knowledge_subjects and req.knowledge != "none":
+            knowledge_entries = self.list_knowledge_entries()
+        payload = build_nonoka_task_payload(req, knowledge_entries=knowledge_entries)
         return self._request("POST", "/v1/tasks", json_body=payload, timeout=60.0)
 
     def get_task_status(self, task_id: str) -> dict[str, Any]:
@@ -285,11 +492,10 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
         max_tokens: int = 2048,
         temperature: float | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "role": role,
-            "messages": messages,
-            "maxTokens": max_tokens,
-        }
-        if temperature is not None:
-            payload["temperature"] = temperature
+        payload = build_nonoka_llm_payload(
+            role=role,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
         return self._request("POST", "/v1/llm/complete", json_body=payload, timeout=300.0)

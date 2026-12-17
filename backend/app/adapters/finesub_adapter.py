@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -158,6 +159,45 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
     def stop_session(self) -> None:
         return None
 
+    def build_command(self, base_cmd: list[str], req: SubtitleTaskRequest, out_dir: Path) -> list[str]:
+        """Build CLI invocation matching `caca2331/finesub` argument names."""
+        gpu_tier = (req.gpu_tier or "auto").strip().lower() or "auto"
+        device = "cpu" if gpu_tier == "cpu" else ((req.device or "cuda").strip().lower() or "cuda")
+        cmd = [
+            *base_cmd,
+            str(req.media_path.resolve()),
+            "-o",
+            str(out_dir),
+            "--stage",
+            req.target or "final-srt",
+            "--language",
+            req.language or "ja",
+            "--gpu-tier",
+            gpu_tier,
+            "--device",
+            device,
+        ]
+        if not req.separate:
+            cmd.append("--no-separate")
+        diarize = (req.diarization or "off").strip().lower()
+        if diarize in {"off", "acoustics", "judge-text", "judge-audio"}:
+            cmd.extend(["--diarize", diarize])
+        knowledge = (req.knowledge or "none").strip().lower()
+        if knowledge in {"none", "read", "update"}:
+            cmd.extend(["--knowledge", knowledge])
+        if req.correction_media in {"text", "audio", "video"}:
+            cmd.extend(["--llm-media", req.correction_media])
+        if req.correction_difficulty in {"quality", "intermediate", "efficiency"}:
+            cmd.extend(["--llm-difficulty", req.correction_difficulty])
+        if req.llm_model:
+            cmd.extend(["--llm-model", req.llm_model.strip()])
+        if self._extra_args:
+            try:
+                cmd.extend(shlex.split(self._extra_args, posix=False))
+            except ValueError:
+                cmd.extend(self._extra_args.split())
+        return cmd
+
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
         det = self.detect()
         if not det.can_run_ai:
@@ -166,25 +206,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
         task_id = uuid.uuid4().hex
         out_dir = req.media_path.parent / "finesub_out"
         out_dir.mkdir(parents=True, exist_ok=True)
-
-        cmd = [
-            *base_cmd,
-            str(req.media_path.resolve()),
-            "--output-dir",
-            str(out_dir),
-            "--target",
-            req.target,
-            "--language",
-            req.language,
-            "--gpu-tier",
-            req.gpu_tier,
-        ]
-        if not req.separate:
-            cmd.append("--no-separate")
-        if req.llm_model:
-            cmd.extend(["--llm-model", req.llm_model])
-        if self._extra_args:
-            cmd.extend(self._extra_args.split())
+        cmd = self.build_command(base_cmd, req, out_dir)
 
         state: dict[str, Any] = {
             "task_id": task_id,

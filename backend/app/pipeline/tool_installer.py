@@ -152,20 +152,31 @@ def install_tool(
         if tool_id == "biliup":
             if on_progress:
                 on_progress(5.0, "正在查询最新 biliup-rs 发布版本...")
-            rel = client.get("https://api.github.com/repos/biliup/biliup-rs/releases/latest")
-            rel.raise_for_status()
-            assets = rel.json().get("assets") or []
-            picked = next(
-                (
-                    a["browser_download_url"]
-                    for a in assets
-                    if "windows" in str(a.get("name", "")).lower()
-                    and str(a.get("name", "")).lower().endswith(".zip")
-                ),
-                None,
-            )
+            picked = None
+            for api_url in (
+                "https://api.github.com/repos/biliup/biliup-rs/releases/latest",
+                "https://api.github.com/repos/biliup/biliup/releases/latest",
+            ):
+                try:
+                    rel = client.get(api_url)
+                    if rel.status_code >= 400:
+                        continue
+                    assets = rel.json().get("assets") or []
+                    picked = next(
+                        (
+                            a["browser_download_url"]
+                            for a in assets
+                            if "windows" in str(a.get("name", "")).lower()
+                            and str(a.get("name", "")).lower().endswith(".zip")
+                        ),
+                        None,
+                    )
+                    if picked:
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
             if not picked:
-                raise RuntimeError("未在 biliup-rs 最新 Release 中找到 Windows zip 包")
+                raise RuntimeError("未在 biliup 最新 Release 中找到 Windows zip 包")
             zip_file = _stream_download(client, picked, tmp_dir / "biliup.zip", on_progress)
             if on_progress:
                 on_progress(96.0, "正在解压 biliup.exe...")

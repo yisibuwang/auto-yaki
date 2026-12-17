@@ -792,8 +792,33 @@ def create_router(
         return updated.model_dump()
 
     @router.post("/api/videos/{video_row_id}/retry")
-    def retry_video(video_row_id: int, target_status: VideoStatus = VideoStatus.QUEUED_DOWNLOAD) -> dict[str, Any]:
-        updated = repo.update_video(video_row_id, status=target_status, error_msg="")
+    def retry_video(video_row_id: int, target_status: VideoStatus | None = None) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        next_status = target_status
+        if next_status is None:
+            # Smart breakpoint resume: if source media is already downloaded and a later stage failed,
+            # resume from that stage instead of re-downloading long streams.
+            work_dir = _video_work_dir(video)
+            has_source = any(
+                p.is_file() and p.stat().st_size > 0
+                for p in work_dir.glob("source.*")
+                if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
+            ) if work_dir.is_dir() else False
+            runs = repo.list_task_runs(video_row_id)
+            last_failed_stage = next((r.stage for r in runs if r.status == "failed"), "")
+            if has_source and last_failed_stage == "ai":
+                next_status = VideoStatus.QUEUED_AI
+            elif has_source and last_failed_stage == "colorize":
+                next_status = VideoStatus.COLORING_ASS
+            elif has_source and last_failed_stage == "render" and (work_dir / "final.ass").is_file():
+                next_status = VideoStatus.RENDERING
+            elif has_source and last_failed_stage == "post_process":
+                next_status = VideoStatus.POST_PROCESSING
+            else:
+                next_status = VideoStatus.QUEUED_DOWNLOAD
+        updated = repo.update_video(video_row_id, status=next_status, error_msg="")
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")
         return updated.model_dump()

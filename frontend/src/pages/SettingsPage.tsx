@@ -25,7 +25,7 @@ interface Props {
 const DEFAULT_ASR_ENGINES = [
   { id: "finesub", label: "FineSub 本地 Whisper 工程" },
   { id: "moss-local", label: "MOSS Local 本地语音模型（0.9B）" },
-  { id: "gemini-35t", label: "Gemini 3.5 Transcribe（云端 API）" },
+  { id: "gemini-transcribe", label: "Gemini 3.5 Transcribe（云端 API）" },
   { id: "mai2", label: "MAI-Transcribe-2.5（云端 API）" },
   { id: "scribe", label: "ElevenLabs Scribe v3（云端 API）" },
   { id: "moss-pro", label: "MOSS Pro（云端 API）" },

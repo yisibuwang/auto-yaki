@@ -86,30 +86,40 @@ class Notifier:
         apply_httpx_proxy_kwargs(kwargs, self.config.proxy)
 
         with httpx.Client(**kwargs) as client:
-            if self.config.telegram_bot_token and self.config.telegram_chat_id:
-                url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/sendMessage"
+            tg_token = self.config.telegram_bot_token.strip()
+            tg_chat = self.config.telegram_chat_id.strip()
+            if tg_token and tg_chat:
+                url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
                 resp = client.post(
                     url,
                     json={
-                        "chat_id": self.config.telegram_chat_id,
-                        "text": f"{title}\n\n{body}",
+                        "chat_id": tg_chat,
+                        "text": f"{title}\n\n{body}"[:4000],
                         "disable_web_page_preview": False,
                     },
                 )
                 resp.raise_for_status()
+                try:
+                    tg_data = resp.json()
+                    if isinstance(tg_data, dict) and tg_data.get("ok") is False:
+                        raise RuntimeError(f"Telegram 推送失败：{tg_data.get('description') or tg_data}")
+                except ValueError:
+                    pass
                 delivered.append("telegram")
 
-            if self.config.discord_webhook_url:
+            discord_url = self.config.discord_webhook_url.strip()
+            if discord_url:
                 resp = client.post(
-                    self.config.discord_webhook_url,
-                    json={"content": f"**{title}**\n{body}"},
+                    discord_url,
+                    json={"content": f"**{title}**\n{body}"[:1950]},
                 )
                 resp.raise_for_status()
                 delivered.append("discord")
 
-            if self.config.generic_webhook_url:
-                kind, payload = build_webhook_request(self.config.generic_webhook_url, title, body, extra)
-                resp = client.post(self.config.generic_webhook_url, json=payload)
+            webhook_url = self.config.generic_webhook_url.strip()
+            if webhook_url:
+                kind, payload = build_webhook_request(webhook_url, title, body, extra)
+                resp = client.post(webhook_url, json=payload)
                 resp.raise_for_status()
                 _check_webhook_business_error(kind, resp)
                 delivered.append(kind)

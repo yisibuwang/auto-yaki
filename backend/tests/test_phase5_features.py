@@ -1003,6 +1003,140 @@ def test_feishu_dingtalk_wecom_webhook_formats_and_error_check(
     assert "19024" in err.json()["detail"]
 
 
+def test_external_protocol_contracts_nonoka_finesub_progress_and_smart_retry(tmp_path: Path) -> None:
+    import sys
+
+    from app.adapters.base import SubtitleTaskRequest
+    from app.adapters.finesub_adapter import FinesubDetector, FinesubExternalAdapter
+    from app.adapters.nonoka_sidecar import build_nonoka_llm_payload, build_nonoka_task_payload
+    from app.worker.runner import parse_task_progress
+
+    media = tmp_path / "source.mp4"
+    media.write_bytes(b"fake-mp4-data")
+
+    # 1) Nonoka TaskRequest contract: diarization object, knowledge_subjects objects, title sanitization, engine alias
+    req_update = SubtitleTaskRequest(
+        media_path=media,
+        video_id="loc_0123456789ab",
+        title="【朝雑】朝寒い【ルンルン/にじさんじ】",
+        duration_sec=4938.0,
+        fingerprint="a" * 64,
+        target="final-srt",
+        language="ja",
+        device="cuda",
+        gpu_tier="auto",
+        separate=True,
+        diarization="judge-audio",
+        knowledge="update",
+        knowledge_subjects=["ルンルン"],
+        transcription_engine="moss-pro",
+        correction_media="audio",
+        correction_difficulty="intermediate",
+        correction_fast="auto",
+    )
+    payload_update = build_nonoka_task_payload(req_update)
+    assert payload_update["diarization"] == {"level": "judge-audio"}
+    assert payload_update["knowledge_subjects"] == [{"kind": "streamer", "subject": "ルンルン"}]
+    assert "/" not in payload_update["source"]["title"]
+    assert payload_update["source"]["duration"] == 4938.0
+    assert payload_update["transcription"] == {"engine": "moss-pro"}
+
+    # Under knowledge="read": existing subject matched by name gets id; unknown subject is omitted instead of 400
+    req_read = req_update.model_copy(
+        update={
+            "knowledge": "read",
+            "knowledge_subjects": ["ルンルン", "未登记角色"],
+            "diarization": "off",
+            "transcription_engine": "gemini-35t",
+        }
+    )
+    payload_read = build_nonoka_task_payload(
+        req_read,
+        knowledge_entries=[{"id": "subj_001", "name": "ルンルン", "category": "streamer"}],
+    )
+    assert "diarization" not in payload_read
+    assert payload_read["knowledge_subjects"] == [{"kind": "streamer", "subject": "ルンルン", "id": "subj_001"}]
+    assert payload_read["transcription"] == {"engine": "gemini-transcribe"}
+
+    # LLM complete uses snake_case `max_tokens` (matching Nonoka `_validate_llm_request`)
+    llm_payload = build_nonoka_llm_payload(
+        role="lightweight",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=1024,
+        temperature=0.3,
+    )
+    assert llm_payload["max_tokens"] == 1024
+    assert "maxTokens" not in llm_payload
+
+    # Cross-validate directly against real local Nonoka validator when vendor checkout is present
+    vendor_nonoka_src = Path(__file__).resolve().parents[2] / "vendor" / "nonoka-sub-x" / "src"
+    if vendor_nonoka_src.is_dir():
+        sys.path.insert(0, str(vendor_nonoka_src))
+        try:
+            from nonoka_x.local_provider import _validate_llm_request, validate_request  # type: ignore[import-not-found]
+
+            v1 = validate_request(payload_update)
+            assert v1["diarization"]["level"] == "judge-audio"
+            assert v1["knowledge_subjects"][0]["subject"] == "ルンルン"
+
+            v2 = validate_request(payload_read)
+            assert "diarization" not in v2
+            assert v2["knowledge_subjects"][0]["id"] == "subj_001"
+            assert v2["transcription"]["engine"] == "gemini-transcribe"
+
+            v_llm = _validate_llm_request(llm_payload)
+            assert v_llm["max_tokens"] == 1024
+        finally:
+            if str(vendor_nonoka_src) in sys.path:
+                sys.path.remove(str(vendor_nonoka_src))
+
+    # 2) Worker progress parser handles Nonoka dict progress without TypeError
+    pct, msg = parse_task_progress({"completed": 3, "total": 12, "unit": "窗", "message": "LLM 纠错中"}, 0.0)
+    assert pct == pytest.approx(25.0)
+    assert msg == "LLM 纠错中"
+    pct_none_tot, msg2 = parse_task_progress({"completed": 40, "total": None, "unit": "%", "message": "识别中"}, 10.0)
+    assert pct_none_tot == pytest.approx(40.0)
+    assert msg2 == "识别中"
+    pct_scalar, _ = parse_task_progress(0.6, 0.0)
+    assert pct_scalar == pytest.approx(60.0)
+
+    # 3) FineSub CLI uses `--stage` / `-o` / `--diarize` / `--llm-media` / `--llm-difficulty`
+    fs_adapter = FinesubExternalAdapter(FinesubDetector())
+    fs_cmd = fs_adapter.build_command(["finesub"], req_update.model_copy(update={"gpu_tier": "cpu"}), tmp_path / "out")
+    assert "--stage" in fs_cmd and "--target" not in fs_cmd
+    assert "-o" in fs_cmd
+    assert "--diarize" in fs_cmd and fs_cmd[fs_cmd.index("--diarize") + 1] == "judge-audio"
+    assert "--llm-media" in fs_cmd and "--llm-difficulty" in fs_cmd
+    assert fs_cmd[fs_cmd.index("--device") + 1] == "cpu"
+
+    # 4) Smart breakpoint retry resumes at QUEUED_AI when source.mp4 exists and AI stage failed
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+    vid_dir = cfg.videos_dir / "youtube_wTb92r_ASOg"
+    vid_dir.mkdir(parents=True, exist_ok=True)
+    (vid_dir / "source.mp4").write_bytes(b"already-downloaded-video")
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="wTb92r_ASOg",
+        source_url="https://www.youtube.com/watch?v=wTb92r_ASOg",
+        vtuber_id=None,
+        title_orig="【朝雑】【ルンルン/にじさんじ】",
+        status=VideoStatus.FAILED,
+        error_msg="diarization must be an object",
+    )
+    repo.update_video(rec.id, work_dir=str(vid_dir))
+    run = repo.create_task_run(rec.id, "ai")
+    repo.finish_task_run(run.id, status="failed", error_detail="diarization must be an object")
+
+    resumed = client.post(f"/api/videos/{rec.id}/retry")
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "QUEUED_AI"
+    assert resumed.json()["error_msg"] == ""
+
+
+
 
 
 

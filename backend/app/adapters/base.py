@@ -33,15 +33,19 @@ class SubtitleTaskRequest(BaseModel):
 
     media_path: Path
     video_id: str
+    title: str = ""
+    duration_sec: float = 0.0
+    fingerprint: str = ""
     target: str = "final-srt"
     language: str = "ja"
     device: str = "cuda"
     gpu_tier: str = "auto"
     separate: bool = True
     diarization: str = "acoustics"
+    diarization_max_speakers: int | None = None
     projection: str = "document"
     knowledge: str = "read"
-    knowledge_subjects: list[str] = Field(default_factory=list)
+    knowledge_subjects: list[str | dict[str, Any]] = Field(default_factory=list)
     transcription_engine: str | None = None
     llm_model: str = ""
     correction_media: str = "audio"  # text | audio | video

@@ -13,6 +13,7 @@ from ..adapters.base import SubtitleEngineAdapter, SubtitleTaskRequest
 from ..adapters.finesub_adapter import FinesubDetector, FinesubExternalAdapter
 from ..adapters.nonoka_detector import NonokaDetector
 from ..adapters.nonoka_library import (
+    compute_nonoka_fingerprint,
     generate_nonoka_media_id,
     is_valid_nonoka_media_id,
     register_in_nonoka_library,
@@ -35,6 +36,38 @@ from ..pipeline.renderer import RenderConfig, VideoRenderer
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, unpack_embedding
 from ..system.proxy import resolve_effective_proxy
+
+
+def parse_task_progress(prog_raw: Any, prev_pct: float = 0.0) -> tuple[float, str]:
+    """Parse task progress from either Nonoka's dict `{completed, total, unit, message}` or a float."""
+    if prog_raw is None:
+        return prev_pct, ""
+    if isinstance(prog_raw, dict):
+        message = str(prog_raw.get("message") or prog_raw.get("detail") or "").strip()
+        completed = prog_raw.get("completed")
+        total = prog_raw.get("total")
+        unit = str(prog_raw.get("unit") or "").strip()
+        try:
+            comp_f = float(completed) if completed is not None else None
+            tot_f = float(total) if total is not None else None
+        except (TypeError, ValueError):
+            comp_f, tot_f = None, None
+        if comp_f is not None and tot_f is not None and tot_f > 0:
+            pct = max(0.0, min(100.0, (comp_f / tot_f) * 100.0))
+            return pct, message
+        if comp_f is not None and unit == "%":
+            return max(0.0, min(100.0, comp_f)), message
+        return prev_pct, message
+    if isinstance(prog_raw, (int, float)) and not isinstance(prog_raw, bool):
+        val = float(prog_raw)
+        pct = val * 100.0 if 0.0 <= val <= 1.0 else val
+        return max(0.0, min(100.0, pct)), ""
+    try:
+        val = float(prog_raw)
+        pct = val * 100.0 if 0.0 <= val <= 1.0 else val
+        return max(0.0, min(100.0, pct)), ""
+    except (TypeError, ValueError):
+        return prev_pct, ""
 
 
 class EventHub:
@@ -349,9 +382,17 @@ class SerialWorker:
 
         try:
             adapter.start_session()
+            fp = ""
+            try:
+                fp = compute_nonoka_fingerprint(source_mp4)
+            except OSError:
+                fp = ""
             task_req = SubtitleTaskRequest(
                 media_path=source_mp4,
                 video_id=nonoka_vid,
+                title=video.title_orig or video.video_id,
+                duration_sec=float(video.duration_sec or 0),
+                fingerprint=fp,
                 target=str(ai_cfg.get("target") or "final-srt"),
                 language=str(ai_cfg.get("language") or "ja"),
                 device=str(ai_cfg.get("device") or "cuda"),
@@ -370,6 +411,7 @@ class SerialWorker:
             snapshot = adapter.start_task(task_req)
             task_id = str(snapshot.get("task_id") or "")
             cursor = 0
+            last_pct = 0.0
 
             while True:
                 if self._stop_event.is_set():
@@ -377,11 +419,14 @@ class SerialWorker:
                 snap = adapter.get_task_status(task_id)
                 state = str(snap.get("state") or "")
                 stage_name = str(snap.get("stage") or "")
-                prog_raw = snap.get("progress")
-                pct = float(prog_raw) * 100.0 if isinstance(prog_raw, (int, float)) and prog_raw <= 1.0 else float(prog_raw or 0.0)
+                pct, prog_msg = parse_task_progress(snap.get("progress"), last_pct)
+                last_pct = pct
                 self._set_active(video.id, f"ai:{stage_name or state}", pct)
 
                 ev_resp = adapter.get_task_events(task_id, after=cursor)
+                next_cursor = ev_resp.get("next_cursor")
+                if isinstance(next_cursor, int):
+                    cursor = max(cursor, next_cursor)
                 for ev in ev_resp.get("events") or []:
                     cursor = max(cursor, int(ev.get("cursor") or cursor))
                     self.events.publish(
@@ -390,7 +435,13 @@ class SerialWorker:
                     )
                 self.events.publish(
                     "task.progress",
-                    {"video_id": video.id, "stage": "ai", "substage": stage_name, "progress_pct": pct},
+                    {
+                        "video_id": video.id,
+                        "stage": "ai",
+                        "substage": stage_name,
+                        "progress_pct": pct,
+                        "line": prog_msg,
+                    },
                 )
 
                 if state == "completed":

@@ -84,6 +84,22 @@ def average_embeddings(vectors: Sequence[Sequence[float]]) -> list[float]:
     return [v / norm for v in mean] if norm > 1e-12 else mean
 
 
+def _resolve_active_layer_dir(layers_root: Path, layer_name: str) -> Path | None:
+    """Resolve `layers/<layer_name>/<version>` from Nonoka's `current.json` pointer when present."""
+    layer_base = layers_root / layer_name
+    pointer = layer_base / "current.json"
+    if pointer.is_file():
+        try:
+            ver = str(json.loads(pointer.read_text(encoding="utf-8")).get("version") or "").strip()
+            if ver:
+                cand = layer_base / ver
+                if cand.is_dir():
+                    return cand
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    return layer_base if layer_base.is_dir() else None
+
+
 def find_nonoka_wespeaker_runtime(detection: EngineDetectionResult) -> tuple[Path | None, Path | None]:
     """Locate Nonoka's managed ASR Python and WeSpeaker checkpoint without bundling them."""
     if not detection.install_dir:
@@ -93,19 +109,30 @@ def find_nonoka_wespeaker_runtime(detection: EngineDetectionResult) -> tuple[Pat
     if not layers_root.is_dir():
         return None, None
 
-    # Find managed ASR Python (contains torch + torchaudio)
+    def _is_inactive(p: Path) -> bool:
+        return any(part.endswith((".retired", ".unpack")) for part in p.parts)
+
+    # Prefer active `layers/python/<current>` first, then fall back to scanning layers_root
     asr_python: Path | None = None
-    for candidate in sorted(layers_root.glob("**/python.exe"), reverse=True):
-        if "asr" in str(candidate).lower() or "python" in str(candidate).lower():
-            asr_python = candidate
+    py_layer = _resolve_active_layer_dir(layers_root, "python")
+    for search_root in ([py_layer, layers_root] if py_layer is not None else [layers_root]):
+        for candidate in sorted(search_root.glob("**/python.exe"), reverse=True):
+            if not _is_inactive(candidate):
+                asr_python = candidate
+                break
+        if asr_python is not None:
             break
 
-    # Find WeSpeaker ResNet34 checkpoint in speaker-embedding model layer
+    # Prefer active `layers/models/<current>` for WeSpeaker ResNet34 checkpoint
     model_path: Path | None = None
-    for pattern in ("**/speaker-embedding/**/*.bin", "**/speaker-embedding/**/*.pt", "**/wespeaker*.bin", "**/wespeaker*.pt"):
-        found = list(layers_root.glob(pattern))
-        if found:
-            model_path = found[0]
+    models_layer = _resolve_active_layer_dir(layers_root, "models")
+    for search_root in ([models_layer, layers_root] if models_layer is not None else [layers_root]):
+        for pattern in ("**/speaker-embedding/**/*.bin", "**/speaker-embedding/**/*.pt", "**/wespeaker*.bin", "**/wespeaker*.pt"):
+            found = [p for p in search_root.glob(pattern) if not _is_inactive(p)]
+            if found:
+                model_path = found[0]
+                break
+        if model_path is not None:
             break
 
     return asr_python, model_path
