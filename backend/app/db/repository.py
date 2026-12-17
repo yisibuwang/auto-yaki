@@ -200,6 +200,8 @@ class Repository:
             status=VideoStatus(row["status"]),
             work_dir=row["work_dir"],
             nonoka_video_id=row["nonoka_video_id"],
+            nonoka_task_id=row["nonoka_task_id"] if "nonoka_task_id" in row.keys() else "",
+            nonoka_task_sig=row["nonoka_task_sig"] if "nonoka_task_sig" in row.keys() else "",
             bvid=row["bvid"],
             keep_forever=bool(row["keep_forever"]),
             cooldown_until=row["cooldown_until"],
@@ -322,6 +324,8 @@ class Repository:
             "status",
             "work_dir",
             "nonoka_video_id",
+            "nonoka_task_id",
+            "nonoka_task_sig",
             "bvid",
             "keep_forever",
             "cooldown_until",
@@ -361,6 +365,13 @@ class Repository:
             )
             row = conn.execute("SELECT * FROM task_runs WHERE id = ?", (cur.lastrowid,)).fetchone()
         return TaskRunRecord(**dict(row))
+
+    def set_task_run_nonoka_id(self, run_id: int, nonoka_task_id: str) -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE task_runs SET nonoka_task_id = ? WHERE id = ?",
+                (nonoka_task_id, run_id),
+            )
 
     def finish_task_run(
         self,

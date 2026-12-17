@@ -1214,6 +1214,142 @@ def test_shared_nonoka_session_manager_prevents_second_sidecar_spawn_mid_task(
     assert sessions.is_running is False
 
 
+def test_nonoka_task_inheritance_resume_retry_completed_and_fresh_rerun(tmp_path: Path) -> None:
+    from app.adapters.base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
+    from app.db.models import NonokaStatus
+    from app.worker.runner import EventHub, SerialWorker
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+    events = EventHub()
+
+    work_dir = cfg.videos_dir / "youtube_resume123"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "source.mp4").write_bytes(b"fake-video-bytes-for-resume")
+
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="resume123",
+        source_url="https://www.youtube.com/watch?v=resume123",
+        vtuber_id=None,
+        title_orig="Resume Test Video",
+        status=VideoStatus.QUEUED_AI,
+    )
+    repo.update_video(rec.id, work_dir=str(work_dir))
+
+    class _StatefulFakeNonoka(SubtitleEngineAdapter):
+        def __init__(self) -> None:
+            self.starts = 0
+            self.resumes = 0
+            self.retries = 0
+            self.tasks: dict[str, dict[str, Any]] = {}
+            self.next_poll_state: str = "interrupted"
+
+        def detect(self) -> EngineDetectionResult:
+            return EngineDetectionResult(status=NonokaStatus.READY, message="ready")
+
+        def start_session(self) -> dict[str, Any]:
+            return {"provider": "local"}
+
+        def stop_session(self) -> None:
+            return None
+
+        def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
+            self.starts += 1
+            tid = f"task_{self.starts:04d}"
+            self.tasks[tid] = {"task_id": tid, "state": self.next_poll_state, "last_cursor": 3, "stage": "asr"}
+            return {"task_id": tid, "state": "queued"}
+
+        def resume_task(self, task_id: str) -> dict[str, Any]:
+            self.resumes += 1
+            self.tasks[task_id]["state"] = self.next_poll_state
+            return {"task_id": task_id, "state": "queued"}
+
+        def retry_task(self, task_id: str) -> dict[str, Any]:
+            self.retries += 1
+            self.tasks[task_id]["state"] = self.next_poll_state
+            return {"task_id": task_id, "state": "queued"}
+
+        def get_task_status(self, task_id: str) -> dict[str, Any]:
+            return dict(self.tasks[task_id])
+
+        def get_task_events(self, task_id: str, after: int = 0) -> dict[str, Any]:
+            return {"events": [], "next_cursor": after}
+
+        def get_document(self, video_id: str) -> dict[str, Any]:
+            return {
+                "schema": 1,
+                "rev": 0,
+                "video_id": video_id,
+                "subtitles": [{"t0": 0.0, "t1": 2.0, "ja": "テスト", "zh": "测试"}],
+                "tracks": [],
+                "track_meta": {"name": "主说话人", "ja": {"hidden": False, "style": "origin"}, "zh": {"hidden": False, "style": "cn"}},
+                "effects": [],
+                "styles": "",
+            }
+
+        def save_document(self, video_id: str, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+        def llm_complete(self, *, role: str, messages: list[dict[str, str]], max_tokens: int = 2048, temperature: float | None = None) -> dict[str, Any]:
+            return {"content": "{}"}
+
+    fake = _StatefulFakeNonoka()
+    worker = SerialWorker(cfg, repo, events, ai_poll_interval_sec=0.01, adapter_factory=lambda: fake)
+
+    # 1) Initial run gets interrupted -> `nonoka_task_id` & `nonoka_video_id` persisted immediately!
+    fake.next_poll_state = "interrupted"
+    assert worker.run_once() is True
+    v1 = repo.get_video(rec.id)
+    assert v1 is not None
+    assert v1.status == VideoStatus.FAILED
+    assert v1.nonoka_task_id == "task_0001"
+    assert v1.nonoka_video_id.startswith("loc_")
+    assert fake.starts == 1
+
+    # 2) Default retry inherits `task_0001` via `resume_task()` (NOT `start_task()`!), fails once to test retry_task
+    fake.next_poll_state = "failed"
+    r_resume = client.post(f"/api/videos/{rec.id}/retry")
+    assert r_resume.status_code == 200
+    assert r_resume.json()["status"] == "QUEUED_AI"
+    assert r_resume.json()["nonoka_task_id"] == "task_0001"
+    assert worker.run_once() is True
+    assert fake.starts == 1
+    assert fake.resumes == 1
+    assert fake.retries == 0
+
+    # 3) Next retry sees `failed` -> calls `retry_task("task_0001")` and completes!
+    fake.next_poll_state = "completed"
+    assert client.post(f"/api/videos/{rec.id}/retry").status_code == 200
+    assert worker.run_once() is True
+    v3 = repo.get_video(rec.id)
+    assert v3 is not None and v3.status == VideoStatus.COLORING_ASS
+    assert fake.starts == 1
+    assert fake.resumes == 1
+    assert fake.retries == 1
+
+    # 4) If re-queued to QUEUED_AI while `task_0001` is already `completed`, reuses document directly (0 extra calls!)
+    repo.update_video(rec.id, status=VideoStatus.QUEUED_AI)
+    assert worker.run_once() is True
+    assert fake.starts == 1
+    assert fake.resumes == 1
+    assert fake.retries == 1
+
+    # 5) Explicit `fresh=true` clears `nonoka_task_id` and creates a brand new task (`task_0002`)
+    repo.update_video(rec.id, status=VideoStatus.FAILED)
+    r_fresh = client.post(f"/api/videos/{rec.id}/retry?fresh=true")
+    assert r_fresh.status_code == 200
+    assert r_fresh.json()["nonoka_task_id"] == ""
+    assert r_fresh.json()["status"] == "QUEUED_AI"
+    assert worker.run_once() is True
+    v5 = repo.get_video(rec.id)
+    assert v5 is not None and v5.nonoka_task_id == "task_0002"
+    assert fake.starts == 2
+
+
+
 
 
 

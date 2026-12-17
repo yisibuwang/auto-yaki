@@ -188,6 +188,8 @@ class VideoRecord(BaseModel):
     status: VideoStatus = VideoStatus.DISCOVERED
     work_dir: str = ""
     nonoka_video_id: str = ""
+    nonoka_task_id: str = ""
+    nonoka_task_sig: str = ""
     bvid: str = ""
     keep_forever: bool = False
     cooldown_until: str = ""

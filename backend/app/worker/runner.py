@@ -38,6 +38,22 @@ from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_colors, 
 from ..system.proxy import resolve_effective_proxy
 
 
+def compute_ai_task_signature(engine_backend: str, req: SubtitleTaskRequest) -> str:
+    """Stable signature of core AI parameters; detects when user changed engine/settings before retry."""
+    sig_obj = {
+        "backend": engine_backend,
+        "engine": (req.transcription_engine or "finesub").strip().lower(),
+        "target": req.target,
+        "language": req.language,
+        "diarization": req.diarization,
+        "separate": bool(req.separate),
+        "knowledge": req.knowledge,
+        "correction_media": req.correction_media,
+        "correction_difficulty": req.correction_difficulty,
+    }
+    return json.dumps(sig_obj, sort_keys=True, separators=(",", ":"))
+
+
 def parse_task_progress(prog_raw: Any, prev_pct: float = 0.0) -> tuple[float, str]:
     """Parse task progress from either Nonoka's dict `{completed, total, unit, message}` or a float."""
     if prog_raw is None:
@@ -382,6 +398,7 @@ class SerialWorker:
         else:
             nonoka_vid = generate_nonoka_media_id()
 
+        task_id = ""
         try:
             adapter.start_session()
             fp = ""
@@ -410,15 +427,104 @@ class SerialWorker:
                 correction_difficulty=str(ai_cfg.get("correction_difficulty") or "intermediate"),
                 correction_fast=str(ai_cfg.get("correction_fast") or "auto"),
             )
-            snapshot = adapter.start_task(task_req)
-            task_id = str(snapshot.get("task_id") or "")
+
+            engine_backend = self._engine_backend()
+            task_sig = compute_ai_task_signature(engine_backend, task_req)
+            reused_completed_doc: dict[str, Any] | None = None
             cursor = 0
+            resumed_mode = ""
+
+            # Try to inherit a prior Nonoka task in-place (preserving cloud ASR CallCache & LLM checkpoints)
+            prev_task_id = (video.nonoka_task_id or "").strip()
+            if not prev_task_id and engine_backend == "nonoka" and video.nonoka_video_id:
+                try:
+                    listed = adapter.list_tasks(limit=50)
+                    for item in listed.get("tasks") or []:
+                        if str(item.get("media_id") or "") == video.nonoka_video_id:
+                            cand_snap = item.get("snapshot") if isinstance(item.get("snapshot"), dict) else {}
+                            cand_id = str(cand_snap.get("task_id") or "").strip()
+                            if cand_id:
+                                prev_task_id = cand_id
+                                break
+                except Exception:  # noqa: BLE001
+                    prev_task_id = ""
+
+            can_inherit = bool(
+                engine_backend == "nonoka"
+                and prev_task_id
+                and (not video.nonoka_task_sig or video.nonoka_task_sig == task_sig)
+            )
+            if can_inherit:
+                try:
+                    prev_snap = adapter.get_task_status(prev_task_id)
+                    prev_state = str(prev_snap.get("state") or "")
+                    prev_cursor = int(prev_snap.get("last_cursor") or 0)
+                    if prev_state == "completed":
+                        try:
+                            reused_completed_doc = adapter.get_document(nonoka_vid)
+                            task_id = prev_task_id
+                            resumed_mode = "completed"
+                        except Exception:  # noqa: BLE001
+                            reused_completed_doc = None
+                    elif prev_state == "interrupted":
+                        snap_res = adapter.resume_task(prev_task_id)
+                        task_id = str(snap_res.get("task_id") or prev_task_id)
+                        cursor = prev_cursor
+                        resumed_mode = "resume"
+                    elif prev_state in {"failed", "cancelled"}:
+                        snap_res = adapter.retry_task(prev_task_id)
+                        task_id = str(snap_res.get("task_id") or prev_task_id)
+                        cursor = prev_cursor
+                        resumed_mode = "retry"
+                    elif prev_state in {"queued", "running"}:
+                        task_id = prev_task_id
+                        cursor = prev_cursor
+                        resumed_mode = "attach"
+                except (NotImplementedError, Exception):  # noqa: BLE001 - safe fallback to fresh task
+                    task_id = ""
+                    cursor = 0
+                    resumed_mode = ""
+
+            if not task_id:
+                snapshot = adapter.start_task(task_req)
+                task_id = str(snapshot.get("task_id") or "")
+                cursor = 0
+
+            # Persist `nonoka_video_id` & `nonoka_task_id` immediately so any future crash/retry inherits cache!
+            self.repo.update_video(
+                video.id,
+                nonoka_video_id=nonoka_vid,
+                nonoka_task_id=task_id,
+                nonoka_task_sig=task_sig,
+            )
+            if task_id:
+                self.repo.set_task_run_nonoka_id(run.id, task_id)
+
+            if resumed_mode:
+                mode_labels = {
+                    "resume": "检测到上次中断的 Nonoka 任务，已原地断点续跑（继承云端转写与翻译缓存）",
+                    "retry": "检测到上次失败的 Nonoka 任务，已原地断点重试（继承云端转写与翻译缓存）",
+                    "attach": "已重新接管运行中的 Nonoka 任务",
+                    "completed": "检测到上次 Nonoka 任务已完成，直接复用已生成字幕（跳过重复转写）",
+                }
+                self.events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "ai",
+                        "event": {
+                            "type": "log",
+                            "payload": {"message": f"{mode_labels.get(resumed_mode, resumed_mode)}（task_id={task_id[:8]}）"},
+                        },
+                    },
+                )
+
             last_pct = 0.0
             last_prog_sig: tuple[str, float, str] | None = None
             last_prog_emit = 0.0
             last_event_msg = ""
 
-            while True:
+            while reused_completed_doc is None:
                 if self._stop_event.is_set():
                     raise RuntimeError("Worker stopped while AI task was running")
                 snap = adapter.get_task_status(task_id)
@@ -466,7 +572,7 @@ class SerialWorker:
                 time.sleep(self._ai_poll_interval_sec)
 
             # Fetch projected document & cache locally so subsequent stages work even if Nonoka closes.
-            doc = adapter.get_document(nonoka_vid)
+            doc = reused_completed_doc if reused_completed_doc is not None else adapter.get_document(nonoka_vid)
             (work_dir / "nonoka_document.json").write_text(
                 json.dumps(doc, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -474,6 +580,8 @@ class SerialWorker:
             self.repo.update_video(
                 video.id,
                 nonoka_video_id=nonoka_vid,
+                nonoka_task_id=task_id,
+                nonoka_task_sig=task_sig,
                 status=VideoStatus.COLORING_ASS,
                 error_msg="",
             )
@@ -482,7 +590,13 @@ class SerialWorker:
             return True
         except Exception as exc:  # noqa: BLE001
             self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=str(exc))
-            self.repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
+            self.repo.finish_task_run(
+                run.id,
+                status="failed",
+                progress_pct=0.0,
+                nonoka_task_id=task_id or None,
+                error_detail=str(exc),
+            )
             self.events.publish("task.failed", {"video_id": video.id, "stage": "ai", "error": str(exc)})
             return True
         finally:

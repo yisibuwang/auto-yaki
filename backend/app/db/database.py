@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS videos (
     status TEXT NOT NULL DEFAULT 'DISCOVERED',
     work_dir TEXT NOT NULL DEFAULT '',
     nonoka_video_id TEXT NOT NULL DEFAULT '',
+    nonoka_task_id TEXT NOT NULL DEFAULT '',
+    nonoka_task_sig TEXT NOT NULL DEFAULT '',
     bvid TEXT NOT NULL DEFAULT '',
     keep_forever INTEGER NOT NULL DEFAULT 0,
     cooldown_until TEXT NOT NULL DEFAULT '',
@@ -150,6 +152,11 @@ class Database:
                 conn.execute(
                     "ALTER TABLE publish_templates ADD COLUMN title_template TEXT NOT NULL DEFAULT '{prefix}{vtuber_name}｜{title_zh}'"
                 )
+            vid_cols = {row["name"] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
+            if "nonoka_task_id" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN nonoka_task_id TEXT NOT NULL DEFAULT ''")
+            if "nonoka_task_sig" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN nonoka_task_sig TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

@@ -72,6 +72,18 @@ class SubtitleEngineAdapter(ABC):
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
         """Submit an asynchronous transcription/translation task."""
 
+    def resume_task(self, task_id: str) -> dict[str, Any]:
+        """Resume an interrupted task in-place reusing cached cloud ASR & LLM checkpoints."""
+        raise NotImplementedError("This subtitle engine adapter does not support task resume")
+
+    def retry_task(self, task_id: str) -> dict[str, Any]:
+        """Retry a failed or cancelled task in-place reusing cached cloud ASR & LLM checkpoints."""
+        raise NotImplementedError("This subtitle engine adapter does not support task retry")
+
+    def list_tasks(self, limit: int = 100) -> dict[str, Any]:
+        """List recent tasks managed by the external engine."""
+        return {"tasks": []}
+
     @abstractmethod
     def get_task_status(self, task_id: str) -> dict[str, Any]:
         """Fetch current task status snapshot."""

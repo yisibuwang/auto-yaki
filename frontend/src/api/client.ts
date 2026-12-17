@@ -73,10 +73,15 @@ export const api = {
   getReviewBundle: (id: number) => req<ReviewBundle>(`/api/videos/${id}/review`),
   patchVideo: (id: number, patch: { title_zh?: string; desc_zh?: string; keep_forever?: boolean }) =>
     req<VideoRecord>(`/api/videos/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-  retryVideo: (id: number, targetStatus: VideoStatus = "QUEUED_DOWNLOAD") =>
-    req<VideoRecord>(`/api/videos/${id}/retry?target_status=${encodeURIComponent(targetStatus)}`, {
+  retryVideo: (id: number, targetStatus?: VideoStatus, fresh?: boolean) => {
+    const params = new URLSearchParams();
+    if (targetStatus) params.set("target_status", targetStatus);
+    if (fresh) params.set("fresh", "true");
+    const qs = params.toString();
+    return req<VideoRecord>(`/api/videos/${id}/retry${qs ? `?${qs}` : ""}`, {
       method: "POST",
-    }),
+    });
+  },
   recolorVideo: (id: number) => req<VideoRecord>(`/api/videos/${id}/recolor`, { method: "POST" }),
   uploadVideo: (
     id: number,

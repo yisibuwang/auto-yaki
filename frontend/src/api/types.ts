@@ -291,6 +291,8 @@ export interface VideoRecord {
   status: VideoStatus;
   work_dir: string;
   nonoka_video_id: string;
+  nonoka_task_id?: string;
+  nonoka_task_sig?: string;
   bvid: string;
   keep_forever: boolean;
   cooldown_until: string;

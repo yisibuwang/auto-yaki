@@ -792,7 +792,11 @@ def create_router(
         return updated.model_dump()
 
     @router.post("/api/videos/{video_row_id}/retry")
-    def retry_video(video_row_id: int, target_status: VideoStatus | None = None) -> dict[str, Any]:
+    def retry_video(
+        video_row_id: int,
+        target_status: VideoStatus | None = None,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
@@ -808,7 +812,7 @@ def create_router(
             ) if work_dir.is_dir() else False
             runs = repo.list_task_runs(video_row_id)
             last_failed_stage = next((r.stage for r in runs if r.status == "failed"), "")
-            if has_source and last_failed_stage == "ai":
+            if has_source and (fresh or last_failed_stage == "ai"):
                 next_status = VideoStatus.QUEUED_AI
             elif has_source and last_failed_stage == "colorize":
                 next_status = VideoStatus.COLORING_ASS
@@ -818,7 +822,11 @@ def create_router(
                 next_status = VideoStatus.POST_PROCESSING
             else:
                 next_status = VideoStatus.QUEUED_DOWNLOAD
-        updated = repo.update_video(video_row_id, status=next_status, error_msg="")
+        patch: dict[str, Any] = {"status": next_status, "error_msg": ""}
+        if fresh:
+            patch["nonoka_task_id"] = ""
+            patch["nonoka_task_sig"] = ""
+        updated = repo.update_video(video_row_id, **patch)
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")
         return updated.model_dump()

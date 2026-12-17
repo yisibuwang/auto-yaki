@@ -476,6 +476,17 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
     def get_task_status(self, task_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/tasks/{task_id}")
 
+    def list_tasks(self, limit: int = 100) -> dict[str, Any]:
+        return self._request("GET", "/v1/tasks", params={"limit": max(1, min(500, int(limit)))})
+
+    def resume_task(self, task_id: str) -> dict[str, Any]:
+        """Resume an `interrupted` Nonoka task in-place, preserving CallCache & LLM checkpoints."""
+        return self._request("POST", f"/v1/tasks/{task_id}/resume", timeout=60.0)
+
+    def retry_task(self, task_id: str) -> dict[str, Any]:
+        """Retry a `failed`/`cancelled` Nonoka task in-place, preserving CallCache & LLM checkpoints."""
+        return self._request("POST", f"/v1/tasks/{task_id}/retry", timeout=60.0)
+
     def get_task_events(self, task_id: str, after: int = 0) -> dict[str, Any]:
         return self._request("GET", f"/v1/tasks/{task_id}/events", params={"after": after})
 
@@ -675,6 +686,15 @@ class ManagedNonokaAdapter(SubtitleEngineAdapter):
 
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
         return self._require().start_task(req)
+
+    def resume_task(self, task_id: str) -> dict[str, Any]:
+        return self._require().resume_task(task_id)
+
+    def retry_task(self, task_id: str) -> dict[str, Any]:
+        return self._require().retry_task(task_id)
+
+    def list_tasks(self, limit: int = 100) -> dict[str, Any]:
+        return self._require().list_tasks(limit=limit)
 
     def get_task_status(self, task_id: str) -> dict[str, Any]:
         return self._require().get_task_status(task_id)

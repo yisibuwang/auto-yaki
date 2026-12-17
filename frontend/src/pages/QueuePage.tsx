@@ -102,10 +102,14 @@ export const QueuePage: React.FC<Props> = ({
     ? videos.filter((v) => currentFilter.statuses!.includes(v.status))
     : videos;
 
-  const handleRetry = async (v: VideoRecord, target: VideoStatus) => {
+  const handleRetry = async (v: VideoRecord, fresh = false) => {
     try {
-      await api.retryVideo(v.id, target);
-      onToast(`已重新入队：${v.video_id}`);
+      await api.retryVideo(v.id, undefined, fresh);
+      onToast(
+        fresh
+          ? `已清除旧任务缓存并全新重跑：${v.video_id}`
+          : `已断点续跑（保留已下载原片与 Nonoka 缓存）：${v.video_id}`
+      );
       await onRefresh();
     } catch (err) {
       onToast(`重试失败：${err instanceof Error ? err.message : String(err)}`);
@@ -357,12 +361,24 @@ export const QueuePage: React.FC<Props> = ({
                           </button>
                         )}
                         {v.status === "FAILED" && (
-                          <button
-                            className="md-btn outlined sm"
-                            onClick={() => handleRetry(v, v.work_dir ? "QUEUED_AI" : "QUEUED_DOWNLOAD")}
-                          >
-                            重试
-                          </button>
+                          <>
+                            <button
+                              className="md-btn outlined sm"
+                              onClick={() => handleRetry(v, false)}
+                              title="原地断点续跑：保留已下载原片与 Nonoka 云端转写/翻译缓存，避免重复扣费"
+                            >
+                              {v.nonoka_task_id ? "续跑重试" : "重试"}
+                            </button>
+                            {v.nonoka_task_id && (
+                              <button
+                                className="md-btn text sm"
+                                onClick={() => handleRetry(v, true)}
+                                title="忽略上次任务缓存，新建 Nonoka 任务从头重跑"
+                              >
+                                全新重跑
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </td>
