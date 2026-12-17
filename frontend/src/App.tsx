@@ -11,6 +11,7 @@ import { QueuePage } from "./pages/QueuePage";
 import { ReviewPage } from "./pages/ReviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StoragePage } from "./pages/StoragePage";
+import { SubtitleRenderPage } from "./pages/SubtitleRenderPage";
 import { VtubersPage } from "./pages/VtubersPage";
 
 type TabId =
@@ -18,6 +19,7 @@ type TabId =
   | "vtubers"
   | "queue"
   | "review"
+  | "subtitle"
   | "bilibili"
   | "storage"
   | "environment"
@@ -29,6 +31,7 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: IconName }> = [
   { id: "vtubers", label: "VTB 档案", icon: "groups" },
   { id: "queue", label: "任务队列", icon: "queue" },
   { id: "review", label: "审片台", icon: "review" },
+  { id: "subtitle", label: "字幕压制", icon: "subtitles" },
   { id: "bilibili", label: "B 站投稿", icon: "tv" },
   { id: "storage", label: "存储清理", icon: "storage" },
   { id: "environment", label: "环境配置", icon: "build" },
@@ -118,10 +121,44 @@ export const App: React.FC = () => {
     const timer = window.setInterval(refreshAll, 8000);
     const disconnect = connectEventStream((ev) => {
       setEvents((prev) => [...prev.slice(-120), ev]);
+      if (ev.type === "task.progress") {
+        const p = ev.payload || {};
+        const vid = typeof p.video_id === "number" ? p.video_id : null;
+        const stage = String(p.stage || "");
+        const substage = String(p.substage || "");
+        const pct = typeof p.progress_pct === "number" ? p.progress_pct : undefined;
+        const line = String(p.line || "");
+        setSystem((prev) => {
+          if (!prev) return prev;
+          const nextWorker = { ...prev.worker };
+          if (stage === "upload" && vid != null) {
+            nextWorker.active_upload = {
+              video_id: vid,
+              progress_pct: pct ?? prev.worker.active_upload?.progress_pct ?? 0,
+              line: line || prev.worker.active_upload?.line || "",
+              file_size_bytes: prev.worker.active_upload?.file_size_bytes || 0,
+              started_at: prev.worker.active_upload?.started_at || "",
+            };
+          }
+          if (stage === "upload" || !prev.worker.active_video_id || prev.worker.active_video_id === vid) {
+            nextWorker.active_video_id = vid ?? prev.worker.active_video_id;
+            nextWorker.active_stage = substage ? `${stage}:${substage}` : stage || prev.worker.active_stage;
+            if (pct !== undefined) nextWorker.active_progress = pct;
+            if (line) nextWorker.active_line = line;
+          }
+          return { ...prev, worker: nextWorker };
+        });
+      }
       if (
-        ["task.started", "task.completed", "task.failed", "worker.state", "monitor.polled", "storage.cleaned"].includes(
-          ev.type
-        )
+        [
+          "task.started",
+          "task.completed",
+          "task.failed",
+          "task.cancelled",
+          "worker.state",
+          "monitor.polled",
+          "storage.cleaned",
+        ].includes(ev.type)
       ) {
         refreshAll();
       }
@@ -360,6 +397,10 @@ export const App: React.FC = () => {
               />
             )}
 
+            {tab === "subtitle" && (
+              <SubtitleRenderPage videos={videos} onRefreshSystem={refreshAll} onToast={showToast} />
+            )}
+
             {tab === "bilibili" && (
               <BilibiliPage
                 system={system}
@@ -387,6 +428,7 @@ export const App: React.FC = () => {
                 system={system}
                 onRefreshSystem={refreshAll}
                 onGoEnvironment={() => setTab("environment")}
+                onGoSubtitle={() => setTab("subtitle")}
                 onToast={showToast}
               />
             )}

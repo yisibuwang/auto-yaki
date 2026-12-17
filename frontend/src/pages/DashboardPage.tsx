@@ -10,7 +10,9 @@ interface Props {
   events: LiveEvent[];
   onOpenReview: (videoId: number) => void;
   onAddVideoUrl: () => void;
-  onNavigate: (tab: "vtubers" | "queue" | "review" | "bilibili" | "storage" | "environment" | "settings") => void;
+  onNavigate: (
+    tab: "vtubers" | "queue" | "review" | "subtitle" | "bilibili" | "storage" | "environment" | "settings"
+  ) => void;
   onTogglePause: () => void;
 }
 
@@ -30,7 +32,16 @@ export const DashboardPage: React.FC<Props> = ({
     { key: "colorize", label: "3. 应援色分轨" },
     { key: "render", label: "4. FFmpeg 硬压" },
     { key: "post_process", label: "5. 文案与封面" },
+    { key: "upload", label: "6. B 站投稿" },
   ];
+  const STAGE_NAMES: Record<string, string> = {
+    download: "下载原片",
+    ai: "AI 听译与分轨",
+    colorize: "应援色分轨与样式",
+    render: "FFmpeg 硬字幕压制",
+    post_process: "标题简介与封面处理",
+    upload: "B 站投稿上传",
+  };
   const pendingReview = videos.filter((v) => v.status === "PENDING_REVIEW");
   const processing = videos.filter((v) =>
     [
@@ -53,10 +64,25 @@ export const DashboardPage: React.FC<Props> = ({
       ? videos.find((v) => v.id === system.worker.active_video_id)
       : processing[0];
 
-  const hasActiveTask = Boolean(activeVideo || processing.length > 0);
+  const hasActiveTask = Boolean(activeVideo || processing.length > 0 || system?.worker.active_upload);
   const hasPendingReview = pendingReview.length > 0;
   const hasLiveEvents = events.length > 0;
-  const activeStageKey = (system?.worker.active_stage || "").split(":")[0];
+  const rawActiveStage =
+    system?.worker.active_stage ||
+    (activeVideo?.status === "UPLOADING" || system?.worker.active_upload ? "upload" : "");
+  const activeStageKey = rawActiveStage.split(":")[0];
+  const activeSubStage = rawActiveStage.includes(":") ? rawActiveStage.split(":").slice(1).join(":") : "";
+  const activeProgressPct =
+    activeStageKey === "upload" && system?.worker.active_upload
+      ? system.worker.active_upload.progress_pct
+      : system?.worker.active_progress || 0;
+  const activeDetailLine =
+    activeStageKey === "upload" && system?.worker.active_upload?.line
+      ? system.worker.active_upload.line
+      : system?.worker.active_line || "";
+  const stageDisplayLabel = activeStageKey
+    ? `${STAGE_NAMES[activeStageKey] || activeStageKey}${activeSubStage ? ` (${activeSubStage})` : ""}`
+    : "准备中";
 
   return (
     <div className="md-page-inner">
@@ -227,14 +253,21 @@ export const DashboardPage: React.FC<Props> = ({
             <div
               className="md-progress-bar"
               style={{
-                width: `${Math.min(100, Math.max(4, system?.worker.active_progress || 0))}%`,
+                width: `${Math.min(100, Math.max(4, activeProgressPct))}%`,
               }}
             />
           </div>
-          <div className="md-row-between" style={{ marginTop: 8 }}>
-            <span className="md-card-subtitle">阶段：{system?.worker.active_stage || "准备中"}</span>
-            <span className="md-card-subtitle tabular-nums">
-              {(system?.worker.active_progress || 0).toFixed(1)}%
+          <div className="md-row-between" style={{ marginTop: 8, gap: 12 }}>
+            <span
+              className="md-card-subtitle"
+              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              title={activeDetailLine || stageDisplayLabel}
+            >
+              阶段：{stageDisplayLabel}
+              {activeDetailLine ? ` · ${activeDetailLine}` : ""}
+            </span>
+            <span className="md-card-subtitle tabular-nums" style={{ flexShrink: 0 }}>
+              {activeProgressPct.toFixed(1)}%
             </span>
           </div>
         </div>

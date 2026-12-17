@@ -49,13 +49,18 @@ export const DEFAULT_JA_LANE: SubtitleLaneStyle = {
 
 export function normalizeSubtitleStyle(raw: Record<string, unknown> | undefined): SubtitleStyleConfig {
   if (!raw || typeof raw !== "object") {
-    return { zh: { ...DEFAULT_ZH_LANE }, ja: { ...DEFAULT_JA_LANE } };
+    return { zh: { ...DEFAULT_ZH_LANE }, ja: { ...DEFAULT_JA_LANE }, active_preset_id: null };
   }
+  const activePresetId =
+    typeof raw.active_preset_id === "number" && Number.isFinite(raw.active_preset_id)
+      ? raw.active_preset_id
+      : null;
   const hasGranular = Boolean(raw.zh && typeof raw.zh === "object");
   if (hasGranular) {
     return {
       zh: { ...DEFAULT_ZH_LANE, ...(raw.zh as Partial<SubtitleLaneStyle>) },
       ja: { ...DEFAULT_JA_LANE, ...(raw.ja as Partial<SubtitleLaneStyle>) },
+      active_preset_id: activePresetId,
     };
   }
   // Upgrade legacy flat subtitle_style object smoothly
@@ -73,12 +78,14 @@ export function normalizeSubtitleStyle(raw: Record<string, unknown> | undefined)
       text_color_mode: useOshiText ? "oshi" : "fixed",
       outline_color_mode: useOshiText ? "fixed" : "oshi",
     },
+    active_preset_id: activePresetId,
   };
 }
 
 interface Props {
   value: SubtitleStyleConfig;
   onChange: (next: SubtitleStyleConfig) => void;
+  onCommitStyle?: (next: SubtitleStyleConfig) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -186,24 +193,30 @@ function buildPreviewStyle(lane: SubtitleLaneStyle, oshiHex: string, scale: numb
   };
 }
 
-export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast }) => {
+export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommitStyle, onToast }) => {
   const [activeLane, setActiveLane] = useState<"zh" | "ja">("zh");
   const [fonts, setFonts] = useState<string[]>([]);
   const [presets, setPresets] = useState<SubtitlePreset[]>([]);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>("");
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(
+    value.active_preset_id ? String(value.active_preset_id) : ""
+  );
   const [savingPreset, setSavingPreset] = useState(false);
   const [previewOshi, setPreviewOshi] = useState(PREVIEW_OSHI_COLORS[0].hex);
 
-  const loadPresets = async () => {
+  const loadPresets = async (preferredId?: number | null): Promise<SubtitlePreset[]> => {
     try {
       const list = await api.listSubtitlePresets();
       setPresets(list);
-      if (!selectedPresetId && list.length > 0) {
+      const targetId = preferredId ?? value.active_preset_id ?? (selectedPresetId ? Number(selectedPresetId) : null);
+      if (targetId && list.some((p) => p.id === targetId)) {
+        setSelectedPresetId(String(targetId));
+      } else if (list.length > 0) {
         const def = list.find((p) => p.is_default) || list[0];
         setSelectedPresetId(String(def.id));
       }
+      return list;
     } catch {
-      // ignore
+      return [];
     }
   };
 
@@ -212,8 +225,15 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
       .getSystemFonts()
       .then(setFonts)
       .catch(() => {});
-    loadPresets();
+    loadPresets(value.active_preset_id);
   }, []);
+
+  // Sync dropdown selection when persisted `active_preset_id` arrives from async `api.getSettings()`
+  useEffect(() => {
+    if (value.active_preset_id && presets.some((p) => p.id === value.active_preset_id)) {
+      setSelectedPresetId(String(value.active_preset_id));
+    }
+  }, [value.active_preset_id, presets]);
 
   const lane = value[activeLane];
   const { h, v } = splitAlignment(lane.alignment);
@@ -225,11 +245,23 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
     });
   };
 
-  const handleSelectPreset = (rawId: string) => {
+  const handleSelectPreset = async (rawId: string) => {
     setSelectedPresetId(rawId);
     const found = presets.find((p) => String(p.id) === rawId);
-    if (found) {
-      onChange(normalizeSubtitleStyle(found.style as unknown as Record<string, unknown>));
+    if (!found) return;
+    const loaded: SubtitleStyleConfig = {
+      ...normalizeSubtitleStyle(found.style as unknown as Record<string, unknown>),
+      active_preset_id: found.id,
+    };
+    onChange(loaded);
+    if (onCommitStyle) {
+      try {
+        await onCommitStyle(loaded);
+        onToast(`已载入并启用字幕样式模板：${found.name}`);
+      } catch (err) {
+        onToast(`启用模板失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
       onToast(`已载入字幕样式模板：${found.name}`);
     }
   };
@@ -239,10 +271,20 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
     if (!id) return;
     setSavingPreset(true);
     try {
-      await api.updateSubtitlePreset(id, { style: value });
-      await loadPresets();
-      const found = presets.find((p) => p.id === id);
-      onToast(`已覆盖保存样式模板：${found?.name || id}`);
+      const styleToPersist: SubtitleStyleConfig = {
+        zh: value.zh,
+        ja: value.ja,
+        show_source_lane: value.ja.visible,
+        active_preset_id: id,
+      };
+      const updated = await api.updateSubtitlePreset(id, { style: styleToPersist });
+      const freshList = await loadPresets(id);
+      onChange(styleToPersist);
+      if (onCommitStyle) {
+        await onCommitStyle(styleToPersist);
+      }
+      const found = freshList.find((p) => p.id === id) || updated;
+      onToast(`已覆盖保存并立即应用样式模板：${found?.name || id}`);
     } catch (err) {
       onToast(`保存模板失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -255,10 +297,23 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
     if (!name || !name.trim()) return;
     setSavingPreset(true);
     try {
-      const created = await api.createSubtitlePreset({ name: name.trim(), style: value });
-      await loadPresets();
+      const created = await api.createSubtitlePreset({
+        name: name.trim(),
+        style: { zh: value.zh, ja: value.ja, show_source_lane: value.ja.visible },
+      });
+      const styleToPersist: SubtitleStyleConfig = {
+        zh: value.zh,
+        ja: value.ja,
+        show_source_lane: value.ja.visible,
+        active_preset_id: created.id,
+      };
+      await loadPresets(created.id);
       setSelectedPresetId(String(created.id));
-      onToast(`已另存为样式模板：${created.name}`);
+      onChange(styleToPersist);
+      if (onCommitStyle) {
+        await onCommitStyle(styleToPersist);
+      }
+      onToast(`已另存并应用样式模板：${created.name}`);
     } catch (err) {
       onToast(`另存模板失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -277,7 +332,16 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
     if (!window.confirm(`确定删除字幕样式模板「${found?.name || id}」吗？`)) return;
     await api.deleteSubtitlePreset(id);
     setSelectedPresetId("");
-    await loadPresets();
+    const remaining = await loadPresets(null);
+    if (remaining.length > 0 && onCommitStyle) {
+      const fallback = remaining.find((p) => p.is_default) || remaining[0];
+      const nextStyle: SubtitleStyleConfig = {
+        ...normalizeSubtitleStyle(fallback.style as unknown as Record<string, unknown>),
+        active_preset_id: fallback.id,
+      };
+      onChange(nextStyle);
+      await onCommitStyle(nextStyle);
+    }
     onToast("已删除字幕样式模板");
   };
 

@@ -54,8 +54,9 @@ from ..pipeline.monitor import (
     resolve_youtube_channel,
 )
 from ..pipeline.notifier import NotificationConfig, Notifier
+from ..pipeline.renderer import estimate_output_size
 from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
-from ..pipeline.uploader import BiliupUploader, UploadRequest
+from ..pipeline.uploader import BiliupUploader, UploadCancelledError, UploadRequest
 from ..pipeline.voiceprint import (
     extract_embedding_via_nonoka,
     extract_wav_clip,
@@ -93,6 +94,23 @@ class ManualUploadPayload(BaseModel):
     tid: int | None = None
     tags: list[str] | None = None
     dry_run: bool = False
+    force_reupload: bool = False
+    line: str = ""
+
+
+class RenderEstimatePayload(BaseModel):
+    duration_sec: float = 1800.0
+    video_row_id: int | None = None
+    source_height: int = 1080
+    scale_height: int = 0
+    fps: float = 30.0
+    crf: int = 21
+    prefer_nvenc: bool = True
+    preset: str = "medium"
+    audio_bitrate: str = "192k"
+    max_bitrate_kbps: int = 0
+    complexity: str = "medium"
+    source_size_bytes: int = 0
 
 
 class ResolveChannelPayload(BaseModel):
@@ -298,6 +316,16 @@ def create_router(
             raise HTTPException(status_code=409, detail="字幕样式模板名称已存在") from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="字幕样式模板不存在")
+        # Keep active `subtitle_style` setting synchronized when updating the active/default preset
+        if payload.style is not None:
+            cur_style = repo.get_setting("subtitle_style", {}) or {}
+            active_pid = cur_style.get("active_preset_id") if isinstance(cur_style, dict) else None
+            if active_pid is None or active_pid == preset_id or updated.is_default:
+                synced = dict(updated.style)
+                synced["active_preset_id"] = preset_id
+                if isinstance(synced.get("ja"), dict) and "visible" in synced["ja"]:
+                    synced["show_source_lane"] = bool(synced["ja"]["visible"])
+                repo.set_setting("subtitle_style", synced)
         return updated.model_dump()
 
     @router.delete("/api/subtitle-presets/{preset_id}")
@@ -877,7 +905,7 @@ def create_router(
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
         snap = worker.snapshot()
-        if snap.get("active_video_id") == video_row_id:
+        if snap.get("active_video_id") == video_row_id or worker.is_uploading(video_row_id):
             raise HTTPException(status_code=409, detail="该任务正在执行中，请先点击「取消」等待停止后再删除。")
         files_deleted = False
         if delete_files:
@@ -895,11 +923,50 @@ def create_router(
             raise HTTPException(status_code=404, detail="Video not found")
         return {"deleted": True, "files_deleted": files_deleted}
 
+    @router.post("/api/render/estimate")
+    def estimate_render_size(payload: RenderEstimatePayload) -> dict[str, Any]:
+        """Estimate hard-subtitled MP4 output size from encoding parameters (and optional video row)."""
+        duration_sec = payload.duration_sec
+        source_size_bytes = payload.source_size_bytes
+        if payload.video_row_id is not None:
+            video = repo.get_video(payload.video_row_id)
+            if video is None:
+                raise HTTPException(status_code=404, detail="Video not found")
+            if video.duration_sec and video.duration_sec > 0:
+                duration_sec = float(video.duration_sec)
+            work_dir = _video_work_dir(video)
+            src = work_dir / "source.mp4"
+            if src.is_file():
+                try:
+                    source_size_bytes = src.stat().st_size
+                except OSError:
+                    pass
+        return estimate_output_size(
+            duration_sec=duration_sec,
+            source_height=payload.source_height,
+            scale_height=payload.scale_height,
+            fps=payload.fps,
+            crf=payload.crf,
+            prefer_nvenc=payload.prefer_nvenc,
+            preset=payload.preset,
+            audio_bitrate=payload.audio_bitrate,
+            max_bitrate_kbps=payload.max_bitrate_kbps,
+            complexity=payload.complexity,
+            source_size_bytes=source_size_bytes,
+        )
+
     @router.post("/api/videos/{video_row_id}/upload")
     def upload_video(video_row_id: int, payload: ManualUploadPayload) -> dict[str, Any]:
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        if not payload.dry_run:
+            if video.status == VideoStatus.UPLOADING or worker.is_uploading(video_row_id):
+                raise HTTPException(status_code=409, detail="该视频正在投稿上传中，请勿重复提交。")
+            if video.status == VideoStatus.UPLOADED and not payload.force_reupload:
+                bvid_hint = f"（{video.bvid}）" if video.bvid else ""
+                raise HTTPException(status_code=409, detail=f"该视频已投稿成功{bvid_hint}，无需重复投稿。")
+
         vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
 
         work_dir = _video_work_dir(video)
@@ -924,14 +991,19 @@ def create_router(
         effective_tid = payload.tid if payload.tid is not None else (vtuber.bili_tid if vtuber else (tpl.bili_tid if tpl else 21))
         effective_tags = payload.tags if payload.tags is not None else (vtuber.bili_tags if vtuber else (tpl.bili_tags if tpl else ["VTuber", "AI熟肉"]))
 
+        upload_cfg = repo.get_setting("upload", {}) or {}
         biliup_bin = resolve_tool_executable(
-            "biliup", config.tools_dir, str((repo.get_setting("upload", {}) or {}).get("biliup_bin") or "")
+            "biliup", config.tools_dir, str(upload_cfg.get("biliup_bin") or "")
         ) or "biliup"
         uploader = BiliupUploader(
             biliup_bin=biliup_bin,
             cookies_path=config.cookies_dir / "biliup_cookies.json",
         )
-        prev_status = video.status
+        safe_delay_hours = (
+            max(4, min(48, int(payload.delay_hours)))
+            if payload.publish_mode == PublishMode.PRIVATE
+            else int(payload.delay_hours)
+        )
         try:
             req = UploadRequest(
                 video_path=candidate_mp4,
@@ -942,20 +1014,109 @@ def create_router(
                 tid=effective_tid,
                 tags=effective_tags,
                 publish_mode=payload.publish_mode,
-                delay_hours=payload.delay_hours,
+                delay_hours=safe_delay_hours,
+                line=payload.line.strip() or str(upload_cfg.get("line") or "").strip(),
             )
-            if not payload.dry_run:
-                repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
-            result = uploader.upload(req, dry_run=payload.dry_run)
         except Exception as exc:  # noqa: BLE001
-            if not payload.dry_run:
-                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if not payload.dry_run:
-            repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid, error_msg="")
-            DiskCleaner(repo, config.videos_dir).run_policy()
-        return result.model_dump()
+        if payload.dry_run:
+            result = uploader.upload(req, dry_run=True)
+            out = result.model_dump()
+            out["async_started"] = False
+            out["status"] = video.status.value
+            return out
+
+        # Synchronous pre-flight checks before launching background upload thread
+        if not uploader.is_available():
+            raise HTTPException(status_code=400, detail=f"未检测到 biliup 可执行文件（{biliup_bin}），请前往「环境配置」一键安装。")
+        if not uploader.has_cookies():
+            raise HTTPException(status_code=400, detail="尚未登录 B 站账号（缺少 biliup_cookies.json），请先前往「B 站投稿」扫码登录。")
+        if not candidate_mp4.is_file():
+            raise HTTPException(status_code=400, detail=f"待投稿视频文件不存在：{candidate_mp4}")
+
+        file_size = candidate_mp4.stat().st_size
+        cmd_preview = uploader.build_command(req)
+        prev_status = video.status if video.status != VideoStatus.UPLOADING else VideoStatus.PENDING_REVIEW
+        run = repo.create_task_run(video.id, "upload")
+        repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
+        cancel_event = worker.start_upload_tracking(video.id, file_size_bytes=file_size)
+        events.publish(
+            "task.started",
+            {
+                "video_id": video.id,
+                "stage": "upload",
+                "file_size_bytes": file_size,
+                "title": req.title,
+            },
+        )
+
+        def _bg_upload() -> None:
+            def _on_progress(pct: float, line: str) -> None:
+                worker.update_upload_progress(video.id, pct, line)
+                events.publish(
+                    "task.progress",
+                    {
+                        "video_id": video.id,
+                        "stage": "upload",
+                        "progress_pct": round(pct, 1),
+                        "line": line,
+                    },
+                )
+
+            def _on_log(line: str) -> None:
+                events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "upload",
+                        "event": {"type": "log", "payload": {"message": line}},
+                    },
+                )
+
+            try:
+                result = uploader.upload(
+                    req,
+                    dry_run=False,
+                    on_progress=_on_progress,
+                    on_log=_on_log,
+                    cancel_event=cancel_event,
+                )
+                repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid, error_msg="")
+                repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
+                worker.finish_upload_tracking(video.id)
+                events.publish(
+                    "task.completed",
+                    {
+                        "video_id": video.id,
+                        "stage": "upload",
+                        "bvid": result.bvid,
+                    },
+                )
+                try:
+                    DiskCleaner(repo, config.videos_dir).run_policy()
+                except Exception:  # noqa: BLE001
+                    pass
+            except UploadCancelledError as exc:
+                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
+                repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
+                worker.finish_upload_tracking(video.id)
+                events.publish("task.cancelled", {"video_id": video.id, "stage": "upload", "message": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                repo.update_video(video.id, status=prev_status, error_msg=str(exc))
+                repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
+                worker.finish_upload_tracking(video.id)
+                events.publish("task.failed", {"video_id": video.id, "stage": "upload", "error": str(exc)})
+
+        threading.Thread(target=_bg_upload, name=f"upload-video-{video.id}", daemon=True).start()
+        return {
+            "bvid": "",
+            "stdout_tail": "后台投稿上传已启动，请查看仪表盘或审片台实时进度",
+            "command": cmd_preview,
+            "dry_run": False,
+            "async_started": True,
+            "status": VideoStatus.UPLOADING.value,
+        }
 
     @router.post("/api/queue/pause")
     def pause_queue() -> dict[str, Any]:

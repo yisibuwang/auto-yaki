@@ -191,9 +191,12 @@ class SerialWorker:
         self._active_video_id: int | None = None
         self._active_stage: str = ""
         self._active_progress: float = 0.0
+        self._active_line: str = ""
         self._active_ai_adapter: SubtitleEngineAdapter | None = None
         self._active_ai_task_id: str = ""
         self._cancel_requested: set[int] = set()
+        self._active_upload: dict[str, Any] | None = None
+        self._upload_cancel_events: dict[int, threading.Event] = {}
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -219,35 +222,92 @@ class SerialWorker:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            active_vid = self._active_video_id
+            active_stage = self._active_stage
+            active_progress = self._active_progress
+            active_line = self._active_line
+            upload_copy = dict(self._active_upload) if self._active_upload is not None else None
+            if active_vid is None and upload_copy is not None:
+                active_vid = int(upload_copy["video_id"])
+                active_stage = "upload"
+                active_progress = float(upload_copy.get("progress_pct") or 0.0)
+                active_line = str(upload_copy.get("line") or "")
             return {
                 "running": self._thread is not None and self._thread.is_alive(),
                 "paused": self._paused.is_set(),
                 "concurrency": 1,
-                "active_video_id": self._active_video_id,
-                "active_stage": self._active_stage,
-                "active_progress": self._active_progress,
+                "active_video_id": active_vid,
+                "active_stage": active_stage,
+                "active_progress": active_progress,
+                "active_line": active_line,
+                "active_upload": upload_copy,
             }
 
-    def _set_active(self, video_id: int | None, stage: str = "", progress: float = 0.0) -> None:
+    def start_upload_tracking(self, video_row_id: int, file_size_bytes: int = 0) -> threading.Event:
+        """Register an active background Bilibili upload and return its cancel Event."""
+        evt = threading.Event()
+        with self._lock:
+            self._upload_cancel_events[video_row_id] = evt
+            self._active_upload = {
+                "video_id": video_row_id,
+                "progress_pct": 1.0,
+                "line": "正在连接 B 站上传节点...",
+                "file_size_bytes": int(file_size_bytes),
+                "started_at": utc_now_iso(),
+            }
+        return evt
+
+    def update_upload_progress(self, video_row_id: int, progress_pct: float, line: str = "") -> None:
+        with self._lock:
+            if self._active_upload is not None and self._active_upload.get("video_id") == video_row_id:
+                self._active_upload["progress_pct"] = round(float(progress_pct), 1)
+                if line:
+                    self._active_upload["line"] = line
+
+    def finish_upload_tracking(self, video_row_id: int) -> None:
+        with self._lock:
+            self._upload_cancel_events.pop(video_row_id, None)
+            if self._active_upload is not None and self._active_upload.get("video_id") == video_row_id:
+                self._active_upload = None
+
+    def is_uploading(self, video_row_id: int | None = None) -> bool:
+        with self._lock:
+            if self._active_upload is None:
+                return False
+            if video_row_id is None:
+                return True
+            return self._active_upload.get("video_id") == video_row_id
+
+    def _set_active(self, video_id: int | None, stage: str = "", progress: float = 0.0, line: str = "") -> None:
         with self._lock:
             self._active_video_id = video_id
             self._active_stage = stage
             self._active_progress = progress
+            self._active_line = line
             if video_id is None:
                 self._active_ai_adapter = None
                 self._active_ai_task_id = ""
 
     def cancel_video(self, video_row_id: int) -> dict[str, Any]:
-        """Cancel a queued or currently running video task cleanly."""
+        """Cancel a queued, uploading, or currently running video task cleanly."""
         adapter_to_cancel: SubtitleEngineAdapter | None = None
         task_id_to_cancel = ""
+        upload_cancel_evt: threading.Event | None = None
         is_active = False
         with self._lock:
-            if self._active_video_id == video_row_id:
+            if video_row_id in self._upload_cancel_events:
+                upload_cancel_evt = self._upload_cancel_events[video_row_id]
+                is_active = True
+            elif self._active_video_id == video_row_id:
                 is_active = True
                 self._cancel_requested.add(video_row_id)
                 adapter_to_cancel = self._active_ai_adapter
                 task_id_to_cancel = self._active_ai_task_id
+
+        if upload_cancel_evt is not None:
+            upload_cancel_evt.set()
+            self.events.publish("task.cancel_requested", {"video_id": video_row_id, "stage": "upload"})
+            return {"video_id": video_row_id, "status": "cancel_requested", "was_active": True}
 
         if is_active:
             if adapter_to_cancel is not None and task_id_to_cancel:
@@ -311,6 +371,7 @@ class SerialWorker:
                 preset=str(render_raw.get("preset") or "medium"),
                 audio_bitrate=str(render_raw.get("audio_bitrate") or "192k"),
                 scale_height=int(render_raw.get("scale_height") or 0),
+                max_bitrate_kbps=max(0, int(render_raw.get("max_bitrate_kbps") or 0)),
             )
         )
 

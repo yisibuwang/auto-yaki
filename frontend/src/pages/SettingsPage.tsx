@@ -4,21 +4,15 @@ import type {
   EngineBackend,
   NonokaCapabilities,
   NonokaSettingsSnapshot,
-  SubtitleStyleConfig,
   SystemStatus,
 } from "../api/types";
 import { Icon } from "../components/Icon";
-import {
-  DEFAULT_JA_LANE,
-  DEFAULT_ZH_LANE,
-  normalizeSubtitleStyle,
-  SubtitleStyleEditor,
-} from "../components/SubtitleStyleEditor";
 
 interface Props {
   system: SystemStatus | null;
   onRefreshSystem: () => Promise<void>;
   onGoEnvironment: () => void;
+  onGoSubtitle?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -35,6 +29,7 @@ export const SettingsPage: React.FC<Props> = ({
   system,
   onRefreshSystem,
   onGoEnvironment,
+  onGoSubtitle,
   onToast,
 }) => {
   const engineBackend: EngineBackend = system?.engine_backend === "finesub" ? "finesub" : "nonoka";
@@ -68,13 +63,6 @@ export const SettingsPage: React.FC<Props> = ({
   const [correctionExtraStyle, setCorrectionExtraStyle] = useState("");
   const [correctionExtraInfo, setCorrectionExtraInfo] = useState("");
   const [maxHeight, setMaxHeight] = useState(1080);
-  const [preferNvenc, setPreferNvenc] = useState(true);
-  const [renderCrf, setRenderCrf] = useState(21);
-  const [renderScaleHeight, setRenderScaleHeight] = useState(0);
-  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleConfig>({
-    zh: { ...DEFAULT_ZH_LANE },
-    ja: { ...DEFAULT_JA_LANE },
-  });
 
   // 2b. Monitor polling interval & post-stream cooldown (hot-reloaded)
   const [pollIntervalMin, setPollIntervalMin] = useState(15);
@@ -132,8 +120,6 @@ export const SettingsPage: React.FC<Props> = ({
       .then((s) => {
         const dl = (s.download as Record<string, unknown>) || {};
         const ai = (s.ai as Record<string, unknown>) || {};
-        const rn = (s.render as Record<string, unknown>) || {};
-        const st = (s.subtitle_style as Record<string, unknown>) || {};
         const mn = (s.monitor as Record<string, unknown>) || {};
         const nt = (s.notify as Record<string, string>) || {};
 
@@ -156,10 +142,6 @@ export const SettingsPage: React.FC<Props> = ({
         setCorrectionExtraStyle(String(ai.correction_extra_style || ""));
         setCorrectionExtraInfo(String(ai.correction_extra_info || ""));
 
-        setPreferNvenc(rn.prefer_nvenc !== false);
-        setRenderCrf(Number(rn.crf) || 21);
-        setRenderScaleHeight(Number(rn.scale_height) || 0);
-        setSubtitleStyle(normalizeSubtitleStyle(st));
         setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
         setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
 
@@ -174,10 +156,9 @@ export const SettingsPage: React.FC<Props> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      // Preserve `download.*` & `render.ffmpeg_bin` managed on EnvironmentPage
+      // Preserve `download.*` managed on EnvironmentPage (render & subtitle_style live on SubtitleRenderPage)
       const latest = await api.getSettings();
       const prevDl = (latest.download as Record<string, unknown>) || {};
-      const prevRender = (latest.render as Record<string, unknown>) || {};
       const parsedMaxSpeakers = aiMaxSpeakers.trim() ? Number(aiMaxSpeakers.trim()) : null;
       const validMaxSpeakers =
         parsedMaxSpeakers !== null && Number.isInteger(parsedMaxSpeakers) && parsedMaxSpeakers >= 1 && parsedMaxSpeakers <= 32
@@ -206,16 +187,6 @@ export const SettingsPage: React.FC<Props> = ({
           correction_fast: correctionFast,
           correction_extra_style: correctionExtraStyle.trim(),
           correction_extra_info: correctionExtraInfo.trim(),
-        },
-        render: {
-          ...prevRender,
-          prefer_nvenc: preferNvenc,
-          crf: Number(renderCrf) || 21,
-          scale_height: Number(renderScaleHeight) || 0,
-        },
-        subtitle_style: {
-          ...subtitleStyle,
-          show_source_lane: subtitleStyle.ja.visible,
         },
         monitor: {
           poll_interval_minutes: Math.max(1, Math.min(1440, Math.round(Number(pollIntervalMin) || 15))),
@@ -706,36 +677,16 @@ export const SettingsPage: React.FC<Props> = ({
           </label>
 
           <label className="md-field">
-            <span className="md-field-label">下载最高清晰度 / 压制 CRF / 缩放</span>
-            <div className="md-row" style={{ gap: 6 }}>
-              <select
-                className="md-select"
-                value={maxHeight}
-                onChange={(e) => setMaxHeight(Number(e.target.value))}
-              >
-                <option value={1080}>1080p</option>
-                <option value={720}>720p</option>
-                <option value={1440}>1440p</option>
-              </select>
-              <select
-                className="md-select"
-                value={renderCrf}
-                onChange={(e) => setRenderCrf(Number(e.target.value))}
-              >
-                <option value={18}>CRF 18</option>
-                <option value={21}>CRF 21</option>
-                <option value={24}>CRF 24</option>
-              </select>
-              <select
-                className="md-select"
-                value={renderScaleHeight}
-                onChange={(e) => setRenderScaleHeight(Number(e.target.value))}
-              >
-                <option value={0}>原画</option>
-                <option value={1080}>1080p</option>
-                <option value={720}>720p</option>
-              </select>
-            </div>
+            <span className="md-field-label">下载最高清晰度（yt-dlp）</span>
+            <select
+              className="md-select"
+              value={maxHeight}
+              onChange={(e) => setMaxHeight(Number(e.target.value))}
+            >
+              <option value={1080}>1080p</option>
+              <option value={720}>720p</option>
+              <option value={1440}>1440p</option>
+            </select>
           </label>
         </div>
 
@@ -781,42 +732,31 @@ export const SettingsPage: React.FC<Props> = ({
               onClick={() => setAiSeparate(!aiSeparate)}
             />
           </div>
-          <div
-            className="md-card md-row-between"
-            style={{
-              padding: "12px 16px",
-              borderRadius: 14,
-              border: "1px solid var(--md-sys-color-outline-variant)",
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600 }}>NVENC 硬件压制</div>
-              <div className="md-card-subtitle">不支持硬件编码时自动降级 x264</div>
+          {onGoSubtitle && (
+            <div
+              className="md-card md-row-between"
+              style={{
+                padding: "12px 16px",
+                borderRadius: 14,
+                border: "1px solid var(--md-sys-color-outline-variant)",
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600 }}>硬字幕压制参数、体积预估与样式精调</div>
+                <div className="md-card-subtitle">已独立至左侧「字幕压制」选项卡，支持实时预估压制大小</div>
+              </div>
+              <button type="button" className="md-btn tonal sm" onClick={onGoSubtitle}>
+                前往字幕压制 →
+              </button>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${preferNvenc ? "checked" : ""}`}
-              onClick={() => setPreferNvenc(!preferNvenc)}
-            />
-          </div>
+          )}
         </div>
       </div>
 
-      {/* 3. Granular Subtitle Style & Position Editor (Figure 1 inspired) */}
+      {/* 3. Monitor Polling Interval & Cooldown (Hot-reloaded) */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
-          <h3 className="md-card-title">3. 字幕样式与位置精调</h3>
-          <p className="md-card-subtitle">
-            独立配置译文 / 原文显示开关、字体字号、B/I/U/S 字形、9 宫格对齐与边距位置、文字/描边/阴影颜色，并支持保存多套样式模板（点击右上角「保存处理与通知设置」生效）。
-          </p>
-        </div>
-        <SubtitleStyleEditor value={subtitleStyle} onChange={setSubtitleStyle} onToast={onToast} />
-      </div>
-
-      {/* 4. Monitor Polling Interval & Cooldown (Hot-reloaded) */}
-      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div>
-          <h3 className="md-card-title">4. 追更查询频率与下播缓冲</h3>
+          <h3 className="md-card-title">3. 追更查询频率与下播缓冲</h3>
           <p className="md-card-subtitle">
             自定义自动检查 YouTube 频道新视频的时间间隔，保存后立即动态生效（无需重启软件）。
           </p>
@@ -866,11 +806,11 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 5. Review Push Notifications & Windows Autostart */}
+      {/* 4. Review Push Notifications & Windows Autostart */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="md-row-between" style={{ flexWrap: "wrap" }}>
           <div>
-            <h3 className="md-card-title">5. 审片推送通知与系统启动</h3>
+            <h3 className="md-card-title">4. 审片推送通知与系统启动</h3>
             <p className="md-card-subtitle">
               成品进入「待审片」状态时自动向手机/桌面端发送抽样字幕提醒，支持一键测试连通性。
             </p>

@@ -30,9 +30,10 @@ export const ReviewPage: React.FC<Props> = ({
   onToast,
 }) => {
   const candidates = videos.filter((v) =>
-    ["PENDING_REVIEW", "UPLOADED", "POST_PROCESSING"].includes(v.status)
+    ["PENDING_REVIEW", "UPLOADING", "UPLOADED", "POST_PROCESSING"].includes(v.status)
   );
   const activeId = selectedVideoId ?? candidates[0]?.id ?? null;
+  const liveVideo = activeId != null ? videos.find((v) => v.id === activeId) : undefined;
 
   const [bundle, setBundle] = useState<ReviewBundle | null>(null);
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
@@ -157,8 +158,13 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
-  const handleUpload = async (dryRun: boolean) => {
+  const handleUpload = async (dryRun: boolean, forceReupload = false) => {
     if (!bundle) return;
+    if (!dryRun && forceReupload) {
+      if (!window.confirm("该视频已投稿成功，确定要再次重复投稿至 B 站吗？")) {
+        return;
+      }
+    }
     setBusy(true);
     try {
       await api.patchVideo(bundle.video.id, {
@@ -176,16 +182,35 @@ export const ReviewPage: React.FC<Props> = ({
         tid: biliTid,
         tags,
         dry_run: dryRun,
+        force_reupload: forceReupload,
       });
       if (dryRun) {
         setDryRunCmd(res.command.join(" "));
         onToast("已生成 biliup 投稿命令预览（Dry Run）");
+      } else if (res.async_started) {
+        onToast("已开始后台上传至 B 站，可在当前页或仪表盘实时查看上传进度");
+        await onRefresh();
       } else {
         onToast(`投稿成功${res.bvid ? `：${res.bvid}` : ""}`);
         await onRefresh();
       }
     } catch (err) {
       onToast(`投稿失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelUpload = async () => {
+    if (!bundle) return;
+    if (!window.confirm("确定中止当前正在进行的 B 站上传吗？")) return;
+    setBusy(true);
+    try {
+      await api.cancelVideo(bundle.video.id);
+      onToast("已发送取消上传指令");
+      await onRefresh();
+    } catch (err) {
+      onToast(`取消上传失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -204,6 +229,15 @@ export const ReviewPage: React.FC<Props> = ({
   };
 
   const usingNonoka = (system?.engine_backend || "nonoka") === "nonoka";
+  const effectiveStatus = liveVideo?.status ?? bundle?.video.status;
+  const effectiveBvid = liveVideo?.bvid || bundle?.video.bvid || "";
+  const effectiveError = liveVideo?.error_msg ?? bundle?.video.error_msg ?? "";
+  const isUploading = effectiveStatus === "UPLOADING";
+  const isUploaded = effectiveStatus === "UPLOADED";
+  const activeUpload =
+    bundle && system?.worker.active_upload?.video_id === bundle.video.id ? system.worker.active_upload : null;
+  const uploadPct = activeUpload?.progress_pct ?? 1.0;
+  const uploadLine = activeUpload?.line || "正在后台上传至 B 站...";
 
   return (
     <div className="md-page-inner">
@@ -340,9 +374,108 @@ export const ReviewPage: React.FC<Props> = ({
                 <button type="button" className="md-btn text sm" onClick={onGoBilibili}>
                   管理模板 / B 站账号
                 </button>
-                <span className="md-status-pill primary">copyright = 2 转载</span>
+                <span
+                  className="md-status-pill primary"
+                  title="B 站 API 参数 copyright=2（强制转载并附带原视频链接）"
+                >
+                  稿件类型：转载
+                </span>
               </div>
             </div>
+
+            {isUploading && (
+              <div
+                className="md-card"
+                style={{
+                  padding: 14,
+                  borderRadius: 14,
+                  background: "var(--md-sys-color-primary-container)",
+                  color: "var(--md-sys-color-on-primary-container)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div className="md-row-between">
+                  <div className="md-row" style={{ gap: 8 }}>
+                    <Icon name="refresh" size={16} className="md-spin" />
+                    <strong>正在后台投稿至 B 站...</strong>
+                  </div>
+                  <div className="md-row" style={{ gap: 8 }}>
+                    <span className="tabular-nums" style={{ fontWeight: 700 }}>
+                      {uploadPct.toFixed(1)}%
+                    </span>
+                    <button
+                      type="button"
+                      className="md-btn outlined sm"
+                      disabled={busy}
+                      onClick={handleCancelUpload}
+                    >
+                      取消上传
+                    </button>
+                  </div>
+                </div>
+                <div className="md-progress-track">
+                  <div
+                    className="md-progress-bar"
+                    style={{ width: `${Math.min(100, Math.max(4, uploadPct))}%` }}
+                  />
+                </div>
+                <div style={{ fontSize: 12, opacity: 0.9 }}>{uploadLine}</div>
+              </div>
+            )}
+
+            {isUploaded && (
+              <div
+                className="md-card md-row-between"
+                style={{
+                  padding: "12px 14px",
+                  borderRadius: 14,
+                  background: "color-mix(in srgb, #10b981 16%, transparent)",
+                  border: "1px solid color-mix(in srgb, #10b981 45%, transparent)",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div className="md-row" style={{ gap: 8 }}>
+                  <Icon name="check" size={18} />
+                  <div>
+                    <div style={{ fontWeight: 700 }}>
+                      已投稿成功{effectiveBvid ? ` · ${effectiveBvid}` : ""}
+                    </div>
+                    <div className="md-card-subtitle">稿件已送达 B 站创作中心（按所选缓冲模式发布）</div>
+                  </div>
+                </div>
+                {effectiveBvid && (
+                  <a
+                    href={`https://www.bilibili.com/video/${effectiveBvid}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="md-btn tonal sm"
+                    style={{ textDecoration: "none" }}
+                  >
+                    打开 B 站稿件 <Icon name="open" size={14} />
+                  </a>
+                )}
+              </div>
+            )}
+
+            {!isUploading && !isUploaded && effectiveError && (
+              <div
+                className="md-card"
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 12,
+                  background: "var(--md-sys-color-error-container)",
+                  color: "var(--md-sys-color-on-error-container)",
+                  fontSize: 12,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                <strong>上次投稿提示：</strong> {effectiveError}
+              </div>
+            )}
 
             {templates.length > 0 && (
               <label className="md-field">
@@ -470,19 +603,40 @@ export const ReviewPage: React.FC<Props> = ({
             )}
 
             <div className="md-row" style={{ flexWrap: "wrap", justifyContent: "flex-end", marginTop: "auto" }}>
-              <button className="md-btn text" disabled={busy} onClick={handleRecolor}>
+              <button className="md-btn text" disabled={busy || isUploading} onClick={handleRecolor}>
                 精修后重配色压制
               </button>
-              <button className="md-btn outlined" disabled={busy} onClick={handleSaveMeta}>
+              <button className="md-btn outlined" disabled={busy || isUploading} onClick={handleSaveMeta}>
                 保存修改
               </button>
               <button className="md-btn tonal" disabled={busy} onClick={() => handleUpload(true)}>
                 预览命令
               </button>
-              <button className="md-btn filled" disabled={busy} onClick={() => handleUpload(false)}>
-                <Icon name="upload" size={18} />
-                确认投稿
-              </button>
+              {isUploaded ? (
+                <>
+                  <button
+                    className="md-btn outlined"
+                    disabled={busy}
+                    onClick={() => handleUpload(false, true)}
+                    title="如确实需要再次上传可点此重新投稿"
+                  >
+                    重新投稿
+                  </button>
+                  <button className="md-btn filled" disabled>
+                    <Icon name="check" size={18} />
+                    已投稿{effectiveBvid ? ` (${effectiveBvid})` : ""}
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="md-btn filled"
+                  disabled={busy || isUploading}
+                  onClick={() => handleUpload(false)}
+                >
+                  <Icon name={isUploading ? "refresh" : "upload"} size={18} className={isUploading ? "md-spin" : undefined} />
+                  {isUploading ? `上传中 ${uploadPct.toFixed(0)}%` : "确认投稿"}
+                </button>
+              )}
             </div>
           </div>
         </div>

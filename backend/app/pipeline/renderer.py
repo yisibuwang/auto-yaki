@@ -45,7 +45,100 @@ class RenderConfig(BaseModel):
     preset: str = "medium"
     audio_bitrate: str = "192k"
     scale_height: int = 0  # 0 = original height
+    max_bitrate_kbps: int = 0  # 0 = uncapped VBR/CRF
     timeout_sec: int = 7200
+
+
+def parse_audio_bitrate_kbps(raw: str) -> float:
+    text = (raw or "192k").strip().lower()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([km]?)", text)
+    if not m:
+        return 192.0
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit == "m":
+        return val * 1000.0
+    if unit == "k":
+        return val
+    return val / 1000.0 if val > 2000 else val
+
+
+def estimate_output_size(
+    *,
+    duration_sec: float,
+    source_height: int = 1080,
+    scale_height: int = 0,
+    fps: float = 30.0,
+    crf: int = 21,
+    prefer_nvenc: bool = True,
+    preset: str = "medium",
+    audio_bitrate: str = "192k",
+    max_bitrate_kbps: int = 0,
+    complexity: str = "medium",
+    source_size_bytes: int = 0,
+) -> dict[str, object]:
+    """Estimate hard-subtitled MP4 output size & bitrate under FFmpeg NVENC/libx264."""
+    dur = max(1.0, float(duration_sec or 0))
+    src_h = max(240, min(4320, int(source_height or 1080)))
+    eff_h = min(src_h, int(scale_height)) if scale_height and int(scale_height) > 0 else src_h
+    eff_fps = max(15.0, min(120.0, float(fps or 30.0)))
+    eff_crf = max(12, min(36, int(crf or 21)))
+
+    # Empirical 1080p@30fps CRF/CQ=21 baseline (NVENC VBR runs higher than x264 at same CQ)
+    base_kbps = 4500.0 if prefer_nvenc else 3200.0
+    res_factor = (eff_h / 1080.0) ** 1.55
+    fps_factor = (eff_fps / 30.0) ** 0.45
+    crf_factor = 2.0 ** ((21.0 - eff_crf) / 6.0)
+    complexity_map = {"low": 0.62, "medium": 1.0, "high": 1.65}
+    comp_factor = complexity_map.get((complexity or "medium").lower(), 1.0)
+    preset_map = {
+        "ultrafast": 1.25,
+        "superfast": 1.20,
+        "veryfast": 1.15,
+        "faster": 1.10,
+        "fast": 1.06,
+        "medium": 1.0,
+        "slow": 0.90,
+        "slower": 0.86,
+        "veryslow": 0.82,
+    }
+    preset_factor = preset_map.get((preset or "medium").lower(), 1.0)
+
+    video_kbps = max(250.0, base_kbps * res_factor * fps_factor * crf_factor * comp_factor * preset_factor)
+    if max_bitrate_kbps and int(max_bitrate_kbps) > 0:
+        cap = float(int(max_bitrate_kbps))
+        video_kbps = min(video_kbps, cap * 0.92)
+
+    audio_kbps = max(48.0, min(512.0, parse_audio_bitrate_kbps(audio_bitrate)))
+    total_kbps = video_kbps + audio_kbps
+    # Include ~1.5% MP4 container mux overhead
+    estimated_bytes = int(round((total_kbps * 1000.0 / 8.0) * dur * 1.015))
+    min_bytes = int(round(estimated_bytes * 0.72))
+    max_bytes = int(round(estimated_bytes * 1.32))
+
+    # Upload time estimates at 5 MB/s (~40 Mbps) and 10 MB/s (~80 Mbps)
+    upload_min_5mbs = round((estimated_bytes / (5.0 * 1024 * 1024)) / 60.0, 1)
+    upload_min_10mbs = round((estimated_bytes / (10.0 * 1024 * 1024)) / 60.0, 1)
+
+    warning = ""
+    if estimated_bytes >= 4 * (1024**3):
+        warning = "预估体积超过 4 GB，上传耗时较长；可适当调高 CRF（如 24～26）或设置视频码率上限以压缩体积。"
+
+    return {
+        "duration_sec": round(dur, 1),
+        "effective_height": eff_h,
+        "encoder": "h264_nvenc" if prefer_nvenc else "libx264",
+        "video_kbps": round(video_kbps, 1),
+        "audio_kbps": round(audio_kbps, 1),
+        "total_kbps": round(total_kbps, 1),
+        "estimated_bytes": estimated_bytes,
+        "min_bytes": min_bytes,
+        "max_bytes": max_bytes,
+        "upload_minutes_5mbs": upload_min_5mbs,
+        "upload_minutes_10mbs": upload_min_10mbs,
+        "source_size_bytes": max(0, int(source_size_bytes or 0)),
+        "warning": warning,
+    }
 
 
 class RenderResult(BaseModel):
@@ -117,6 +210,9 @@ class VideoRenderer:
                     "yuv420p",
                 ]
             )
+        if self.config.max_bitrate_kbps and self.config.max_bitrate_kbps > 0:
+            cap = max(300, int(self.config.max_bitrate_kbps))
+            cmd.extend(["-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"])
         cmd.extend(
             [
                 "-c:a",

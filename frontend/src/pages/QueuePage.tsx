@@ -68,6 +68,7 @@ export const QueuePage: React.FC<Props> = ({
     "COLORING_ASS",
     "RENDERING",
     "POST_PROCESSING",
+    "UPLOADING",
   ]);
 
   useEffect(() => {

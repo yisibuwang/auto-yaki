@@ -1577,6 +1577,152 @@ def test_nonoka_correction_parity_multi_knowledge_cancel_and_delete(tmp_path: Pa
     assert v_after.nonoka_task_id == "task_cancel_01"
 
 
+def test_async_bilibili_upload_progress_render_estimate_and_subtitle_preset_sync(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import threading
+    import time
+    from app.pipeline.ass_colorizer import StyleProfile
+    from app.pipeline.renderer import RenderConfig, VideoRenderer, estimate_output_size
+    from app.pipeline.uploader import BiliupUploader, UploadResult, parse_biliup_progress
+
+    # 1) `parse_biliup_progress` parses percentage, ratio + speed, and ANSI sequences
+    pct1, msg1 = parse_biliup_progress("\x1b[32m[====>   ] 1.50 GiB / 6.00 GiB · 12.5 MiB/s\x1b[0m")
+    assert pct1 is not None and abs(pct1 - 25.0) < 0.2
+    assert "12.5 MiB/s" in msg1
+    pct2, msg2 = parse_biliup_progress("Uploading chunk 64.5% 8.2 MB/s")
+    assert pct2 is not None and abs(pct2 - 64.5) < 0.1
+    assert "64.5%" in msg2
+
+    # 2) Render estimator & `max_bitrate_kbps` FFmpeg command builder
+    est_high = estimate_output_size(duration_sec=3600, crf=18, prefer_nvenc=True, scale_height=1080)
+    est_low = estimate_output_size(duration_sec=3600, crf=26, prefer_nvenc=True, scale_height=720)
+    assert est_high["estimated_bytes"] > est_low["estimated_bytes"]
+    est_capped = estimate_output_size(duration_sec=3600, crf=18, prefer_nvenc=True, max_bitrate_kbps=2500)
+    assert est_capped["video_kbps"] <= 2500.0
+
+    renderer = VideoRenderer(RenderConfig(crf=24, prefer_nvenc=True, max_bitrate_kbps=4000))
+    cmd_nv = renderer.build_command(tmp_path / "in.mp4", tmp_path / "sub.ass", tmp_path / "out.mp4", use_nvenc=True)
+    assert "-maxrate" in cmd_nv and cmd_nv[cmd_nv.index("-maxrate") + 1] == "4000k"
+    assert "-bufsize" in cmd_nv and cmd_nv[cmd_nv.index("-bufsize") + 1] == "8000k"
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+
+    # 3) `/api/render/estimate` endpoint contract
+    r_est = client.post(
+        "/api/render/estimate",
+        json={
+            "duration_sec": 4938,
+            "source_height": 1080,
+            "scale_height": 0,
+            "fps": 30,
+            "crf": 24,
+            "prefer_nvenc": True,
+            "preset": "medium",
+            "audio_bitrate": "192k",
+            "max_bitrate_kbps": 4000,
+            "complexity": "medium",
+        },
+    )
+    assert r_est.status_code == 200
+    body_est = r_est.json()
+    assert body_est["estimated_bytes"] > 0
+    assert body_est["video_kbps"] <= 4000.0
+    assert body_est["effective_height"] == 1080
+
+    # 4) Updating a subtitle preset persists active `settings.subtitle_style` across reloads
+    presets = client.get("/api/subtitle-presets").json()
+    assert len(presets) >= 1
+    pid = presets[0]["id"]
+    custom_style = {
+        "zh": {**presets[0]["style"]["zh"], "font": "方正准圆_GBK", "fontsize": 72},
+        "ja": {**presets[0]["style"]["ja"], "visible": False},
+    }
+    r_upd = client.patch(f"/api/subtitle-presets/{pid}", json={"style": custom_style})
+    assert r_upd.status_code == 200
+
+    settings_after = client.get("/api/settings").json()
+    saved_st = settings_after["subtitle_style"]
+    assert saved_st["zh"]["font"] == "方正准圆_GBK"
+    assert saved_st["zh"]["fontsize"] == 72
+    assert saved_st["ja"]["visible"] is False
+    assert saved_st["active_preset_id"] == pid
+    # Backend StyleProfile validates cleanly ignoring `active_preset_id`
+    prof = StyleProfile.model_validate(saved_st)
+    zh_lane, ja_lane = prof.resolve_lanes()
+    assert zh_lane.font == "方正准圆_GBK" and zh_lane.fontsize == 72
+    assert ja_lane.visible is False
+
+    # 5) Async Bilibili upload reports progress, guards double-upload (409), and marks UPLOADED
+    wd = cfg.videos_dir / "youtube_up_live"
+    wd.mkdir(parents=True, exist_ok=True)
+    (wd / "output.mp4").write_bytes(b"fake-mp4-data" * 100)
+    (cfg.cookies_dir).mkdir(parents=True, exist_ok=True)
+    (cfg.cookies_dir / "biliup_cookies.json").write_text('{"token_info":{"mid":12345}}', encoding="utf-8")
+
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="up_live",
+        source_url="https://www.youtube.com/watch?v=up_live",
+        vtuber_id=None,
+        title_orig="Upload Progress Test",
+        status=VideoStatus.PENDING_REVIEW,
+    )
+    repo.update_video(rec.id, work_dir=str(wd))
+
+    upload_gate = threading.Event()
+
+    def _fake_is_avail(self: BiliupUploader) -> bool:
+        return True
+
+    def _fake_upload(self: BiliupUploader, req: Any, *, dry_run: bool = False, **kwargs: Any) -> UploadResult:
+        if dry_run:
+            return UploadResult(bvid="", stdout_tail="dry_run", command=["biliup"], dry_run=True)
+        on_progress = kwargs.get("on_progress")
+        if on_progress:
+            on_progress(42.5, "1.50 GiB / 3.50 GiB · 10.0 MiB/s")
+        upload_gate.wait(timeout=3.0)
+        if on_progress:
+            on_progress(100.0, "投稿成功：BV1TestAsync1")
+        return UploadResult(bvid="BV1TestAsync1", stdout_tail="ok", command=["biliup"], dry_run=False)
+
+    monkeypatch.setattr(BiliupUploader, "is_available", _fake_is_avail)
+    monkeypatch.setattr(BiliupUploader, "upload", _fake_upload)
+
+    r_up = client.post(
+        f"/api/videos/{rec.id}/upload",
+        json={"publish_mode": "private", "delay_hours": 0, "tid": 27, "tags": ["VTuber"], "dry_run": False},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["async_started"] is True
+    assert r_up.json()["status"] == "UPLOADING"
+
+    # Wait briefly for fake progress tick and verify Dashboard snapshot + 409 duplicate guard
+    time.sleep(0.08)
+    snap = client.get("/api/system/status").json()["worker"]
+    assert snap["active_stage"] == "upload"
+    assert snap["active_upload"]["video_id"] == rec.id
+    assert snap["active_upload"]["progress_pct"] >= 42.0
+    assert client.post(f"/api/videos/{rec.id}/upload", json={"publish_mode": "private"}).status_code == 409
+    assert client.delete(f"/api/videos/{rec.id}").status_code == 409
+
+    # Release upload -> completes with BVID and refuses accidental re-upload without force_reupload
+    upload_gate.set()
+    for _ in range(50):
+        v_now = repo.get_video(rec.id)
+        if v_now and v_now.status == VideoStatus.UPLOADED:
+            break
+        time.sleep(0.03)
+    v_done = repo.get_video(rec.id)
+    assert v_done is not None and v_done.status == VideoStatus.UPLOADED
+    assert v_done.bvid == "BV1TestAsync1"
+    assert client.post(f"/api/videos/{rec.id}/upload", json={"publish_mode": "private"}).status_code == 409
+
+
+
 
 
 

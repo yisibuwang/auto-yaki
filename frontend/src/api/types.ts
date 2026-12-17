@@ -72,6 +72,23 @@ export interface SubtitleStyleConfig {
   ja: SubtitleLaneStyle;
   show_source_lane?: boolean;
   color_mode?: string;
+  active_preset_id?: number | null;
+}
+
+export interface RenderEstimateResult {
+  duration_sec: number;
+  effective_height: number;
+  encoder: string;
+  video_kbps: number;
+  audio_kbps: number;
+  total_kbps: number;
+  estimated_bytes: number;
+  min_bytes: number;
+  max_bytes: number;
+  upload_minutes_5mbs: number;
+  upload_minutes_10mbs: number;
+  source_size_bytes: number;
+  warning: string;
 }
 
 export interface SubtitlePreset {
@@ -145,6 +162,14 @@ export interface NonokaDetection {
   details: Record<string, unknown>;
 }
 
+export interface ActiveUploadInfo {
+  video_id: number;
+  progress_pct: number;
+  line: string;
+  file_size_bytes: number;
+  started_at: string;
+}
+
 export interface WorkerSnapshot {
   running: boolean;
   paused: boolean;
@@ -152,6 +177,8 @@ export interface WorkerSnapshot {
   active_video_id: number | null;
   active_stage: string;
   active_progress?: number;
+  active_line?: string;
+  active_upload?: ActiveUploadInfo | null;
 }
 
 export interface CookieStatusItem {

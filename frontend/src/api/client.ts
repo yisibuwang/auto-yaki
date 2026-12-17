@@ -9,6 +9,7 @@ import type {
   NonokaSettingsSnapshot,
   PublishMode,
   PublishTemplate,
+  RenderEstimateResult,
   ReviewBundle,
   StorageSummary,
   SubtitlePreset,
@@ -95,12 +96,42 @@ export const api = {
     ),
   uploadVideo: (
     id: number,
-    payload: { publish_mode: PublishMode; delay_hours: number; tid?: number; tags?: string[]; dry_run?: boolean }
+    payload: {
+      publish_mode: PublishMode;
+      delay_hours: number;
+      tid?: number;
+      tags?: string[];
+      dry_run?: boolean;
+      force_reupload?: boolean;
+      line?: string;
+    }
   ) =>
-    req<{ bvid: string; stdout_tail: string; command: string[]; dry_run: boolean }>(
-      `/api/videos/${id}/upload`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    req<{
+      bvid: string;
+      stdout_tail: string;
+      command: string[];
+      dry_run: boolean;
+      async_started?: boolean;
+      status?: string;
+    }>(`/api/videos/${id}/upload`, { method: "POST", body: JSON.stringify(payload) }),
+  estimateRenderSize: (payload: {
+    duration_sec?: number;
+    video_row_id?: number | null;
+    source_height?: number;
+    scale_height?: number;
+    fps?: number;
+    crf?: number;
+    prefer_nvenc?: boolean;
+    preset?: string;
+    audio_bitrate?: string;
+    max_bitrate_kbps?: number;
+    complexity?: "low" | "medium" | "high";
+    source_size_bytes?: number;
+  }) =>
+    req<RenderEstimateResult>("/api/render/estimate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   openVideoInNonoka: (id: number) =>
     req<{ registered: boolean; nonoka_media_id: string; launched: boolean; desktop_exe: string; message: string }>(
       `/api/videos/${id}/open-in-nonoka`,
