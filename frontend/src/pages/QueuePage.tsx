@@ -152,6 +152,25 @@ export const QueuePage: React.FC<Props> = ({
     }
   };
 
+  const handleRepairAi = async (v: VideoRecord) => {
+    if (
+      !window.confirm(
+        `确定对「${v.title_zh || v.title_orig || v.video_id}」执行 AI 分片质检与补跑吗？\n\n` +
+          `• 已完整转写的分片会直接命中缓存跳过（不重复消耗额度）\n` +
+          `• 若发现某分片字幕大段缺失，将自动跳过卡死毒点并切短补跑，随后重新分色压制`
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.retryVideo(v.id, "QUEUED_AI", false);
+      onToast(`已加入分片质检补跑队列（复用健康分片缓存）：${v.video_id}`);
+      await onRefresh();
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleCancel = async (v: VideoRecord) => {
     if (!window.confirm(`确定取消任务「${v.title_zh || v.title_orig || v.video_id}」吗？\n（已完成的 Nonoka 阶段缓存仍会保留，后续可续跑）`)) {
       return;
@@ -454,6 +473,15 @@ export const QueuePage: React.FC<Props> = ({
                             }
                           >
                             {v.status === "FAILED" ? "停止重试" : "取消"}
+                          </button>
+                        )}
+                        {["PENDING_REVIEW", "UPLOADED"].includes(v.status) && v.work_dir && (
+                          <button
+                            className="md-btn outlined sm"
+                            onClick={() => handleRepairAi(v)}
+                            title="复用完整分片缓存，仅自动检测并补跑缺失分片后重新分色压制"
+                          >
+                            补跑缺段
                           </button>
                         )}
                         {["PENDING_REVIEW", "UPLOADED", "FAILED", "SKIPPED"].includes(v.status) && v.work_dir && (

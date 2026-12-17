@@ -2192,7 +2192,10 @@ def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guar
                 "schema": 1,
                 "rev": 0,
                 "video_id": video_id,
-                "subtitles": [{"t0": 10.0, "t1": 15.0, "ja": f"line-{video_id}", "zh": f"中-{video_id}"}],
+                "subtitles": [
+                    {"t0": float(t), "t1": float(t + 10), "ja": f"line-{video_id}-{t}", "zh": f"中-{video_id}-{t}"}
+                    for t in (10, 250, 500, 750, 1000, 1180)
+                ],
                 "tracks": [],
             }
 
@@ -2253,7 +2256,9 @@ def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guar
     assert v_ok is not None and v_ok.status == VideoStatus.COLORING_ASS
 
     merged_doc = json.loads((wd / "nonoka_document.json").read_text(encoding="utf-8"))
-    assert [s["t0"] for s in merged_doc["subtitles"]] == [10.0, 1210.0, 2410.0]
+    t0_list = [s["t0"] for s in merged_doc["subtitles"]]
+    assert len(t0_list) == 18
+    assert t0_list[0] == 10.0 and t0_list[6] == 1210.0 and t0_list[12] == 2410.0 and t0_list[-1] == 3580.0
     # Stitched full document also written to Nonoka DocumentStore for direct desktop editing
     assert (nonoka_dir / "documents" / v_ok.nonoka_video_id / "document.json").is_file()
 
@@ -2261,6 +2266,273 @@ def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guar
     assert (wd / "ai_chunks").is_dir()
     assert client.post(f"/api/videos/{rec.id}/retry?fresh=true").status_code == 200
     assert not (wd / "ai_chunks").exists()
+
+
+def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from app.adapters.base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
+    from app.pipeline.ai_chunker import (
+        consolidate_chunk_tracks,
+        inspect_chunk_quality,
+        plan_chunk_spans,
+        plan_rescue_subspans,
+        save_chunk_manifest,
+    )
+    from app.pipeline.voiceprint import (
+        EMBEDDING_DIM,
+        VoiceprintEntry,
+        extract_vtuber_aliases,
+        is_vtuber_mentioned,
+        match_tracks_to_vtubers,
+        pick_representative_segments_for_track,
+    )
+    from app.worker import runner as runner_mod
+
+    # 1) Quality inspection catches exact MOSS Pro 49s repetition-loop collapse & passes healthy chunks
+    collapsed_chunk0 = {
+        "subtitles": [{"t0": 45.84, "t1": 48.14, "ja": "開けましたー！", "zh": "开播啦！"}],
+        "tracks": [],
+    }
+    qa_bad = inspect_chunk_quality(collapsed_chunk0, 1112.5)
+    assert qa_bad.ok is False
+    assert qa_bad.gap_type == "tail"
+    assert abs(qa_bad.gap_start - 48.14) < 0.01
+
+    healthy_chunk = {
+        "subtitles": [
+            {"t0": float(t), "t1": float(t + 15), "ja": f"ok-{t}", "zh": f"正常-{t}"}
+            for t in (5, 220, 440, 660, 880, 1070)
+        ],
+        "tracks": [],
+    }
+    assert inspect_chunk_quality(healthy_chunk, 1100.0).ok is True
+
+    # Poison-skip rescue skips past 48.14s + 8s (~56.14s) and bisects 56..1112.5 into 2 short sub-spans
+    subspans, keep_before, keep_after = plan_rescue_subspans(
+        0.0, 1112.5, qa_bad, base_chunk_minutes=20, use_silence_snap=False
+    )
+    assert len(subspans) == 2
+    assert subspans[0][0] >= 55.0 and subspans[-1][1] == 1112.5
+    assert keep_before > 48.14 and keep_after > 1112.5
+
+    # 2) Core-name aliases & multi-utterance solo clip selection + cast-confirmed voiceprint matching
+    assert is_vtuber_mentioned("黒井しば【にじさんじの犬】", "【雑談】30の質問【でびでび・でびる 黒井しば ルンルン】")
+    assert is_vtuber_mentioned("ルンルン / Lunlun【にじさんじ】", "【雑談】30の質問【でびでび・でびる 黒井しば ルンルン】")
+    assert "lunlun" in extract_vtuber_aliases("ルンルン / Lunlun【にじさんじ】")
+
+    solo_clips = pick_representative_segments_for_track(
+        [
+            {"t0": 10.0, "t1": 20.0},  # completely overlapped by other speaker
+            {"t0": 40.0, "t1": 48.0},  # clean solo
+            {"t0": 90.0, "t1": 97.0},  # clean solo
+        ],
+        other_intervals=[(10.0, 20.0)],
+        max_clips=2,
+    )
+    assert [c[0] for c in solo_clips] == [40.0, 90.0]
+
+    def _vec(idx: int, second_idx: int | None = None, w1: float = 1.0, w2: float = 0.0) -> list[float]:
+        v = [0.0] * EMBEDDING_DIM
+        v[idx] = w1
+        if second_idx is not None:
+            v[second_idx] = w2
+        return v
+
+    bank = [
+        VoiceprintEntry(vtuber_id=1, vtuber_name="ルンルン / Lunlun【にじさんじ】", primary_color="#479bff", embedding=_vec(0)),
+        VoiceprintEntry(vtuber_id=2, vtuber_name="でびでび・でびる", primary_color="#444c7d", embedding=_vec(1)),
+        VoiceprintEntry(vtuber_id=3, vtuber_name="黒井しば【にじさんじの犬】", primary_color="#ffa300", embedding=_vec(2)),
+    ]
+    # BGM-degraded ~0.50 raw cosine + 0.06 alias boost = 0.56 with clear margin -> matches cast-confirmed VTBs!
+    matches = match_tracks_to_vtubers(
+        track_embeddings={
+            "c1_diar1": _vec(0, 10, 0.50, 0.866),
+            "c1_diar2": _vec(2, 11, 0.51, 0.860),
+        },
+        track_sample_lines={"c1_diar1": ["a"], "c1_diar2": ["b"]},
+        voiceprint_bank=bank,
+        mentioned_text="【雑談】30の質問【でびでび・でびる 黒井しば ルンルン】",
+    )
+    assert matches["c1_diar1"].vtuber_id == 1 and matches["c1_diar1"].method == "voiceprint"
+    assert matches["c1_diar2"].vtuber_id == 3 and matches["c1_diar2"].method == "voiceprint"
+
+    # 3) Cross-chunk track compaction collapses 6 fragmented gray chunk tracks into 2 clean continuous lanes
+    fragmented_doc = {
+        "schema": 1,
+        "rev": 0,
+        "subtitles": [{"t0": 1120.0, "t1": 1125.0, "ja": "h1", "zh": "主1"}],
+        "tracks": [
+            {"id": "c1_diar1", "name": "s1", "segs": [{"t0": 1130.0, "t1": 1140.0, "ja": "g1a", "zh": "客1a"}]},
+            {"id": "c1_diar2", "name": "s2", "segs": [{"t0": 1150.0, "t1": 1160.0, "ja": "g2a", "zh": "客2a"}]},
+            {"id": "c2_diar1", "name": "s1", "segs": [{"t0": 2230.0, "t1": 2240.0, "ja": "g2b", "zh": "客2b"}]},
+            {"id": "c2_diar2", "name": "s2", "segs": [{"t0": 2250.0, "t1": 2260.0, "ja": "g1b", "zh": "客1b"}]},
+            {"id": "c3_diar1", "name": "s1", "segs": [{"t0": 3330.0, "t1": 3340.0, "ja": "g1c", "zh": "客1c"}]},
+            {"id": "c3_diar2", "name": "s2", "segs": [{"t0": 3350.0, "t1": 3360.0, "ja": "g2c", "zh": "客2c"}]},
+            {"id": "c3_main", "_chunk_main": True, "name": "m", "segs": [{"t0": 3310.0, "t1": 3320.0, "ja": "d", "zh": "德"}]},
+        ],
+    }
+    compacted, comp_colors = consolidate_chunk_tracks(
+        fragmented_doc,
+        track_speaker_colors={"c3_main": ("でびでび・でびる", "#444c7d")},
+        host_vtuber_name="黒井しば【にじさんじの犬】",
+        track_embeddings={
+            "c1_diar1": _vec(0), "c2_diar2": _vec(0), "c3_diar1": _vec(0),
+            "c1_diar2": _vec(2), "c2_diar1": _vec(2), "c3_diar2": _vec(2),
+        },
+    )
+    # 7 tracks compacted cleanly into 3 tracks: matched VTB first + 2 cross-chunk clustered guest tracks!
+    assert len(compacted["tracks"]) == 3
+    assert compacted["tracks"][0]["id"] == "vtb_1"
+    assert compacted["tracks"][0]["name"] == "でびでび・でびる"
+    assert comp_colors["vtb_1"] == ("でびでび・でびる", "#444c7d")
+    guest_t0s = sorted([s["t0"] for s in t["segs"]] for t in compacted["tracks"][1:])
+    assert guest_t0s == [[1130.0, 2250.0, 3330.0], [1150.0, 2230.0, 3350.0]]
+
+    # 4) End-to-end cached defective chunk_000 rescue: skips healthy chunk_001..003 & rescues ONLY chunk_000!
+    nonoka_dir = tmp_path / "nonoka_data"
+    nonoka_dir.mkdir(parents=True, exist_ok=True)
+    started_titles: list[str] = []
+
+    class _RescueAdapter(SubtitleEngineAdapter):
+        def detect(self) -> EngineDetectionResult:
+            return EngineDetectionResult(status=NonokaStatus.READY, message="ok", data_dir=str(nonoka_dir))
+
+        def start_session(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        def stop_session(self) -> None:
+            return None
+
+        def start_task(self, request: SubtitleTaskRequest) -> dict[str, Any]:
+            started_titles.append(request.title)
+            return {"task_id": f"rtid_{len(started_titles)}"}
+
+        def get_task_status(self, task_id: str) -> dict[str, Any]:
+            return {"state": "completed", "stage": "done", "progress": 1.0}
+
+        def get_task_events(self, task_id: str, *, after: int = 0) -> dict[str, Any]:
+            return {"events": [], "next_cursor": after}
+
+        def get_document(self, video_id: str) -> dict[str, Any]:
+            return {
+                "schema": 1,
+                "rev": 0,
+                "video_id": video_id,
+                "subtitles": [
+                    {"t0": 10.0, "t1": 20.0, "ja": "rescued-start", "zh": "补跑前"},
+                    {"t0": 480.0, "t1": 495.0, "ja": "rescued-end", "zh": "补跑后"},
+                ],
+                "tracks": [],
+            }
+
+        def save_document(self, video_id: str, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+        def llm_complete(self, **kwargs: Any) -> dict[str, Any]:
+            return {"content": "{}"}
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    worker = app.state.worker
+    worker._adapter_factory = lambda: _RescueAdapter()
+    worker._ai_poll_interval_sec = 0.01
+    repo.set_setting("ai", {"transcription_engine": "moss-pro", "chunk_mode": "auto"})
+
+    def _fake_extract(source_media: Path, dest_dir: Path, *, start_sec: float, end_sec: float, **kwargs: Any):
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out = dest_dir / "chunk.flac"
+        out.write_bytes(b"fake-flac")
+        return out, end_sec - start_sec
+
+    monkeypatch.setattr(runner_mod, "extract_ai_chunk", _fake_extract)
+    monkeypatch.setattr(runner_mod, "check_span_has_audio_activity", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        runner_mod,
+        "plan_chunk_spans",
+        lambda total, mins, **_kw: plan_chunk_spans(total, mins, use_silence_snap=False),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "plan_rescue_subspans",
+        lambda s, e, qa, **kw: plan_rescue_subspans(s, e, qa, base_chunk_minutes=kw.get("base_chunk_minutes", 20), use_silence_snap=False),
+    )
+
+    wd = cfg.videos_dir / "youtube_rescue_demo"
+    wd.mkdir(parents=True, exist_ok=True)
+    (wd / "source.mp4").write_bytes(b"fake-mp4")
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="rescue_demo",
+        source_url="https://www.youtube.com/watch?v=rescue_demo",
+        vtuber_id=None,
+        title_orig="73 Min Collab",
+        duration_sec=4381,
+        status=VideoStatus.QUEUED_AI,
+    )
+    repo.update_video(rec.id, work_dir=str(wd), nonoka_video_id="loc_924a4dbed0cb")
+
+    # Pre-seed manifest matching runner's exact manifest_sig: chunk_000 is broken (1 line), chunks 1..3 are healthy!
+    ai_cfg = repo.get_setting("ai", {}) or {}
+    from app.adapters.base import SubtitleTaskRequest as _STR
+    from app.worker.runner import compute_ai_task_signature
+    import hashlib
+
+    dummy_req = _STR(
+        media_path=wd / "source.mp4",
+        video_id="loc_924a4dbed0cb",
+        title="73 Min Collab",
+        duration_sec=4381.0,
+        transcription_engine="moss-pro",
+        knowledge="none",
+    )
+    tsig = compute_ai_task_signature("nonoka", dummy_req)
+    msig = hashlib.sha256(f"{tsig}|20|audio|4381.0".encode("utf-8")).hexdigest()[:16]
+    spans4 = plan_chunk_spans(4381.0, 20, use_silence_snap=False)
+    assert len(spans4) == 4
+    chunks_root = wd / "ai_chunks"
+    entries = []
+    for idx, (a, b) in enumerate(spans4):
+        doc_p = chunks_root / f"chunk_{idx:03d}" / "document.json"
+        doc_p.parent.mkdir(parents=True, exist_ok=True)
+        doc_payload = collapsed_chunk0 if idx == 0 else healthy_chunk
+        doc_p.write_text(json.dumps(doc_payload, ensure_ascii=False), encoding="utf-8")
+        entries.append(
+            {
+                "index": idx,
+                "media_id": f"loc_{idx:012x}",
+                "start_sec": a,
+                "end_sec": b,
+                "nonoka_task_id": f"old_{idx}",
+                "status": "completed",
+                "doc_file": f"chunk_{idx:03d}/document.json",
+            }
+        )
+    save_chunk_manifest(
+        chunks_root / "manifest.json",
+        {"sig": msig, "engine_key": "moss-pro", "chunk_minutes": 20, "total_duration_sec": 4381.0, "chunks": entries},
+    )
+
+    worker._run_ai_stage(repo.get_video(rec.id))  # type: ignore[arg-type]
+    # Healthy chunks 1, 2, 3 were SKIPPED; ONLY the 2 rescue sub-spans for broken chunk_000 ran!
+    assert len(started_titles) == 2
+    assert all("补跑" in t for t in started_titles)
+
+    merged = json.loads((wd / "nonoka_document.json").read_text(encoding="utf-8"))
+    all_t0 = sorted(
+        [s["t0"] for s in merged.get("subtitles") or []]
+        + [s["t0"] for t in (merged.get("tracks") or []) for s in (t.get("segs") or [])]
+    )
+    # Preserved original 45.84s line + rescued sub-chunks covering chunk_000 + healthy chunks 1..3!
+    assert any(abs(t - 45.84) < 0.1 for t in all_t0)
+    assert any(60.0 < t < 1100.0 for t in all_t0)
+    assert any(t > 3500.0 for t in all_t0)
+
+    # Manifest recorded `rescue_attempted=True` so a subsequent run will NOT waste API quota rescuing again
+    manifest_after = json.loads((chunks_root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_after["chunks"][0].get("rescue_attempted") is True
+
 
 
 

@@ -267,6 +267,136 @@ def extract_embedding_via_nonoka(
     return [float(x) for x in vec]
 
 
+_BATCH_EXTRACT_HELPER_CODE = r"""
+import json, math, sys, wave
+from pathlib import Path
+
+model_path = Path(sys.argv[1])
+manifest_path = Path(sys.argv[2])
+engines_dir = Path(sys.argv[3])
+sys.path.insert(0, str(engines_dir / "finesub-transcribe" / "src"))
+
+import numpy as np
+import torch
+from finesub.speech.diarization.diarizen_embed import embed
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+if model_path.suffix.lower() == ".ts":
+    preferred = model_path.parent / ("wespeaker-cuda.ts" if device == "cuda" else "wespeaker-cpu.ts")
+    if preferred.is_file():
+        model_path = preferred
+    elif model_path.name == "wespeaker-cuda.ts" and device != "cuda":
+        alt = model_path.parent / "wespeaker-cpu.ts"
+        if alt.is_file():
+            model_path = alt
+
+groups = json.loads(manifest_path.read_text(encoding="utf-8"))
+out = {}
+for tid, wav_list in groups.items():
+    vecs = []
+    for wp in wav_list:
+        try:
+            with wave.open(str(wp), "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if len(samples) < 8000:
+                continue
+            waveform = torch.from_numpy(samples).unsqueeze(0)
+            seg = np.ones((1, max(10, int(len(samples) / 256)), 1), dtype=np.float32)
+            v = embed(model_path, waveform, seg, device=device, exclude_overlap=False, only_active=False)[0, 0]
+            if not np.isnan(v).any():
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-12:
+                    vecs.append((v / norm).tolist())
+        except Exception:
+            continue
+    if vecs:
+        dim = len(vecs[0])
+        mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+        nrm = math.sqrt(sum(x * x for x in mean))
+        out[tid] = [x / nrm for x in mean] if nrm > 1e-12 else mean
+
+print(json.dumps(out))
+"""
+
+
+def extract_embeddings_batch_via_nonoka(
+    wav_groups: Mapping[str, Sequence[Path]],
+    detection: EngineDetectionResult,
+    *,
+    timeout_sec: float = 180.0,
+) -> dict[str, list[float]]:
+    """Compute multi-clip averaged 256-dim WeSpeaker embeddings for ALL tracks in one subprocess."""
+    if not wav_groups:
+        return {}
+    asr_python, model_path = find_nonoka_wespeaker_runtime(detection)
+    if asr_python is None or model_path is None or not detection.engines_dir:
+        return {}
+    payload = {tid: [str(p) for p in paths if p.is_file()] for tid, paths in wav_groups.items()}
+    payload = {tid: paths for tid, paths in payload.items() if paths}
+    if not payload:
+        return {}
+
+    with tempfile.TemporaryDirectory(prefix="ay_vp_batch_") as tmpdir:
+        manifest = Path(tmpdir) / "batch.json"
+        manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        completed = subprocess.run(
+            [str(asr_python), "-c", _BATCH_EXTRACT_HELPER_CODE, str(model_path), str(manifest), detection.engines_dir],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_sec,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return {}
+    try:
+        parsed = json.loads(completed.stdout.strip().splitlines()[-1])
+    except (ValueError, json.JSONDecodeError):
+        return {}
+    result: dict[str, list[float]] = {}
+    if isinstance(parsed, dict):
+        for tid, vec in parsed.items():
+            if isinstance(vec, list) and len(vec) == EMBEDDING_DIM:
+                result[str(tid)] = [float(x) for x in vec]
+    return result
+
+
+def extract_vtuber_aliases(name: str) -> list[str]:
+    """Extract matchable core aliases from a VTuber channel name.
+
+    Example: `'ルンルン / Lunlun【にじさんじ】'` -> `['ルンルン / lunlun【にじさんじ】', 'ルンルン', 'lunlun']`
+    Example: `'黒井しば【にじさんじの犬】'` -> `['黒井しば【にじさんじの犬】', '黒井しば']`
+    """
+    raw = (name or "").strip()
+    if not raw:
+        return []
+    out: list[str] = [raw.lower()]
+    stripped = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", " ", raw).strip()
+    if stripped:
+        low_stripped = re.sub(r"\s+", " ", stripped).lower()
+        if low_stripped not in out:
+            out.append(low_stripped)
+        for part in re.split(r"[/|｜・•,，、]+", stripped):
+            tok = part.strip().lower()
+            if not tok or tok in out:
+                continue
+            # Require >=2 chars for CJK/Kana, >=3 chars for pure ASCII so short particles never false-match
+            is_ascii = all(ord(ch) < 128 for ch in tok)
+            if (is_ascii and len(tok) >= 3) or (not is_ascii and len(tok) >= 2):
+                out.append(tok)
+    return out
+
+
+def is_vtuber_mentioned(name: str, mentioned_text: str) -> bool:
+    """Return True if any core alias of `name` appears in `mentioned_text`."""
+    if not name or not mentioned_text:
+        return False
+    low = mentioned_text.lower()
+    return any(alias in low for alias in extract_vtuber_aliases(name))
+
+
 def pick_best_segment_for_track(segments: Sequence[Mapping[str, Any]], *, max_duration_sec: float = 16.0) -> tuple[float, float] | None:
     """Pick the longest clean utterance in a diarized track for voiceprint extraction."""
     best: tuple[float, float] | None = None
@@ -281,6 +411,57 @@ def pick_best_segment_for_track(segments: Sequence[Mapping[str, Any]], *, max_du
     return best if best_len >= 1.5 else None
 
 
+def pick_representative_segments_for_track(
+    segments: Sequence[Mapping[str, Any]],
+    *,
+    other_intervals: Sequence[tuple[float, float]] = (),
+    max_clips: int = 4,
+    max_duration_sec: float = 12.0,
+) -> list[tuple[float, float]]:
+    """Pick up to `max_clips` clean, solo (non-overlapping), well-spaced utterances for robust voiceprints."""
+    scored: list[tuple[float, float, float]] = []  # (score, t0, clip_dur)
+    for seg in segments:
+        t0 = float(seg.get("t0", 0.0))
+        t1 = float(seg.get("t1", 0.0))
+        dur = t1 - t0
+        if dur < 1.5:
+            continue
+        clip_dur = min(dur, max_duration_sec)
+        clip_end = t0 + clip_dur
+        overlap = 0.0
+        for o0, o1 in other_intervals:
+            if o1 <= t0:
+                continue
+            if o0 >= clip_end:
+                break
+            overlap += max(0.0, min(clip_end, o1) - max(t0, o0))
+        solo_ratio = max(0.0, 1.0 - overlap / max(0.1, clip_dur))
+        # Prefer clean solo 3.5-10s utterances; heavily penalize cross-talk overlaps
+        len_score = min(clip_dur, 9.0) / 9.0
+        score = solo_ratio * 2.5 + len_score
+        scored.append((score, t0, clip_dur))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    picked: list[tuple[float, float]] = []
+    # First pass: keep clips spaced >= 20s apart so BGM crescendos don't dominate all samples
+    for _score, t0, dur in scored:
+        if len(picked) >= max_clips:
+            break
+        if all(abs(t0 - pt0) >= 20.0 for pt0, _ in picked):
+            picked.append((t0, dur))
+    # Backfill if track is short and fewer than max_clips spaced utterances existed
+    if len(picked) < max_clips:
+        for _score, t0, dur in scored:
+            if len(picked) >= max_clips:
+                break
+            if all(abs(t0 - pt0) >= 2.0 for pt0, _ in picked):
+                picked.append((t0, dur))
+    return picked
+
+
 def match_tracks_to_vtubers(
     *,
     track_embeddings: Mapping[str, Sequence[float]],
@@ -292,7 +473,7 @@ def match_tracks_to_vtubers(
     mention_boost: float = 0.06,
     adapter: SubtitleEngineAdapter | None = None,
 ) -> dict[str, TrackMatchResult]:
-    """Match diarized tracks to VTuber profiles via cosine similarity + info.json hints + LLM fallback."""
+    """Match diarized tracks to VTuber profiles via cosine similarity + core-name cast boost + LLM fallback."""
     if not voiceprint_bank or not track_embeddings:
         return {}
 
@@ -304,23 +485,25 @@ def match_tracks_to_vtubers(
         by_vtb[entry.vtuber_id][2].append(list(entry.embedding))
 
     centroids = [
-        (vid, name, color, average_embeddings(vecs))
+        (vid, name, color, average_embeddings(vecs), is_vtuber_mentioned(name, mentioned_text))
         for vid, (name, color, vecs) in by_vtb.items()
     ]
-    lowered_hint = mentioned_text.lower()
 
     results: dict[str, TrackMatchResult] = {}
     for track_id, emb in track_embeddings.items():
-        scored: list[tuple[float, int, str, str]] = []
-        for vid, name, color, centroid in centroids:
+        scored: list[tuple[float, int, str, str, bool]] = []
+        for vid, name, color, centroid, mentioned in centroids:
             sim = cosine_similarity(emb, centroid)
-            if name and name.lower() in lowered_hint:
+            if mentioned:
                 sim = min(1.0, sim + mention_boost)
-            scored.append((sim, vid, name, color))
+            scored.append((sim, vid, name, color, mentioned))
         scored.sort(key=lambda item: item[0], reverse=True)
-        best_sim, best_vid, best_name, best_color = scored[0]
+        best_sim, best_vid, best_name, best_color, best_mentioned = scored[0]
+        second_sim = scored[1][0] if len(scored) >= 2 else 0.0
+        margin = best_sim - second_sim
 
-        if best_sim >= threshold:
+        # 1) Strong cosine match OR cast-confirmed match with clear margin over 2nd-best candidate
+        if best_sim >= threshold or (best_mentioned and best_sim >= 0.52 and (len(scored) == 1 or margin >= 0.08)):
             results[track_id] = TrackMatchResult(
                 track_id=track_id,
                 vtuber_id=best_vid,
@@ -331,9 +514,9 @@ def match_tracks_to_vtubers(
             )
             continue
 
-        # Borderline LLM fallback when voiceprint score is ambiguous
+        # 2) Borderline LLM fallback when voiceprint score is ambiguous
         if adapter is not None and best_sim >= borderline_threshold:
-            candidates = [{"id": vid, "name": name, "score": round(sim, 3)} for sim, vid, name, _ in scored[:4]]
+            candidates = [{"id": vid, "name": name, "score": round(sim, 3)} for sim, vid, name, _, _ in scored[:4]]
             lines = track_sample_lines.get(track_id, [])[:6]
             if lines:
                 try:
@@ -359,7 +542,7 @@ def match_tracks_to_vtubers(
                     content = str(resp.get("content") or "").strip()
                     m_obj = re.search(r"\{[\s\S]*\}", content)
                     picked_id = json.loads(m_obj.group(0) if m_obj else content).get("vtuber_id")
-                    for sim, vid, name, color in scored:
+                    for sim, vid, name, color, _m in scored:
                         if vid == picked_id:
                             results[track_id] = TrackMatchResult(
                                 track_id=track_id,
@@ -373,6 +556,17 @@ def match_tracks_to_vtubers(
                 except Exception:  # noqa: BLE001
                     pass
 
+        # 3) If LLM was unavailable/inconclusive, still accept a clear-margin multi-candidate match
+        if track_id not in results and best_sim >= 0.56 and len(scored) >= 2 and margin >= 0.12:
+            results[track_id] = TrackMatchResult(
+                track_id=track_id,
+                vtuber_id=best_vid,
+                vtuber_name=best_name,
+                primary_color=best_color,
+                score=round(best_sim, 4),
+                method="voiceprint",
+            )
+
         if track_id not in results:
             results[track_id] = TrackMatchResult(
                 track_id=track_id,
@@ -381,6 +575,127 @@ def match_tracks_to_vtubers(
             )
 
     return results
+
+
+def resolve_collab_track_identities(
+    *,
+    document: Mapping[str, Any],
+    media_path: Path,
+    voiceprint_bank: Sequence[VoiceprintEntry],
+    detection: EngineDetectionResult,
+    mentioned_text: str = "",
+    adapter: SubtitleEngineAdapter | None = None,
+    embedding_extractor: Callable[[Path, float, float], list[float]] | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[dict[str, tuple[str, str]], dict[str, list[float]]]:
+    """Extract multi-utterance track voiceprints and return `(track_speaker_colors, track_embeddings)`."""
+    tracks = list(document.get("tracks") or [])
+    if not tracks or not media_path.is_file():
+        return {}, {}
+
+    # Pre-index non-OCR intervals per track so we pick clean solo segments without cross-talk
+    all_track_intervals: dict[str, list[tuple[float, float]]] = {}
+    main_ivs = [
+        (float(s.get("t0", 0.0)), float(s.get("t1", 0.0)))
+        for s in (document.get("subtitles") or [])
+        if float(s.get("t1", 0.0)) > float(s.get("t0", 0.0))
+    ]
+    if main_ivs:
+        all_track_intervals["__main__"] = main_ivs
+    for track in tracks:
+        tid = str(track.get("id") or "")
+        if not tid or tid.startswith("ocr"):
+            continue
+        ivs = [
+            (float(s.get("t0", 0.0)), float(s.get("t1", 0.0)))
+            for s in (track.get("segs") or [])
+            if float(s.get("t1", 0.0)) > float(s.get("t0", 0.0))
+        ]
+        if ivs:
+            all_track_intervals[tid] = ivs
+
+    track_embeddings: dict[str, list[float]] = {}
+    track_samples: dict[str, list[str]] = {}
+
+    with tempfile.TemporaryDirectory(prefix="ay_vp_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        wav_groups: dict[str, list[Path]] = {}
+        for track in tracks:
+            tid = str(track.get("id") or "")
+            if not tid or tid.startswith("ocr"):
+                continue
+            segs = list(track.get("segs") or [])
+            if not segs:
+                continue
+            other_ivs: list[tuple[float, float]] = []
+            for otid, olist in all_track_intervals.items():
+                if otid != tid:
+                    other_ivs.extend(olist)
+            other_ivs.sort(key=lambda iv: iv[0])
+
+            clips = pick_representative_segments_for_track(segs, other_intervals=other_ivs, max_clips=4)
+            if not clips:
+                continue
+            track_samples[tid] = [
+                str(s.get("zh") or s.get("ja") or "").strip()
+                for s in segs[:6]
+                if str(s.get("zh") or s.get("ja") or "").strip()
+            ]
+            if embedding_extractor is not None:
+                vecs: list[list[float]] = []
+                for t0, dur in clips:
+                    try:
+                        vecs.append(embedding_extractor(media_path, t0, dur))
+                    except Exception:  # noqa: BLE001
+                        continue
+                if vecs:
+                    track_embeddings[tid] = average_embeddings(vecs)
+            else:
+                safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "_", tid)
+                extracted: list[Path] = []
+                for c_idx, (t0, dur) in enumerate(clips):
+                    try:
+                        wav = extract_wav_clip(
+                            media_path,
+                            tmp_root / f"{safe_tid}_{c_idx}.wav",
+                            start_sec=t0,
+                            duration_sec=dur,
+                            ffmpeg_bin=ffmpeg_bin,
+                        )
+                        extracted.append(wav)
+                    except Exception:  # noqa: BLE001
+                        continue
+                if extracted:
+                    wav_groups[tid] = extracted
+
+        if wav_groups and embedding_extractor is None:
+            batch_vecs = extract_embeddings_batch_via_nonoka(wav_groups, detection)
+            if batch_vecs:
+                track_embeddings.update(batch_vecs)
+            else:
+                # Fallback to single-clip per-track extraction if batch subprocess fails
+                for tid, wavs in wav_groups.items():
+                    try:
+                        track_embeddings[tid] = extract_embedding_via_nonoka(wavs[0], detection)
+                    except Exception:  # noqa: BLE001
+                        continue
+
+    if not voiceprint_bank:
+        return {}, track_embeddings
+
+    matches = match_tracks_to_vtubers(
+        track_embeddings=track_embeddings,
+        track_sample_lines=track_samples,
+        voiceprint_bank=voiceprint_bank,
+        mentioned_text=mentioned_text,
+        adapter=adapter,
+    )
+    colors = {
+        tid: (m.vtuber_name, m.primary_color)
+        for tid, m in matches.items()
+        if m.vtuber_id is not None and m.primary_color
+    }
+    return colors, track_embeddings
 
 
 def resolve_collab_track_colors(
@@ -395,56 +710,14 @@ def resolve_collab_track_colors(
     ffmpeg_bin: str = "ffmpeg",
 ) -> dict[str, tuple[str, str]]:
     """Extract per-track voiceprints from `media_path` and map `track_id -> (name, hex_color)`."""
-    tracks = list(document.get("tracks") or [])
-    if not tracks or not voiceprint_bank or not media_path.is_file():
-        return {}
-
-    track_embeddings: dict[str, list[float]] = {}
-    track_samples: dict[str, list[str]] = {}
-
-    with tempfile.TemporaryDirectory(prefix="ay_vp_") as tmpdir:
-        tmp_root = Path(tmpdir)
-        for track in tracks:
-            tid = str(track.get("id") or "")
-            if tid.startswith("ocr"):
-                continue
-            segs = list(track.get("segs") or [])
-            if not tid or not segs:
-                continue
-            span = pick_best_segment_for_track(segs)
-            if span is None:
-                continue
-            t0, dur = span
-            try:
-                if embedding_extractor is not None:
-                    vec = embedding_extractor(media_path, t0, dur)
-                else:
-                    wav = extract_wav_clip(
-                        media_path,
-                        tmp_root / f"{tid}.wav",
-                        start_sec=t0,
-                        duration_sec=dur,
-                        ffmpeg_bin=ffmpeg_bin,
-                    )
-                    vec = extract_embedding_via_nonoka(wav, detection)
-                track_embeddings[tid] = vec
-                track_samples[tid] = [
-                    str(s.get("zh") or s.get("ja") or "").strip()
-                    for s in segs[:6]
-                    if str(s.get("zh") or s.get("ja") or "").strip()
-                ]
-            except Exception:  # noqa: BLE001 - fall back gracefully to secondary color
-                continue
-
-    matches = match_tracks_to_vtubers(
-        track_embeddings=track_embeddings,
-        track_sample_lines=track_samples,
+    colors, _ = resolve_collab_track_identities(
+        document=document,
+        media_path=media_path,
         voiceprint_bank=voiceprint_bank,
+        detection=detection,
         mentioned_text=mentioned_text,
         adapter=adapter,
+        embedding_extractor=embedding_extractor,
+        ffmpeg_bin=ffmpeg_bin,
     )
-    return {
-        tid: (m.vtuber_name, m.primary_color)
-        for tid, m in matches.items()
-        if m.vtuber_id is not None and m.primary_color
-    }
+    return colors

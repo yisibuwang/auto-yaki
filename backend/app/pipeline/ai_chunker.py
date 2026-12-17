@@ -21,6 +21,7 @@ import json
 import math
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -29,6 +30,10 @@ from ..system.process import hidden_subprocess_kwargs
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)")
+_MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?[0-9.]+)\s*dB")
+_MAX_VOL_RE = re.compile(r"max_volume:\s*(-?[0-9.]+)\s*dB")
+_CHUNK_PREFIX_RE = re.compile(r"^((?:c\d+_)+)")
+_CHUNK_MAIN_RE = re.compile(r"^(?:c\d+_)+main$")
 
 ENGINE_LIMIT_PROFILES: dict[str, dict[str, Any]] = {
     "moss-pro": {
@@ -505,23 +510,459 @@ def stitch_chunk_documents(
     }
 
 
+@dataclass
+class ChunkQualityReport:
+    """Quality inspection outcome for one transcribed chunk or single-pass document."""
+
+    ok: bool
+    reason: str = ""
+    gap_type: str = ""  # "" | "empty" | "tail" | "head" | "internal"
+    gap_start: float = 0.0  # chunk-relative seconds
+    gap_end: float = 0.0  # chunk-relative seconds
+    seg_count: int = 0
+    last_t1: float = 0.0
+    coverage_ratio: float = 1.0
+    had_stall_warning: bool = False
+
+
+def _collect_speech_intervals(doc: Mapping[str, Any]) -> list[tuple[float, float]]:
+    intervals: list[tuple[float, float]] = []
+    for seg in doc.get("subtitles") or []:
+        t0 = float(seg.get("t0", 0.0))
+        t1 = float(seg.get("t1", 0.0))
+        if t1 > t0 + 1e-3:
+            intervals.append((max(0.0, t0), t1))
+    for track in doc.get("tracks") or []:
+        tid = str(track.get("id") or "")
+        if tid.startswith("ocr"):
+            continue
+        for seg in track.get("segs") or []:
+            t0 = float(seg.get("t0", 0.0))
+            t1 = float(seg.get("t1", 0.0))
+            if t1 > t0 + 1e-3:
+                intervals.append((max(0.0, t0), t1))
+    intervals.sort(key=lambda iv: (iv[0], iv[1]))
+    return intervals
+
+
+def inspect_chunk_quality(
+    doc: Mapping[str, Any],
+    chunk_dur_sec: float,
+    *,
+    stall_warnings: Sequence[str] = (),
+) -> ChunkQualityReport:
+    """Detect silent truncation / repetition-loop stalls (e.g. `moss-pro-stalled`) in a chunk result.
+
+    Works identically on live responses AND previously cached `chunk_XXX/document.json` files.
+    """
+    dur = max(0.0, float(chunk_dur_sec or 0.0))
+    intervals = _collect_speech_intervals(doc)
+    seg_count = len(intervals)
+    had_stall = bool(stall_warnings)
+
+    if dur <= 0.0:
+        return ChunkQualityReport(ok=True, seg_count=seg_count, had_stall_warning=had_stall)
+
+    if seg_count == 0:
+        if had_stall or dur >= 120.0:
+            return ChunkQualityReport(
+                ok=False,
+                reason="分片未产出任何有效字幕",
+                gap_type="empty",
+                gap_start=0.0,
+                gap_end=round(dur, 3),
+                seg_count=0,
+                last_t1=0.0,
+                coverage_ratio=0.0,
+                had_stall_warning=had_stall,
+            )
+        return ChunkQualityReport(ok=True, seg_count=0, coverage_ratio=0.0, had_stall_warning=had_stall)
+
+    first_t0 = intervals[0][0]
+    last_t1 = max(e for _, e in intervals)
+    # Merge overlapping intervals for accurate union speech duration & internal gap detection
+    merged: list[tuple[float, float]] = []
+    for s, e in intervals:
+        if not merged or s > merged[-1][1]:
+            merged.append((s, e))
+        elif e > merged[-1][1]:
+            merged[-1] = (merged[-1][0], e)
+    covered_sec = sum(e - s for s, e in merged)
+    coverage_ratio = min(1.0, covered_sec / max(1.0, dur))
+    head_gap = max(0.0, first_t0)
+    tail_gap = max(0.0, dur - last_t1)
+
+    max_int_gap = 0.0
+    max_int_span = (0.0, 0.0)
+    for idx in range(len(merged) - 1):
+        g0 = merged[idx][1]
+        g1 = merged[idx + 1][0]
+        if (g1 - g0) > max_int_gap:
+            max_int_gap = g1 - g0
+            max_int_span = (g0, g1)
+
+    # 1) Explicit engine stall/output-cap warning (e.g. `moss-pro-stalled`)
+    if had_stall and tail_gap >= 60.0:
+        return ChunkQualityReport(
+            ok=False,
+            reason=f"引擎触发输出截断/复读卡死告警，仅覆盖至 {last_t1:.0f}s / {dur:.0f}s（缺失 {tail_gap:.0f}s）",
+            gap_type="tail",
+            gap_start=round(last_t1, 3),
+            gap_end=round(dur, 3),
+            seg_count=seg_count,
+            last_t1=round(last_t1, 3),
+            coverage_ratio=round(coverage_ratio, 4),
+            had_stall_warning=True,
+        )
+
+    # 2) Severe tail blackout (catches unlogged truncation and previously cached broken chunks)
+    if dur >= 240.0 and tail_gap >= max(180.0, dur * 0.35):
+        return ChunkQualityReport(
+            ok=False,
+            reason=f"分片尾部字幕大段缺失（仅覆盖至 {last_t1:.0f}s / {dur:.0f}s，尾部缺口 {tail_gap:.0f}s）",
+            gap_type="tail",
+            gap_start=round(last_t1, 3),
+            gap_end=round(dur, 3),
+            seg_count=seg_count,
+            last_t1=round(last_t1, 3),
+            coverage_ratio=round(coverage_ratio, 4),
+            had_stall_warning=had_stall,
+        )
+
+    # 3) Large internal blackout
+    if dur >= 300.0 and max_int_gap >= max(240.0, dur * 0.35):
+        return ChunkQualityReport(
+            ok=False,
+            reason=f"分片中段字幕大段缺失（{max_int_span[0]:.0f}s–{max_int_span[1]:.0f}s 缺口 {max_int_gap:.0f}s）",
+            gap_type="internal",
+            gap_start=round(max_int_span[0], 3),
+            gap_end=round(max_int_span[1], 3),
+            seg_count=seg_count,
+            last_t1=round(last_t1, 3),
+            coverage_ratio=round(coverage_ratio, 4),
+            had_stall_warning=had_stall,
+        )
+
+    # 4) Severe head blackout
+    if dur >= 300.0 and head_gap >= max(240.0, dur * 0.40):
+        return ChunkQualityReport(
+            ok=False,
+            reason=f"分片前段字幕大段缺失（0s–{first_t0:.0f}s 缺口 {head_gap:.0f}s）",
+            gap_type="head",
+            gap_start=0.0,
+            gap_end=round(first_t0, 3),
+            seg_count=seg_count,
+            last_t1=round(last_t1, 3),
+            coverage_ratio=round(coverage_ratio, 4),
+            had_stall_warning=had_stall,
+        )
+
+    return ChunkQualityReport(
+        ok=True,
+        seg_count=seg_count,
+        last_t1=round(last_t1, 3),
+        coverage_ratio=round(coverage_ratio, 4),
+        had_stall_warning=had_stall,
+    )
+
+
+def check_span_has_audio_activity(
+    media_path: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    min_mean_db: float = -54.0,
+    min_max_db: float = -36.0,
+) -> bool:
+    """Verify via fast FFmpeg `volumedetect` that a missing gap actually has sound (avoid wasting API quota on dead air)."""
+    dur = max(0.0, float(end_sec) - float(start_sec))
+    if dur < 5.0 or not media_path.is_file():
+        return False
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostdin",
+        "-ss",
+        f"{max(0.0, start_sec):.3f}",
+        "-t",
+        f"{dur:.3f}",
+        "-i",
+        str(media_path),
+        "-vn",
+        "-af",
+        "volumedetect",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=35,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if completed.returncode != 0:
+        return False
+    stderr = completed.stderr or ""
+    m_mean = _MEAN_VOL_RE.search(stderr)
+    m_max = _MAX_VOL_RE.search(stderr)
+    if not m_mean and not m_max:
+        return False
+    try:
+        mean_db = float(m_mean.group(1)) if m_mean else -30.0
+        max_db = float(m_max.group(1)) if m_max else -10.0
+    except ValueError:
+        return True
+    return mean_db >= min_mean_db and max_db >= min_max_db
+
+
+def plan_rescue_subspans(
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+    qa: ChunkQualityReport,
+    *,
+    base_chunk_minutes: int = 20,
+    media_path: Path | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    use_silence_snap: bool = True,
+) -> tuple[list[tuple[float, float]], float, float]:
+    """Plan shorter, poison-skipped sub-spans to recover a missing gap inside `[chunk_start_sec, chunk_end_sec]`.
+
+    Returns `(abs_subspans, keep_before_rel, keep_after_rel)`:
+    - `abs_subspans`: list of `(abs_start, abs_end)` windows on the original full media to transcribe.
+    - `keep_before_rel` / `keep_after_rel`: chunk-relative bounds outside the gap whose existing segments are preserved.
+    """
+    chunk_dur = max(0.0, chunk_end_sec - chunk_start_sec)
+    if chunk_dur < 30.0 or qa.ok:
+        return [], chunk_dur, chunk_dur
+
+    # Strictly shorter ceiling (6-10 min) so repetition/timeout loops cannot recur across long spans
+    rescue_minutes = max(6, min(10, (int(base_chunk_minutes) or 20) // 2))
+    poison_skip_sec = 8.0
+
+    if qa.gap_type == "tail":
+        nominal_abs = chunk_start_sec + qa.gap_start + poison_skip_sec
+        if use_silence_snap and media_path is not None and media_path.is_file():
+            snapped = detect_silence_midpoint(
+                media_path,
+                center_sec=nominal_abs,
+                search_radius_sec=4.5,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if snapped is not None and snapped >= (chunk_start_sec + qa.gap_start + 4.0) and snapped < (chunk_end_sec - 25.0):
+                nominal_abs = snapped
+        r_start = min(chunk_end_sec - 20.0, max(chunk_start_sec, round(nominal_abs, 3)))
+        r_end = round(chunk_end_sec, 3)
+        keep_before_rel = qa.gap_start + 1.0
+        keep_after_rel = chunk_dur + 10.0
+    elif qa.gap_type == "head":
+        r_start = round(chunk_start_sec, 3)
+        r_end = round(min(chunk_end_sec, chunk_start_sec + qa.gap_end), 3)
+        keep_before_rel = -1.0
+        keep_after_rel = max(0.0, qa.gap_end - 1.0)
+    elif qa.gap_type == "internal":
+        r_start = round(min(chunk_start_sec + qa.gap_end - 15.0, chunk_start_sec + qa.gap_start + 6.0), 3)
+        r_end = round(min(chunk_end_sec, chunk_start_sec + qa.gap_end), 3)
+        keep_before_rel = qa.gap_start + 1.0
+        keep_after_rel = max(0.0, qa.gap_end - 1.0)
+    else:  # "empty"
+        skip0 = poison_skip_sec if (qa.had_stall_warning and chunk_dur > 60.0) else 0.0
+        r_start = round(chunk_start_sec + skip0, 3)
+        r_end = round(chunk_end_sec, 3)
+        keep_before_rel = -1.0
+        keep_after_rel = chunk_dur + 10.0
+
+    rem = r_end - r_start
+    if rem < 20.0:
+        return [], keep_before_rel, keep_after_rel
+
+    target_sec = float(rescue_minutes) * 60.0
+    max_sub_sec = target_sec * 1.12
+    n_sub = max(1, math.ceil(rem / max_sub_sec))
+    # Never re-submit an identical un-shortened span when the whole chunk collapsed
+    if n_sub == 1 and rem >= max(180.0, chunk_dur * 0.80):
+        n_sub = 2
+
+    ideal = rem / n_sub
+    radius = min(25.0, ideal * 0.12)
+    cuts: list[float] = [r_start]
+    for idx in range(1, n_sub):
+        nom = r_start + idx * ideal
+        chosen = nom
+        if use_silence_snap and media_path is not None and media_path.is_file():
+            snapped = detect_silence_midpoint(
+                media_path,
+                center_sec=nom,
+                search_radius_sec=radius,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if snapped is not None and (snapped - cuts[-1]) >= 45.0 and (r_end - snapped) >= 45.0:
+                chosen = snapped
+        cuts.append(round(chosen, 3))
+    cuts.append(r_end)
+
+    subspans = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i] + 5.0]
+    return subspans, keep_before_rel, keep_after_rel
+
+
+def _filter_doc_outside_gap(
+    doc: Mapping[str, Any],
+    *,
+    keep_before_rel: float,
+    keep_after_rel: float,
+) -> dict[str, Any]:
+    """Keep only segments strictly outside the rescued gap `[keep_before_rel, keep_after_rel]`."""
+
+    def _keep(segs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for s in segs:
+            t0 = float(s.get("t0", 0.0))
+            t1 = float(s.get("t1", t0))
+            if t1 <= keep_before_rel or t0 >= keep_after_rel:
+                out.append(copy.deepcopy(dict(s)))
+        return out
+
+    kept = copy.deepcopy(dict(doc))
+    kept["subtitles"] = _keep(doc.get("subtitles") or [])
+    new_tracks: list[dict[str, Any]] = []
+    for t in doc.get("tracks") or []:
+        tid = str(t.get("id") or "")
+        if tid.startswith("ocr"):
+            new_tracks.append(copy.deepcopy(dict(t)))
+            continue
+        t_copy = copy.deepcopy(dict(t))
+        t_copy["segs"] = _keep(t.get("segs") or [])
+        if t_copy["segs"]:
+            new_tracks.append(t_copy)
+    kept["tracks"] = new_tracks
+    return kept
+
+
+def merge_rescued_chunk_document(
+    original_doc: Mapping[str, Any],
+    rescued_parts: Sequence[tuple[float, float, Mapping[str, Any]]],
+    *,
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+    keep_before_rel: float,
+    keep_after_rel: float,
+    video_id: str,
+    title: str = "",
+) -> dict[str, Any]:
+    """Stitch preserved pre/post-gap segments from `original_doc` together with rescued sub-chunk docs."""
+    chunk_dur = max(0.0, chunk_end_sec - chunk_start_sec)
+    preserved = _filter_doc_outside_gap(
+        original_doc,
+        keep_before_rel=keep_before_rel,
+        keep_after_rel=keep_after_rel,
+    )
+    parts: list[tuple[float, float, Mapping[str, Any]]] = []
+    if _collect_speech_intervals(preserved):
+        parts.append((0.0, chunk_dur, preserved))
+    for abs_s, abs_e, rdoc in rescued_parts:
+        rel_s = max(0.0, abs_s - chunk_start_sec)
+        rel_e = max(rel_s, abs_e - chunk_start_sec)
+        parts.append((rel_s, rel_e, rdoc))
+    if not parts:
+        return copy.deepcopy(dict(original_doc))
+    return stitch_chunk_documents(
+        parts,
+        video_id=video_id,
+        title=title,
+        preserve_chunk_main_tracks=True,
+    )
+
+
+def _cosine_vec(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b) or not a:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if (na > 1e-12 and nb > 1e-12) else 0.0
+
+
+def _avg_vecs(vecs: Sequence[Sequence[float]]) -> list[float]:
+    if not vecs:
+        return []
+    dim = len(vecs[0])
+    acc = [0.0] * dim
+    for v in vecs:
+        for i in range(dim):
+            acc[i] += v[i]
+    n = float(len(vecs))
+    mean = [x / n for x in acc]
+    norm = math.sqrt(sum(x * x for x in mean))
+    return [x / norm for x in mean] if norm > 1e-12 else mean
+
+
+def _chunk_group_prefix(track_id: str) -> str:
+    m = _CHUNK_PREFIX_RE.match(track_id or "")
+    return m.group(1) if m else ""
+
+
+def _track_time_bounds(track: Mapping[str, Any]) -> tuple[float, float]:
+    segs = track.get("segs") or []
+    if not segs:
+        return (0.0, 0.0)
+    return (
+        min(float(s.get("t0", 0.0)) for s in segs),
+        max(float(s.get("t1", 0.0)) for s in segs),
+    )
+
+
+def _spans_overlap_sec(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+
+
+def _normalize_speaker_key(name: str) -> str:
+    """Normalize VTuber display name (strip org brackets like 【にじさんじ】) for host comparison."""
+    cleaned = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", "", name or "")
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _same_host_name(disp_name: str, host_name: str) -> bool:
+    if not disp_name or not host_name:
+        return False
+    a = disp_name.strip().lower()
+    b = host_name.strip().lower()
+    if a == b:
+        return True
+    na = _normalize_speaker_key(disp_name)
+    nb = _normalize_speaker_key(host_name)
+    return bool(na and nb and na == nb)
+
+
 def consolidate_chunk_tracks(
     document: Mapping[str, Any],
     *,
     track_speaker_colors: dict[str, tuple[str, str]],
     host_vtuber_name: str = "",
+    track_embeddings: Mapping[str, Sequence[float]] | None = None,
+    cluster_similarity_threshold: float = 0.55,
 ) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
     """Consolidate per-chunk tracks after Stage 3 voiceprint matching.
 
-    - Tracks matched to the same VTB name/color across chunks are merged into one clean track.
-    - If a matched VTB is the channel host (or if no voiceprints matched `_chunk_main` tracks),
-      those segments are promoted cleanly into `document["subtitles"]` (primary color) so the
-      host speaker never turns gray across chunk boundaries.
+    1. Tracks matched to the channel host promote cleanly into `document["subtitles"]` (primary color).
+    2. Tracks matched to the same enrolled guest VTB across chunks merge into ONE continuous track (`vtb_N`).
+    3. Unmatched `_chunk_main` tracks promote into `document["subtitles"]` so the host never turns gray.
+    4. Unmatched chunk guest tracks (`c1_diar1..c3_diar2`) are compacted across chunks via cross-chunk
+       voiceprint similarity + non-overlapping lane packing so Nonoka's timeline stays clean (typically
+       2-3 continuous speaker rows instead of 8+ stacked chunk fragments).
     """
     doc = copy.deepcopy(dict(document))
     tracks = list(doc.get("tracks") or [])
     has_chunk_tracks = any(
-        bool(t.get("_chunk_main")) or bool(re.match(r"^c\d+_", str(t.get("id") or "")))
+        bool(t.get("_chunk_main")) or bool(_CHUNK_PREFIX_RE.match(str(t.get("id") or "")))
         for t in tracks
     )
     # Count how many tracks map to each matched VTB or to the channel host
@@ -533,7 +974,7 @@ def consolidate_chunk_tracks(
         if matched is None:
             continue
         disp_name, color_hex = matched
-        if host_vtuber_name and disp_name.strip().lower() == host_vtuber_name.strip().lower():
+        if _same_host_name(disp_name, host_vtuber_name):
             has_host_match = True
         else:
             vtb_match_counts[(disp_name, color_hex)] = vtb_match_counts.get((disp_name, color_hex), 0) + 1
@@ -543,21 +984,23 @@ def consolidate_chunk_tracks(
         return doc, dict(track_speaker_colors)
 
     subtitles = list(doc.get("subtitles") or [])
-    new_tracks: list[dict[str, Any]] = []
+    ocr_tracks: list[dict[str, Any]] = []
+    plain_nonchunk_tracks: list[dict[str, Any]] = []
+    unmatched_chunk_tracks: list[dict[str, Any]] = []
     new_colors: dict[str, tuple[str, str]] = {}
     grouped_by_vtb: dict[tuple[str, str], dict[str, Any]] = {}
 
     for track in tracks:
         tid = str(track.get("id") or "")
-        is_chunk_main = bool(track.pop("_chunk_main", False)) or bool(re.match(r"^c\d+_main$", tid))
+        is_chunk_main = bool(track.pop("_chunk_main", False)) or bool(_CHUNK_MAIN_RE.match(tid))
         if tid.startswith("ocr"):
-            new_tracks.append(track)
+            ocr_tracks.append(track)
             continue
 
         matched = track_speaker_colors.get(tid)
         if matched is not None:
             disp_name, color_hex = matched
-            if host_vtuber_name and disp_name.strip().lower() == host_vtuber_name.strip().lower():
+            if _same_host_name(disp_name, host_vtuber_name):
                 subtitles.extend(track.get("segs") or [])
                 continue
             key = (disp_name, color_hex)
@@ -574,12 +1017,87 @@ def consolidate_chunk_tracks(
         elif is_chunk_main:
             # Unmatched chunk main speaker falls back to primary host lane (never degrades to guest gray)
             subtitles.extend(track.get("segs") or [])
+        elif _chunk_group_prefix(tid):
+            unmatched_chunk_tracks.append(track)
         else:
-            new_tracks.append(track)
+            plain_nonchunk_tracks.append(track)
 
+    # Compact unmatched chunk guest tracks across chunks via voiceprint clustering + non-overlapping lane packing
+    compacted_guest_tracks: list[dict[str, Any]] = []
+    if unmatched_chunk_tracks:
+        emb_map = track_embeddings or {}
+        per_prefix_count: dict[str, int] = {}
+        for t in unmatched_chunk_tracks:
+            pfx = _chunk_group_prefix(str(t.get("id") or ""))
+            per_prefix_count[pfx] = per_prefix_count.get(pfx, 0) + 1
+        max_concurrent = max(per_prefix_count.values(), default=1)
+        lane_cap = max(max_concurrent, max_concurrent + (1 if emb_map else 0))
+
+        unmatched_chunk_tracks.sort(key=lambda t: _track_time_bounds(t)[0])
+        lanes: list[dict[str, Any]] = []
+        for t in unmatched_chunk_tracks:
+            tid = str(t.get("id") or "")
+            pfx = _chunk_group_prefix(tid)
+            bounds = _track_time_bounds(t)
+            t_emb = emb_map.get(tid)
+
+            # Eligible lanes: from different chunks AND disjoint in time (< 2.0s boundary overlap)
+            eligible: list[tuple[int, float]] = []
+            for li, lane in enumerate(lanes):
+                if pfx and pfx in lane["prefixes"]:
+                    continue
+                if any(_spans_overlap_sec(bounds, sp) >= 2.0 for sp in lane["spans"]):
+                    continue
+                sim = _cosine_vec(t_emb, _avg_vecs(lane["embeddings"])) if (t_emb and lane["embeddings"]) else -1.0
+                eligible.append((li, sim))
+
+            chosen_idx: int | None = None
+            if eligible:
+                # 1) Prefer strongest cross-chunk voiceprint match
+                best_li, best_sim = max(eligible, key=lambda item: item[1])
+                if t_emb and best_sim >= cluster_similarity_threshold:
+                    chosen_idx = best_li
+                elif not t_emb or len(lanes) >= lane_cap:
+                    # 2) Without embeddings (or at lane cap), pack greedily into best / earliest disjoint lane
+                    chosen_idx = best_li if best_sim >= 0.0 else eligible[0][0]
+                elif best_sim >= 0.42:
+                    chosen_idx = best_li
+
+            if chosen_idx is None:
+                t_copy = copy.deepcopy(t)
+                t_copy["segs"] = list(t.get("segs") or [])
+                lanes.append(
+                    {
+                        "track": t_copy,
+                        "prefixes": {pfx} if pfx else set(),
+                        "spans": [bounds],
+                        "embeddings": [list(t_emb)] if t_emb else [],
+                    }
+                )
+            else:
+                lane = lanes[chosen_idx]
+                lane["track"]["segs"].extend(t.get("segs") or [])
+                if pfx:
+                    lane["prefixes"].add(pfx)
+                lane["spans"].append(bounds)
+                if t_emb:
+                    lane["embeddings"].append(list(t_emb))
+
+        for gi, lane in enumerate(lanes, start=1):
+            gt = lane["track"]
+            gt["id"] = f"guest_{gi}"
+            gt["name"] = f"联动客串 {gi}"
+            gt["segs"].sort(key=lambda s: (float(s.get("t0", 0.0)), float(s.get("t1", 0.0))))
+            compacted_guest_tracks.append(gt)
+
+    new_tracks: list[dict[str, Any]] = []
+    # Put matched VTB tracks right below main lane (always visible at top of Nonoka timeline!)
     for grp in grouped_by_vtb.values():
         grp["segs"].sort(key=lambda s: (float(s.get("t0", 0.0)), float(s.get("t1", 0.0))))
         new_tracks.append(grp)
+    new_tracks.extend(compacted_guest_tracks)
+    new_tracks.extend(plain_nonchunk_tracks)
+    new_tracks.extend(ocr_tracks)
 
     subtitles.sort(key=lambda s: (float(s.get("t0", 0.0)), float(s.get("t1", 0.0))))
     doc["subtitles"] = subtitles

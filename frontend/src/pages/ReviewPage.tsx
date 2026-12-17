@@ -228,6 +228,29 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
+  const handleRepairMissingAi = async () => {
+    if (!bundle) return;
+    if (
+      !window.confirm(
+        "确定对该视频执行分片质检并补跑缺失字幕吗？\n\n" +
+          "• 已完整转写的分片将直接跳过（不重复消耗额度）\n" +
+          "• 仅对检测到字幕大段缺失的分片自动跳过卡死毒点并切短补跑，随后自动重配色压制"
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.retryVideo(bundle.video.id, "QUEUED_AI", false);
+      onToast("已送回 AI 分片质检补跑（自动复用健康分片缓存）");
+      await onRefresh();
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const usingNonoka = (system?.engine_backend || "nonoka") === "nonoka";
   const effectiveStatus = liveVideo?.status ?? bundle?.video.status;
   const effectiveBvid = liveVideo?.bvid || bundle?.video.bvid || "";
@@ -603,6 +626,14 @@ export const ReviewPage: React.FC<Props> = ({
             )}
 
             <div className="md-row" style={{ flexWrap: "wrap", justifyContent: "flex-end", marginTop: "auto" }}>
+              <button
+                className="md-btn text"
+                disabled={busy || isUploading}
+                onClick={handleRepairMissingAi}
+                title="检测并补跑漏字/卡死分片（跳过健康分片缓存，不重复扣费）"
+              >
+                质检补跑缺段
+              </button>
               <button className="md-btn text" disabled={busy || isUploading} onClick={handleRecolor}>
                 精修后重配色压制
               </button>
