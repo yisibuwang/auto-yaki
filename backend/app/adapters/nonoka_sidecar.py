@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import httpx
 
@@ -499,3 +500,205 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
             temperature=temperature,
         )
         return self._request("POST", "/v1/llm/complete", json_body=payload, timeout=300.0)
+
+
+class NonokaSessionManager:
+    """Process-wide single-sidecar coordinator with reference-counted leases.
+
+    Nonoka's `LocalProvider.__init__()` runs `_recover_interrupted()` on startup, marking every
+    in-flight `running` task on disk as `interrupted`. Spawning a second short-lived sidecar (for
+    example when opening SettingsPage while SerialWorker is running an AI task) would immediately
+    abort the running task. This manager guarantees AT MOST ONE Nonoka sidecar runs at a time and
+    only stops it once all active leases are released.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._adapter: NonokaExternalAdapter | None = None
+        self._config_key: tuple[str, str, str] | None = None
+        self._last_caps: dict[str, Any] = {}
+        self._leases: int = 0
+
+    @staticmethod
+    def _detector_key(detector: NonokaDetector) -> tuple[str, str, str]:
+        return (
+            str(detector.data_dir_override or ""),
+            str(detector.source_dir_override or ""),
+            str(detector.python_override or ""),
+        )
+
+    @property
+    def active_leases(self) -> int:
+        with self._lock:
+            return self._leases
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._adapter is not None and self._adapter.is_running
+
+    def acquire(
+        self,
+        detector: NonokaDetector,
+        *,
+        startup_timeout_sec: float = 25.0,
+        refresh_caps: bool = False,
+    ) -> tuple[NonokaExternalAdapter, dict[str, Any]]:
+        with self._lock:
+            key = self._detector_key(detector)
+            if self._adapter is not None and self._adapter.is_running:
+                if self._config_key == key or self._leases > 0:
+                    self._leases += 1
+                    adapter = self._adapter
+                    cached_caps = dict(self._last_caps)
+                else:
+                    self._adapter.stop_session()
+                    self._adapter = None
+                    self._config_key = None
+                    self._last_caps = {}
+                    adapter = None  # type: ignore[assignment]
+                    cached_caps = {}
+            else:
+                adapter = None  # type: ignore[assignment]
+                cached_caps = {}
+
+            if adapter is None:
+                candidate = NonokaExternalAdapter(detector, startup_timeout_sec=startup_timeout_sec)
+                det = candidate.detect()
+                if not det.can_run_ai:
+                    raise NonokaSidecarError(det.status.value, det.message)
+                caps = candidate.start_session()
+                self._adapter = candidate
+                self._config_key = key
+                self._last_caps = dict(caps) if isinstance(caps, dict) else {}
+                self._leases = 1
+                return candidate, dict(self._last_caps)
+
+        # Outside lock when reusing an existing running sidecar so concurrent HTTP I/O never stalls
+        if refresh_caps:
+            try:
+                fresh = adapter.get_capabilities()
+                with self._lock:
+                    if isinstance(fresh, dict):
+                        self._last_caps = dict(fresh)
+                return adapter, fresh
+            except Exception:
+                self.release()
+                raise
+        return adapter, cached_caps
+
+    def release(self) -> None:
+        adapter_to_stop: NonokaExternalAdapter | None = None
+        with self._lock:
+            if self._leases > 0:
+                self._leases -= 1
+            if self._leases == 0 and self._adapter is not None:
+                adapter_to_stop = self._adapter
+                self._adapter = None
+                self._config_key = None
+                self._last_caps = {}
+        if adapter_to_stop is not None:
+            adapter_to_stop.stop_session()
+
+    def shutdown(self) -> None:
+        adapter_to_stop: NonokaExternalAdapter | None = None
+        with self._lock:
+            self._leases = 0
+            if self._adapter is not None:
+                adapter_to_stop = self._adapter
+                self._adapter = None
+                self._config_key = None
+                self._last_caps = {}
+        if adapter_to_stop is not None:
+            adapter_to_stop.stop_session()
+
+    @contextlib.contextmanager
+    def lease(
+        self,
+        detector: NonokaDetector,
+        *,
+        startup_timeout_sec: float = 25.0,
+        refresh_caps: bool = False,
+    ) -> Iterator[tuple[NonokaExternalAdapter, dict[str, Any]]]:
+        adapter, caps = self.acquire(
+            detector,
+            startup_timeout_sec=startup_timeout_sec,
+            refresh_caps=refresh_caps,
+        )
+        try:
+            yield adapter, caps
+        finally:
+            self.release()
+
+
+class ManagedNonokaAdapter(SubtitleEngineAdapter):
+    """`SubtitleEngineAdapter` view backed by a shared `NonokaSessionManager` lease."""
+
+    def __init__(
+        self,
+        manager: NonokaSessionManager,
+        detector: NonokaDetector,
+        *,
+        startup_timeout_sec: float = 25.0,
+    ) -> None:
+        self._manager = manager
+        self._detector = detector
+        self._startup_timeout_sec = startup_timeout_sec
+        self._adapter: NonokaExternalAdapter | None = None
+        self._held = False
+
+    def detect(self) -> EngineDetectionResult:
+        return self._detector.detect()
+
+    def start_session(self) -> dict[str, Any]:
+        if self._held and self._adapter is not None:
+            return self._adapter.get_capabilities()
+        adapter, caps = self._manager.acquire(
+            self._detector,
+            startup_timeout_sec=self._startup_timeout_sec,
+        )
+        self._adapter = adapter
+        self._held = True
+        return caps
+
+    def stop_session(self) -> None:
+        if not self._held:
+            return
+        self._held = False
+        self._adapter = None
+        self._manager.release()
+
+    def _require(self) -> NonokaExternalAdapter:
+        if not self._held or self._adapter is None:
+            raise NonokaSidecarError("not_running", "Nonoka sidecar session is not active")
+        return self._adapter
+
+    def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
+        return self._require().start_task(req)
+
+    def get_task_status(self, task_id: str) -> dict[str, Any]:
+        return self._require().get_task_status(task_id)
+
+    def get_task_events(self, task_id: str, after: int = 0) -> dict[str, Any]:
+        return self._require().get_task_events(task_id, after=after)
+
+    def get_document(self, video_id: str) -> dict[str, Any]:
+        return self._require().get_document(video_id)
+
+    def save_document(self, video_id: str, document: dict[str, Any]) -> dict[str, Any]:
+        return self._require().save_document(video_id, document)
+
+    def llm_complete(
+        self,
+        *,
+        role: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 2048,
+        temperature: float | None = None,
+    ) -> dict[str, Any]:
+        return self._require().llm_complete(
+            role=role,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )

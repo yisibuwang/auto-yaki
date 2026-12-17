@@ -1136,6 +1136,85 @@ def test_external_protocol_contracts_nonoka_finesub_progress_and_smart_retry(tmp
     assert resumed.json()["error_msg"] == ""
 
 
+def test_shared_nonoka_session_manager_prevents_second_sidecar_spawn_mid_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.adapters import nonoka_sidecar
+    from app.adapters.base import EngineDetectionResult
+    from app.adapters.nonoka_detector import NonokaDetector
+    from app.adapters.nonoka_sidecar import ManagedNonokaAdapter
+    from app.db.models import NonokaStatus
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    sessions = app.state.nonoka_sessions
+
+    counters = {"starts": 0, "stops": 0, "running": False, "settings_reads": 0, "caps_reads": 0}
+
+    def _fake_detect(self: Any) -> EngineDetectionResult:
+        return EngineDetectionResult(status=NonokaStatus.READY, message="ready")
+
+    def _fake_start(self: Any) -> dict[str, Any]:
+        counters["starts"] += 1
+        counters["running"] = True
+        return {"transcription_engines": [{"id": "moss-pro", "label": "MOSS Pro"}], "devices": []}
+
+    def _fake_stop(self: Any) -> None:
+        counters["stops"] += 1
+        counters["running"] = False
+
+    def _fake_get_caps(self: Any) -> dict[str, Any]:
+        counters["caps_reads"] += 1
+        return {"transcription_engines": [{"id": "moss-pro", "label": "MOSS Pro"}], "devices": []}
+
+    def _fake_get_settings(self: Any) -> dict[str, Any]:
+        counters["settings_reads"] += 1
+        return {"llmReady": True, "modelRouting": {"providers": [], "defaultRoute": {}, "taskRoutes": []}}
+
+    def _fake_update_keys(self: Any, keys: dict[str, Any]) -> dict[str, Any]:
+        return {"llmReady": True, "updated": list(keys.keys())}
+
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "detect", _fake_detect)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "is_running", property(lambda self: counters["running"]))
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "start_session", _fake_start)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "stop_session", _fake_stop)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "get_capabilities", _fake_get_caps)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "get_settings", _fake_get_settings)
+    monkeypatch.setattr(nonoka_sidecar.NonokaExternalAdapter, "update_settings_keys", _fake_update_keys)
+
+    # 1) SerialWorker starts an AI task -> acquires Lease #1 and spawns Sidecar #1
+    worker_adapter = ManagedNonokaAdapter(sessions, NonokaDetector())
+    worker_adapter.start_session()
+    assert counters["starts"] == 1
+    assert counters["stops"] == 0
+    assert sessions.active_leases == 1
+
+    # 2) User switches to SettingsPage mid-task -> GET/PUT nonoka-settings & GET capabilities
+    r1 = client.get("/api/system/nonoka-settings")
+    assert r1.status_code == 200
+    r2 = client.put("/api/system/nonoka-settings", json={"keys": {"LLM_DEFAULT_PROVIDER": "local-agy"}})
+    assert r2.status_code == 200
+    r3 = client.get("/api/system/nonoka-capabilities")
+    assert r3.status_code == 200
+
+    # CRITICAL: Zero extra sidecars spawned, and worker's running sidecar was NEVER stopped!
+    assert counters["starts"] == 1
+    assert counters["stops"] == 0
+    assert counters["settings_reads"] == 2
+    assert counters["caps_reads"] == 1
+    assert sessions.active_leases == 1
+    assert sessions.is_running is True
+
+    # 3) Worker finishes AI task (and even redundant stop_session calls are idempotent)
+    worker_adapter.stop_session()
+    worker_adapter.stop_session()
+    assert sessions.active_leases == 0
+    assert counters["stops"] == 1
+    assert sessions.is_running is False
+
+
+
 
 
 

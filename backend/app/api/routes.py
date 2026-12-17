@@ -29,11 +29,12 @@ from ..adapters.nonoka_library import (
     probe_media_info,
     register_in_nonoka_library,
 )
-from ..adapters.nonoka_sidecar import NonokaExternalAdapter
+from ..adapters.nonoka_sidecar import NonokaSessionManager, NonokaSidecarError
 from ..config import AppConfig
 from ..db.models import (
     BILIBILI_PARTITIONS,
     CleanupPolicy,
+    NonokaStatus,
     PublishMode,
     PublishTemplateCreate,
     PublishTemplateUpdate,
@@ -183,9 +184,11 @@ def create_router(
     events: EventHub,
     *,
     autostart: AutostartManager | None = None,
+    nonoka_sessions: NonokaSessionManager | None = None,
 ) -> APIRouter:
     router = APIRouter()
     autostart_mgr = autostart or AutostartManager()
+    session_mgr = nonoka_sessions or NonokaSessionManager()
     tool_install_state: dict[str, dict[str, Any]] = {}
     tool_install_lock = threading.Lock()
 
@@ -308,60 +311,57 @@ def create_router(
         proxy = resolve_effective_proxy(repo)
         return check_github_update(current_version=APP_VERSION, proxy=proxy)
 
+    _UNAVAILABLE_NONOKA_CODES = {
+        NonokaStatus.NOT_INSTALLED.value,
+        NonokaStatus.RUNTIME_INCOMPLETE.value,
+        NonokaStatus.CONFLICT_DESKTOP_RUNNING.value,
+    }
+
     @router.get("/api/system/nonoka-settings")
     def get_nonoka_settings() -> dict[str, Any]:
-        """Strictly read Nonoka Sub X live global LLM provider/model routing settings."""
-        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
-        det = adapter.detect()
-        if not det.can_run_ai:
-            raise HTTPException(status_code=503, detail=det.message)
+        """Strictly read Nonoka Sub X live global LLM provider/model routing settings (sharing active sidecar)."""
         try:
-            adapter.start_session()
-            return adapter.get_settings()
+            with session_mgr.lease(_build_detector(), startup_timeout_sec=20.0, refresh_caps=False) as (adapter, _caps):
+                return adapter.get_settings()
+        except NonokaSidecarError as exc:
+            status_code = 503 if exc.code in _UNAVAILABLE_NONOKA_CODES else 502
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        finally:
-            adapter.stop_session()
 
     @router.put("/api/system/nonoka-settings")
     def update_nonoka_settings(payload: NonokaSettingsUpdatePayload) -> dict[str, Any]:
-        """Strictly write LLM provider/model route & key changes back to Nonoka Sub X."""
-        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
-        det = adapter.detect()
-        if not det.can_run_ai:
-            raise HTTPException(status_code=503, detail=det.message)
+        """Strictly write LLM provider/model route & key changes back to Nonoka Sub X (sharing active sidecar)."""
         try:
-            adapter.start_session()
-            return adapter.update_settings_keys(payload.keys)
+            with session_mgr.lease(_build_detector(), startup_timeout_sec=20.0, refresh_caps=False) as (adapter, _caps):
+                return adapter.update_settings_keys(payload.keys)
+        except NonokaSidecarError as exc:
+            status_code = 503 if exc.code in _UNAVAILABLE_NONOKA_CODES else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            adapter.stop_session()
 
     @router.get("/api/system/nonoka-capabilities")
     def nonoka_capabilities() -> dict[str, Any]:
-        """Query the user's installed external Nonoka Sub X for live ASR engines & LLM models."""
-        adapter = NonokaExternalAdapter(_build_detector(), startup_timeout_sec=20.0)
-        detection = adapter.detect()
-        if not detection.can_run_ai:
-            raise HTTPException(status_code=503, detail=detection.message)
+        """Query the user's installed external Nonoka Sub X for live ASR engines & LLM models (sharing active sidecar)."""
         try:
-            caps = adapter.start_session()
-            settings_data = {}
-            try:
-                settings_data = adapter.get_settings()
-            except Exception:  # noqa: BLE001
+            with session_mgr.lease(_build_detector(), startup_timeout_sec=20.0, refresh_caps=True) as (adapter, caps):
                 settings_data = {}
-            return {
-                "transcription_engines": caps.get("transcription_engines") or [],
-                "correction_engines": caps.get("correction_engines") or [],
-                "devices": caps.get("devices") or [],
-                "settings": settings_data,
-            }
+                try:
+                    settings_data = adapter.get_settings()
+                except Exception:  # noqa: BLE001
+                    settings_data = {}
+                return {
+                    "transcription_engines": caps.get("transcription_engines") or [],
+                    "correction_engines": caps.get("correction_engines") or [],
+                    "devices": caps.get("devices") or [],
+                    "settings": settings_data,
+                }
+        except NonokaSidecarError as exc:
+            status_code = 503 if exc.code in _UNAVAILABLE_NONOKA_CODES else 502
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        finally:
-            adapter.stop_session()
 
     # ------------------------------------------------------------------
     # Tool Catalog & One-Click Downloader

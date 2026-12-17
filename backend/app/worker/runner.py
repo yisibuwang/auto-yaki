@@ -18,7 +18,7 @@ from ..adapters.nonoka_library import (
     is_valid_nonoka_media_id,
     register_in_nonoka_library,
 )
-from ..adapters.nonoka_sidecar import NonokaExternalAdapter
+from ..adapters.nonoka_sidecar import ManagedNonokaAdapter, NonokaSessionManager
 from ..config import AppConfig
 from ..db.models import VideoRecord, VideoStatus, VtuberRecord
 from ..db.repository import Repository, utc_now_iso
@@ -132,6 +132,7 @@ class SerialWorker:
         adapter_factory: Callable[[], SubtitleEngineAdapter] | None = None,
         renderer_factory: Callable[[], VideoRenderer] | None = None,
         embedding_extractor: Callable[[Path, float, float], list[float]] | None = None,
+        nonoka_sessions: NonokaSessionManager | None = None,
     ) -> None:
         self.config = config
         self.repo = repo
@@ -141,6 +142,7 @@ class SerialWorker:
         self._adapter_factory = adapter_factory
         self._renderer_factory = renderer_factory
         self._embedding_extractor = embedding_extractor
+        self._nonoka_sessions = nonoka_sessions or NonokaSessionManager()
         self._stop_event = threading.Event()
         self._paused = threading.Event()
         self._thread: threading.Thread | None = None
@@ -211,7 +213,7 @@ class SerialWorker:
                 ),
                 extra_args=str(fs_cfg.get("extra_args") or ""),
             )
-        return NonokaExternalAdapter(self._build_detector())
+        return ManagedNonokaAdapter(self._nonoka_sessions, self._build_detector())
 
     def _get_renderer(self) -> VideoRenderer:
         if self._renderer_factory is not None:
@@ -412,6 +414,9 @@ class SerialWorker:
             task_id = str(snapshot.get("task_id") or "")
             cursor = 0
             last_pct = 0.0
+            last_prog_sig: tuple[str, float, str] | None = None
+            last_prog_emit = 0.0
+            last_event_msg = ""
 
             while True:
                 if self._stop_event.is_set():
@@ -429,27 +434,35 @@ class SerialWorker:
                     cursor = max(cursor, next_cursor)
                 for ev in ev_resp.get("events") or []:
                     cursor = max(cursor, int(ev.get("cursor") or cursor))
+                    ev_payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                    if ev.get("type") in {"warning", "failed"} and ev_payload.get("message"):
+                        last_event_msg = str(ev_payload["message"])
                     self.events.publish(
                         "task.log",
                         {"video_id": video.id, "stage": "ai", "event": ev},
                     )
-                self.events.publish(
-                    "task.progress",
-                    {
-                        "video_id": video.id,
-                        "stage": "ai",
-                        "substage": stage_name,
-                        "progress_pct": pct,
-                        "line": prog_msg,
-                    },
-                )
+                sig = (stage_name, round(pct, 1), prog_msg)
+                now_mono = time.monotonic()
+                if sig != last_prog_sig or (now_mono - last_prog_emit) >= 20.0:
+                    last_prog_sig = sig
+                    last_prog_emit = now_mono
+                    self.events.publish(
+                        "task.progress",
+                        {
+                            "video_id": video.id,
+                            "stage": "ai",
+                            "substage": stage_name,
+                            "progress_pct": pct,
+                            "line": prog_msg,
+                        },
+                    )
 
                 if state == "completed":
                     break
                 if state in {"failed", "cancelled", "interrupted"}:
                     err_obj = snap.get("error") or {}
                     err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                    raise RuntimeError(f"Nonoka task {state}: {err_msg or 'unknown error'}")
+                    raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
                 time.sleep(self._ai_poll_interval_sec)
 
             # Fetch projected document & cache locally so subsequent stages work even if Nonoka closes.

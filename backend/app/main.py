@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .adapters.nonoka_sidecar import NonokaSessionManager
 from .api.routes import create_router
 from .config import AppConfig
 from .db.database import Database
@@ -47,7 +48,8 @@ def create_app(
     db = Database(cfg.db_path)
     repo = Repository(db)
     events = EventHub()
-    worker = SerialWorker(cfg, repo, events)
+    nonoka_sessions = NonokaSessionManager()
+    worker = SerialWorker(cfg, repo, events, nonoka_sessions=nonoka_sessions)
     scheduler = PollScheduler(cfg, repo, events)
     autostart = AutostartManager()
 
@@ -64,6 +66,7 @@ def create_app(
         finally:
             scheduler.stop()
             worker.stop()
+            nonoka_sessions.shutdown()
 
     app = FastAPI(title="Auto-Yaki Core Daemon", version="1.0.0", lifespan=lifespan)
     app.add_middleware(
@@ -73,13 +76,16 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(create_router(cfg, repo, worker, scheduler, events, autostart=autostart))
+    app.include_router(
+        create_router(cfg, repo, worker, scheduler, events, autostart=autostart, nonoka_sessions=nonoka_sessions)
+    )
     app.state.config = cfg
     app.state.repo = repo
     app.state.worker = worker
     app.state.scheduler = scheduler
     app.state.events = events
     app.state.autostart = autostart
+    app.state.nonoka_sessions = nonoka_sessions
 
     dist_dir = frontend_dist if frontend_dist is not None else resolve_frontend_dist()
     if dist_dir is not None and (dist_dir / "index.html").is_file():

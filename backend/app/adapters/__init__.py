@@ -11,14 +11,21 @@ from .nonoka_library import (
     launch_nonoka_desktop,
     register_in_nonoka_library,
 )
-from .nonoka_sidecar import NonokaExternalAdapter, NonokaSidecarError
+from .nonoka_sidecar import (
+    ManagedNonokaAdapter,
+    NonokaExternalAdapter,
+    NonokaSessionManager,
+    NonokaSidecarError,
+)
 
 __all__ = [
     "EngineDetectionResult",
     "FinesubDetector",
     "FinesubExternalAdapter",
+    "ManagedNonokaAdapter",
     "NonokaDetector",
     "NonokaExternalAdapter",
+    "NonokaSessionManager",
     "NonokaSidecarError",
     "SubtitleEngineAdapter",
     "SubtitleTaskRequest",
