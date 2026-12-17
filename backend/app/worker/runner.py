@@ -453,7 +453,7 @@ class SerialWorker:
                 raise FileNotFoundError("Subtitle EditDocument not found in Nonoka or local cache")
 
             style_raw = self.repo.get_setting("subtitle_style", {}) or {}
-            profile = StyleProfile(**style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
+            profile = StyleProfile.model_validate(style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
 
             # Optional Phase 4 multi-VTB voiceprint matching for collab tracks
             track_speaker_colors: dict[str, tuple[str, str]] = {}
@@ -491,7 +491,7 @@ class SerialWorker:
                 secondary_color=vtuber.secondary_color if vtuber else "#6B7280",
                 track_speaker_colors=track_speaker_colors or None,
                 profile=profile,
-                show_source_lane=bool(style_raw.get("show_source_lane", True)),
+                show_source_lane=None if profile.ja is not None else bool(style_raw.get("show_source_lane", True)),
             )
 
             # Write colorized document back to Nonoka & register in Nonoka's Home Library (`library.json`)
@@ -656,6 +656,7 @@ class SerialWorker:
                 published_at=published,
                 vtuber_name=vtuber.name if vtuber else "",
                 title_prefix=tpl.title_prefix if tpl else "【AI熟肉】",
+                title_template=tpl.title_template if tpl else "",
                 desc_template=tpl.desc_template if tpl else "",
                 adapter=llm_adapter,
             )

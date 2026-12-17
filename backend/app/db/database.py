@@ -38,11 +38,21 @@ CREATE TABLE IF NOT EXISTS publish_templates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     title_prefix TEXT NOT NULL DEFAULT '【AI熟肉】',
+    title_template TEXT NOT NULL DEFAULT '{prefix}{vtuber_name}｜{title_zh}',
     desc_template TEXT NOT NULL DEFAULT '',
     bili_tid INTEGER NOT NULL DEFAULT 21,
     bili_tags_json TEXT NOT NULL DEFAULT '["VTuber","AI熟肉"]',
     publish_mode TEXT NOT NULL DEFAULT 'private',
     delay_hours INTEGER NOT NULL DEFAULT 8,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_presets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    style_json TEXT NOT NULL,
     is_default INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -131,10 +141,15 @@ class Database:
     def _init_schema(self) -> None:
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Safe migration for existing databases created before publish_template_id existed
+            # Safe migrations for existing databases
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(vtubers)").fetchall()}
             if "publish_template_id" not in cols:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN publish_template_id INTEGER")
+            tpl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(publish_templates)").fetchall()}
+            if "title_template" not in tpl_cols:
+                conn.execute(
+                    "ALTER TABLE publish_templates ADD COLUMN title_template TEXT NOT NULL DEFAULT '{prefix}{vtuber_name}｜{title_zh}'"
+                )
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

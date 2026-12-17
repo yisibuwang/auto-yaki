@@ -781,5 +781,112 @@ def test_bilibili_tv_qr_login_flow_and_biliup_cookies_format(
     assert saved_json["cookie_info"]["cookies"][0]["name"] == "SESSDATA"
 
 
+def test_monitor_interval_granular_subtitle_presets_and_title_template(tmp_path: Path) -> None:
+    from app.pipeline.ass_colorizer import LaneStyle, StyleProfile, colorize_document, render_document_to_ass
+    from app.pipeline.metadata import build_compliant_title
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # 1) Monitor interval & cooldown hot-update via /api/settings
+    st0 = client.get("/api/system/status").json()
+    assert st0["monitor"]["poll_interval_minutes"] == 15
+    assert st0["monitor"]["post_stream_cooldown_minutes"] == 20
+
+    upd = client.put(
+        "/api/settings",
+        json={"values": {"monitor": {"poll_interval_minutes": 5, "post_stream_cooldown_minutes": 10}}},
+    )
+    assert upd.status_code == 200
+    st1 = client.get("/api/system/status").json()
+    assert st1["monitor"]["poll_interval_minutes"] == 5
+    assert st1["monitor"]["post_stream_cooldown_minutes"] == 10
+    assert app.state.scheduler.config.poll_interval_minutes == 5
+
+    # 2) System fonts endpoint & subtitle presets CRUD
+    fonts = client.get("/api/system/fonts")
+    assert fonts.status_code == 200
+    assert "Noto Sans SC" in fonts.json()
+
+    presets = client.get("/api/subtitle-presets").json()
+    assert len(presets) == 1
+    assert presets[0]["is_default"] is True
+
+    custom_style = {
+        "zh": LaneStyle(
+            visible=True,
+            font="方正准圆_GBK",
+            fontsize=70,
+            spacing=1.5,
+            bold=True,
+            italic=True,
+            underline=True,
+            strikeout=False,
+            alignment=8,  # Top-Center
+            margin_v=48,
+            margin_lr=60,
+            text_color_mode="fixed",
+            text_color="#FFFFFF",
+            outline_color_mode="oshi",
+            outline=4.0,
+            shadow=2.0,
+            shadow_alpha=64,
+        ).model_dump(),
+        "ja": LaneStyle(visible=False).model_dump(),
+    }
+    created_p = client.post("/api/subtitle-presets", json={"name": "顶部大圆体单中文", "style": custom_style})
+    assert created_p.status_code == 201
+    pid = created_p.json()["id"]
+    assert client.patch(f"/api/subtitle-presets/{pid}", json={"name": "顶部大圆体V2"}).json()["name"] == "顶部大圆体V2"
+
+    # Verify granular ASS style generation honors alignment=8, italic/underline, spacing, margin_v=48, and ja.visible=False
+    prof = StyleProfile.model_validate(custom_style)
+    doc = {
+        "schema": 1,
+        "rev": 1,
+        "video_id": "loc_112233445566",
+        "title": "Test",
+        "subtitles": [{"t0": 0.5, "t1": 2.5, "ja": "テスト", "zh": "测试中文"}],
+        "track_meta": {"name": "s0", "ja": {"hidden": False, "style": "origin"}, "zh": {"hidden": False, "style": "cn"}},
+        "tracks": [],
+        "effects": [],
+        "styles": "",
+    }
+    colored = colorize_document(doc, main_speaker_name="测试VTB", primary_color="#38BDF8", profile=prof)
+    assert colored["track_meta"]["zh"]["hidden"] is False
+    assert colored["track_meta"]["ja"]["hidden"] is True
+    ass_out = render_document_to_ass(colored, title="Granular", profile=prof)
+    assert "Style: Main_CN,方正准圆_GBK,70,&H00FFFFFF,&H000000FF,&H00F8BD38,&H40000000,-1,-1,-1,0,100,100,1.5,0,1,4.0,2.0,8,60,60,48,1" in ass_out
+    assert "测试中文" in ass_out
+    assert "テスト" not in ass_out
+
+    assert client.delete(f"/api/subtitle-presets/{pid}").status_code == 200
+
+    # 3) Publish title template placeholders & CRUD
+    t1 = build_compliant_title(
+        "深夜歌回精选",
+        prefix="【AI熟肉】",
+        vtuber_name="星街彗星",
+        title_template="{prefix}[{date}] {vtuber_name} - {title_zh} ({orig_title})",
+        orig_title="【歌枠】Midnight",
+        published_at="2026-12-17T10:00:00Z",
+    )
+    assert t1 == "【AI熟肉】[2026-12-17] 星街彗星 - 深夜歌回精选 (【歌枠】Midnight)"
+
+    tpl_resp = client.post(
+        "/api/publish-templates",
+        json={
+            "name": "日期标题模板",
+            "title_prefix": "【熟肉】",
+            "title_template": "{prefix}[{date}] {vtuber_name}｜{title_zh}",
+            "bili_tid": 21,
+        },
+    )
+    assert tpl_resp.status_code == 201
+    assert tpl_resp.json()["title_template"] == "{prefix}[{date}] {vtuber_name}｜{title_zh}"
+
+
+
 
 

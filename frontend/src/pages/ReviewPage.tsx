@@ -84,12 +84,26 @@ export const ReviewPage: React.FC<Props> = ({
     const tpl = templates.find((t) => t.id === tplId);
     if (!tpl || !bundle) return;
     const baseTitle = titleZh.replace(/^【[^】]+】/, "").trim() || bundle.video.title_orig;
-    const nextTitle = tpl.title_prefix ? `${tpl.title_prefix}${baseTitle}` : baseTitle;
+    const vtbName = bundle.vtuber?.name || "";
+    const dateStr = (bundle.video.published_at || "").slice(0, 10);
+    const tplTitleStr = tpl.title_template || "{prefix}{vtuber_name}｜{title_zh}";
+    let nextTitle = tplTitleStr
+      .replaceAll("{prefix}", tpl.title_prefix || "")
+      .replaceAll("{vtuber_name}", vtbName)
+      .replaceAll("{author}", vtbName)
+      .replaceAll("{title_zh}", baseTitle)
+      .replaceAll("{orig_title}", bundle.video.title_orig || "")
+      .replaceAll("{date}", dateStr)
+      .replaceAll("｜｜", "｜")
+      .replace(/^[｜|\s]+|[｜|\s]+$/g, "");
+    if (!nextTitle) {
+      nextTitle = tpl.title_prefix ? `${tpl.title_prefix}${baseTitle}` : baseTitle;
+    }
     const renderedDesc = tpl.desc_template
       .replaceAll("{summary}", "")
       .replaceAll("{orig_title}", bundle.video.title_orig || "")
-      .replaceAll("{author}", bundle.vtuber?.name || "")
-      .replaceAll("{vtuber_name}", bundle.vtuber?.name || "")
+      .replaceAll("{author}", vtbName)
+      .replaceAll("{vtuber_name}", vtbName)
       .replaceAll("{published_at}", bundle.video.published_at || "")
       .replaceAll("{source_url}", bundle.video.source_url || "")
       .trim();

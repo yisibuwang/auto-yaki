@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Mapping
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 ASS_FORMAT_HEADER = (
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
@@ -62,7 +62,80 @@ def _escape_ass_text(text: str) -> str:
     )
 
 
+class LaneStyle(BaseModel):
+    """Granular ASS typography, color, outline, shadow, and position config for a single lane (zh or ja)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    visible: bool = True
+    font: str = "Noto Sans SC"
+    fontsize: int = Field(default=62, ge=12, le=180)
+    spacing: float = Field(default=0.0, ge=-10.0, le=40.0)
+    bold: bool = True
+    italic: bool = False
+    underline: bool = False
+    strikeout: bool = False
+    alignment: int = Field(default=2, ge=1, le=9)  # ASS numpad 1..9
+    margin_v: int = Field(default=36, ge=0, le=600)
+    margin_lr: int = Field(default=40, ge=0, le=400)
+    text_color_mode: str = "fixed"  # "fixed" | "oshi"
+    text_color: str = "#FFFFFF"
+    outline_color_mode: str = "oshi"  # "oshi" | "fixed"
+    outline_color: str = "#181818"
+    outline: float = Field(default=3.5, ge=0.0, le=16.0)
+    shadow: float = Field(default=1.2, ge=0.0, le=16.0)
+    shadow_alpha: int = Field(default=128, ge=0, le=255)
+    back_color: str = "#000000"
+
+
+def default_zh_lane() -> LaneStyle:
+    return LaneStyle(
+        visible=True,
+        font="Noto Sans SC",
+        fontsize=62,
+        spacing=0.0,
+        bold=True,
+        alignment=2,
+        margin_v=36,
+        margin_lr=40,
+        text_color_mode="fixed",
+        text_color="#FFFFFF",
+        outline_color_mode="oshi",
+        outline_color="#181818",
+        outline=3.5,
+        shadow=1.2,
+        shadow_alpha=128,
+        back_color="#000000",
+    )
+
+
+def default_ja_lane() -> LaneStyle:
+    return LaneStyle(
+        visible=True,
+        font="Noto Sans JP",
+        fontsize=38,
+        spacing=0.0,
+        bold=False,
+        alignment=2,
+        margin_v=104,
+        margin_lr=40,
+        text_color_mode="fixed",
+        text_color="#FFFFFF",
+        outline_color_mode="oshi",
+        outline_color="#181818",
+        outline=2.4,
+        shadow=1.2,
+        shadow_alpha=128,
+        back_color="#000000",
+    )
+
+
 class StyleProfile(BaseModel):
+    """Unified subtitle style configuration (supports both granular `zh`/`ja` lanes and legacy flat fields)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Legacy flat fields (kept for full backward compatibility)
     font_cn: str = "Noto Sans SC"
     font_jp: str = "Noto Sans JP"
     fontsize_cn: int = 62
@@ -72,30 +145,88 @@ class StyleProfile(BaseModel):
     margin_v_jp: int = 104
     play_res_x: int = 1920
     play_res_y: int = 1080
+    # Granular per-lane overrides
+    zh: LaneStyle | None = None
+    ja: LaneStyle | None = None
+
+    def resolve_lanes(self, *, show_source_lane: bool | None = None) -> tuple[LaneStyle, LaneStyle]:
+        """Resolve effective `(zh_lane, ja_lane)` from granular settings or legacy flat fields."""
+        if self.zh is not None:
+            zh_lane = self.zh
+        else:
+            use_oshi_text = self.color_mode == "primary"
+            zh_lane = LaneStyle(
+                visible=True,
+                font=self.font_cn,
+                fontsize=self.fontsize_cn,
+                bold=True,
+                alignment=2,
+                margin_v=self.margin_v_cn,
+                margin_lr=40,
+                text_color_mode="oshi" if use_oshi_text else "fixed",
+                text_color="#FFFFFF",
+                outline_color_mode="fixed" if use_oshi_text else "oshi",
+                outline_color="#181818",
+                outline=3.5,
+                shadow=1.2,
+                shadow_alpha=128,
+            )
+
+        if self.ja is not None:
+            ja_lane = self.ja
+            if show_source_lane is False and self.ja.visible:
+                # Honor explicit caller override only when granular `ja` was not explicitly saved
+                ja_lane = self.ja
+        else:
+            use_oshi_text = self.color_mode == "primary"
+            ja_lane = LaneStyle(
+                visible=True if show_source_lane is None else bool(show_source_lane),
+                font=self.font_jp,
+                fontsize=self.fontsize_jp,
+                bold=False,
+                alignment=2,
+                margin_v=self.margin_v_jp,
+                margin_lr=40,
+                text_color_mode="oshi" if use_oshi_text else "fixed",
+                text_color="#FFFFFF",
+                outline_color_mode="fixed" if use_oshi_text else "oshi",
+                outline_color="#181818",
+                outline=2.4,
+                shadow=1.2,
+                shadow_alpha=128,
+            )
+        return zh_lane, ja_lane
 
 
-def _build_style_line(
-    name: str,
-    *,
-    font: str,
-    fontsize: int,
-    accent_hex: str,
-    color_mode: str,
-    margin_v: int,
-    outline: float,
-    bold: int = -1,
-) -> str:
-    accent = hex_to_ass_color(accent_hex, alpha=0)
-    white = "&H00FFFFFF"
-    dark_outline = "&H00181818"
-    shadow = "&H80000000"
-    if color_mode == "primary":
-        primary, outline_col = accent, dark_outline
-    else:
-        primary, outline_col = white, accent
+def _safe_ass_color(hex_color: str, fallback_hex: str, alpha: int = 0) -> str:
+    try:
+        return hex_to_ass_color(hex_color, alpha=alpha)
+    except ValueError:
+        return hex_to_ass_color(fallback_hex, alpha=alpha)
+
+
+def _build_lane_style_line(name: str, lane: LaneStyle, *, accent_hex: str) -> str:
+    accent = _safe_ass_color(accent_hex, "#FF7EB6", alpha=0)
+    primary = (
+        accent
+        if lane.text_color_mode == "oshi"
+        else _safe_ass_color(lane.text_color, "#FFFFFF", alpha=0)
+    )
+    outline_col = (
+        accent
+        if lane.outline_color_mode == "oshi"
+        else _safe_ass_color(lane.outline_color, "#181818", alpha=0)
+    )
+    back_col = _safe_ass_color(lane.back_color, "#000000", alpha=lane.shadow_alpha)
+    bold_flag = -1 if lane.bold else 0
+    italic_flag = -1 if lane.italic else 0
+    underline_flag = -1 if lane.underline else 0
+    strike_flag = -1 if lane.strikeout else 0
+    spacing_str = f"{lane.spacing:g}" if lane.spacing != 0 else "0"
     return (
-        f"Style: {name},{font},{fontsize},{primary},&H000000FF,{outline_col},{shadow},"
-        f"{bold},0,0,0,100,100,0,0,1,{outline:.1f},1.2,2,40,40,{margin_v},1"
+        f"Style: {name},{lane.font},{lane.fontsize},{primary},&H000000FF,{outline_col},{back_col},"
+        f"{bold_flag},{italic_flag},{underline_flag},{strike_flag},100,100,{spacing_str},0,1,"
+        f"{lane.outline:.1f},{lane.shadow:.1f},{lane.alignment},{lane.margin_lr},{lane.margin_lr},{lane.margin_v},1"
     )
 
 
@@ -108,33 +239,12 @@ def build_styles_section(
 ) -> str:
     """Generate a Nonoka-compatible `[V4+ Styles]` stylesheet."""
     prof = profile or StyleProfile()
+    zh_lane, ja_lane = prof.resolve_lanes()
     lines = ["[V4+ Styles]", ASS_FORMAT_HEADER]
 
     def _add_pair(cn_name: str, jp_name: str, color_hex: str) -> None:
-        lines.append(
-            _build_style_line(
-                cn_name,
-                font=prof.font_cn,
-                fontsize=prof.fontsize_cn,
-                accent_hex=color_hex,
-                color_mode=prof.color_mode,
-                margin_v=prof.margin_v_cn,
-                outline=3.5,
-                bold=-1,
-            )
-        )
-        lines.append(
-            _build_style_line(
-                jp_name,
-                font=prof.font_jp,
-                fontsize=prof.fontsize_jp,
-                accent_hex=color_hex,
-                color_mode=prof.color_mode,
-                margin_v=prof.margin_v_jp,
-                outline=2.4,
-                bold=0,
-            )
-        )
+        lines.append(_build_lane_style_line(cn_name, zh_lane, accent_hex=color_hex))
+        lines.append(_build_lane_style_line(jp_name, ja_lane, accent_hex=color_hex))
 
     # Default Nonoka aliases + explicit main/guest styles
     _add_pair("cn", "origin", primary_color)
@@ -156,13 +266,14 @@ def colorize_document(
     secondary_color: str = "#6B7280",
     track_speaker_colors: Mapping[str, tuple[str, str]] | None = None,
     profile: StyleProfile | None = None,
-    show_source_lane: bool = True,
+    show_source_lane: bool | None = None,
 ) -> dict[str, Any]:
-    """Return a copy of a Nonoka EditDocument with speaker colors bound to styles.
+    """Return a copy of a Nonoka EditDocument with speaker colors & granular lane visibility bound to styles."""
+    prof = profile or StyleProfile()
+    zh_lane, ja_lane = prof.resolve_lanes(show_source_lane=show_source_lane)
+    zh_hidden = not zh_lane.visible
+    ja_hidden = not ja_lane.visible
 
-    `track_speaker_colors` optionally maps `track_id` (e.g. `"diar1"`) -> `(display_name, hex_color)`
-    for Phase 4 voiceprint-matched multi-VTB collabs. Unmapped tracks use `Guest_CN` / `Guest_JP`.
-    """
     updated = copy.deepcopy(dict(document))
 
     extra_colors: dict[str, str] = {}
@@ -173,13 +284,13 @@ def colorize_document(
         primary_color=primary_color,
         secondary_color=secondary_color,
         extra_speaker_colors=extra_colors,
-        profile=profile,
+        profile=prof,
     )
 
     meta = copy.deepcopy(updated.get("track_meta") or {})
     meta["name"] = main_speaker_name
-    meta["zh"] = {**(meta.get("zh") or {}), "hidden": False, "style": "Main_CN"}
-    meta["ja"] = {**(meta.get("ja") or {}), "hidden": not show_source_lane, "style": "Main_JP"}
+    meta["zh"] = {**(meta.get("zh") or {}), "hidden": zh_hidden, "style": "Main_CN"}
+    meta["ja"] = {**(meta.get("ja") or {}), "hidden": ja_hidden, "style": "Main_JP"}
     updated["track_meta"] = meta
 
     tracks = list(updated.get("tracks") or [])
@@ -192,8 +303,8 @@ def colorize_document(
             cn_style, jp_style = f"Spk_{safe_key}_CN", f"Spk_{safe_key}_JP"
         else:
             cn_style, jp_style = "Guest_CN", "Guest_JP"
-        track["zh"] = {**(track.get("zh") or {}), "hidden": False, "style": cn_style}
-        track["ja"] = {**(track.get("ja") or {}), "hidden": not show_source_lane, "style": jp_style}
+        track["zh"] = {**(track.get("zh") or {}), "hidden": zh_hidden, "style": cn_style}
+        track["ja"] = {**(track.get("ja") or {}), "hidden": ja_hidden, "style": jp_style}
     updated["tracks"] = tracks
     return updated
 
@@ -248,13 +359,7 @@ def render_document_to_ass(
                     )
                 )
 
-    main_meta = document.get("track_meta") or {
-        "name": "Main",
-        "ja": {"hidden": False, "style": "Main_JP"},
-        "zh": {"hidden": False, "style": "Main_CN"},
-    }
-    _collect(list(document.get("subtitles") or []), main_meta, 0)
-
+    _collect(list(document.get("subtitles") or []), document.get("track_meta") or {}, 0)
     for idx, track in enumerate(document.get("tracks") or [], start=1):
         _collect(list(track.get("segs") or []), track, idx)
 
@@ -281,60 +386,51 @@ def render_document_to_ass(
 
 
 def render_document_to_srt(document: Mapping[str, Any], *, bilingual: bool = True) -> str:
-    """Export clean SRT archive (preserved even after large video cleanup)."""
-    cues: list[tuple[float, float, str, str]] = []
-    for seg in document.get("subtitles") or []:
-        cues.append(
-            (
-                float(seg.get("t0", 0.0)),
-                float(seg.get("t1", 0.0)),
-                str(seg.get("zh") or "").strip(),
-                str(seg.get("ja") or "").strip(),
-            )
-        )
+    """Compile a Nonoka EditDocument into a standard UTF-8 `.srt` subtitle file."""
+    rows: list[tuple[float, float, str, str]] = []
+
+    def _gather(segments: list[Mapping[str, Any]]) -> None:
+        for seg in segments:
+            t0 = float(seg.get("t0", 0.0))
+            t1 = float(seg.get("t1", t0))
+            if t1 <= t0:
+                continue
+            rows.append((t0, t1, str(seg.get("zh") or "").strip(), str(seg.get("ja") or "").strip()))
+
+    _gather(list(document.get("subtitles") or []))
     for track in document.get("tracks") or []:
-        for seg in track.get("segs") or []:
-            cues.append(
-                (
-                    float(seg.get("t0", 0.0)),
-                    float(seg.get("t1", 0.0)),
-                    str(seg.get("zh") or "").strip(),
-                    str(seg.get("ja") or "").strip(),
-                )
-            )
-    cues.sort(key=lambda c: (c[0], c[1]))
+        _gather(list(track.get("segs") or []))
+
+    rows.sort(key=lambda item: item[0])
     blocks: list[str] = []
-    idx = 1
-    for t0, t1, zh, ja in cues:
-        if t1 <= t0:
+    index = 1
+    for t0, t1, zh, ja in rows:
+        if bilingual:
+            text = "\n".join(part for part in (zh, ja) if part)
+        else:
+            text = zh or ja
+        if not text:
             continue
-        lines = [line for line in ([zh, ja] if bilingual else [zh or ja]) if line]
-        if not lines:
-            continue
-        blocks.append(f"{idx}\n{format_srt_timestamp(t0)} --> {format_srt_timestamp(t1)}\n" + "\n".join(lines))
-        idx += 1
+        blocks.append(f"{index}\n{format_srt_timestamp(t0)} --> {format_srt_timestamp(t1)}\n{text}")
+        index += 1
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
-def sample_subtitle_lines(document: Mapping[str, Any], *, max_samples: int = 6) -> list[dict[str, str]]:
-    """Pick evenly spaced bilingual samples for review UI & phone push notifications."""
-    all_segs: list[Mapping[str, Any]] = list(document.get("subtitles") or [])
+def sample_subtitle_lines(document: Mapping[str, Any], max_samples: int = 8) -> list[dict[str, str]]:
+    """Extract evenly spaced subtitle samples for mobile notification & review workbench."""
+    all_segs: list[dict[str, Any]] = list(document.get("subtitles") or [])
     for track in document.get("tracks") or []:
         all_segs.extend(track.get("segs") or [])
     all_segs.sort(key=lambda s: float(s.get("t0", 0.0)))
-    valid = [s for s in all_segs if str(s.get("zh") or s.get("ja") or "").strip()]
-    if not valid:
+    if not all_segs:
         return []
-    if len(valid) <= max_samples:
-        chosen = valid
-    else:
-        step = (len(valid) - 1) / max(1, max_samples - 1)
-        chosen = [valid[int(round(i * step))] for i in range(max_samples)]
+    step = max(1, len(all_segs) // max(1, max_samples))
+    picked = all_segs[::step][:max_samples]
     return [
         {
-            "time": format_ass_timestamp(float(s.get("t0", 0.0))),
-            "ja": str(s.get("ja") or "").strip(),
-            "zh": str(s.get("zh") or "").strip(),
+            "time": format_ass_timestamp(float(seg.get("t0", 0.0))),
+            "ja": str(seg.get("ja") or "").strip(),
+            "zh": str(seg.get("zh") or "").strip(),
         }
-        for s in chosen
+        for seg in picked
     ]

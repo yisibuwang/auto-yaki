@@ -38,6 +38,8 @@ from ..db.models import (
     PublishTemplateCreate,
     PublishTemplateUpdate,
     SettingsPayload,
+    SubtitlePresetCreate,
+    SubtitlePresetUpdate,
     VideoStatus,
     VtuberCreate,
     VtuberUpdate,
@@ -60,6 +62,7 @@ from ..pipeline.voiceprint import (
 )
 from ..system.autostart import AutostartManager
 from ..system.file_dialog import pick_local_file
+from ..system.fonts import list_system_fonts
 from ..system.process import hidden_subprocess_kwargs
 from ..system.updater import APP_VERSION, check_github_update
 from ..worker.runner import EventHub, SerialWorker
@@ -256,8 +259,40 @@ def create_router(
                 "bilibili": bili_cookie_st,
             },
             "cleanup_policy": cleanup_policy.model_dump(),
+            "monitor": scheduler.get_monitor_config(),
             "data_dir": str(config.data_dir),
         }
+
+    @router.get("/api/system/fonts")
+    def get_system_fonts() -> list[str]:
+        return list_system_fonts()
+
+    @router.get("/api/subtitle-presets")
+    def list_subtitle_presets() -> list[dict[str, Any]]:
+        return [p.model_dump() for p in repo.list_subtitle_presets()]
+
+    @router.post("/api/subtitle-presets", status_code=201)
+    def create_subtitle_preset(payload: SubtitlePresetCreate) -> dict[str, Any]:
+        try:
+            return repo.create_subtitle_preset(payload).model_dump()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="字幕样式模板名称已存在") from exc
+
+    @router.patch("/api/subtitle-presets/{preset_id}")
+    def update_subtitle_preset(preset_id: int, payload: SubtitlePresetUpdate) -> dict[str, Any]:
+        try:
+            updated = repo.update_subtitle_preset(preset_id, payload)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="字幕样式模板名称已存在") from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="字幕样式模板不存在")
+        return updated.model_dump()
+
+    @router.delete("/api/subtitle-presets/{preset_id}")
+    def delete_subtitle_preset(preset_id: int) -> dict[str, bool]:
+        if not repo.delete_subtitle_preset(preset_id):
+            raise HTTPException(status_code=404, detail="字幕样式模板不存在")
+        return {"deleted": True}
 
     @router.get("/api/system/check-update")
     def check_update() -> dict[str, Any]:
@@ -1147,6 +1182,17 @@ def create_router(
             if key == "cleanup_policy":
                 validated = CleanupPolicy(**value)
                 repo.set_setting(key, validated.model_dump())
+            elif key == "monitor" and isinstance(value, dict):
+                poll_min = max(1, min(1440, int(value.get("poll_interval_minutes") or 15)))
+                cooldown_min = max(0, min(240, int(value.get("post_stream_cooldown_minutes", 20))))
+                repo.set_setting(
+                    "monitor",
+                    {
+                        "poll_interval_minutes": poll_min,
+                        "post_stream_cooldown_minutes": cooldown_min,
+                    },
+                )
+                scheduler.reschedule(poll_min)
             else:
                 repo.set_setting(key, value)
         return repo.get_all_settings()

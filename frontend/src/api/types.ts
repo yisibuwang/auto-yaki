@@ -34,11 +34,50 @@ export interface PublishTemplate {
   id: number;
   name: string;
   title_prefix: string;
+  title_template: string;
   desc_template: string;
   bili_tid: number;
   bili_tags: string[];
   publish_mode: PublishMode;
   delay_hours: number;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubtitleLaneStyle {
+  visible: boolean;
+  font: string;
+  fontsize: number;
+  spacing: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikeout: boolean;
+  alignment: number; // ASS numpad 1..9
+  margin_v: number;
+  margin_lr: number;
+  text_color_mode: "fixed" | "oshi";
+  text_color: string;
+  outline_color_mode: "oshi" | "fixed";
+  outline_color: string;
+  outline: number;
+  shadow: number;
+  shadow_alpha: number;
+  back_color: string;
+}
+
+export interface SubtitleStyleConfig {
+  zh: SubtitleLaneStyle;
+  ja: SubtitleLaneStyle;
+  show_source_lane?: boolean;
+  color_mode?: string;
+}
+
+export interface SubtitlePreset {
+  id: number;
+  name: string;
+  style: SubtitleStyleConfig;
   is_default: boolean;
   created_at: string;
   updated_at: string;
@@ -201,6 +240,10 @@ export interface SystemStatus {
     bilibili: CookieStatusItem;
   };
   cleanup_policy: CleanupPolicy;
+  monitor?: {
+    poll_interval_minutes: number;
+    post_stream_cooldown_minutes: number;
+  };
   data_dir: string;
 }
 

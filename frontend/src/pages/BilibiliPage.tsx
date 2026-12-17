@@ -21,8 +21,18 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+const DEFAULT_TITLE_TEMPLATE = "{prefix}{vtuber_name}｜{title_zh}";
+
 const DEFAULT_TEMPLATE_DESC =
   "{summary}\n\n──────── 原视频信息 ────────\n原标题：{orig_title}\n原作者：{author}\n发布时间：{published_at}\n原链接：{source_url}\n\n※ 声明：本视频为转载搬运，字幕由 AI 辅助听译生成，非人工精翻。";
+
+const TITLE_PLACEHOLDERS = [
+  { token: "{prefix}", label: "标题前缀" },
+  { token: "{vtuber_name}", label: "VTB名称" },
+  { token: "{title_zh}", label: "中文标题" },
+  { token: "{orig_title}", label: "原标题" },
+  { token: "{date}", label: "发布日期" },
+];
 
 const TEMPLATE_PLACEHOLDERS = [
   { token: "{summary}", label: "AI简介摘要" },
@@ -58,6 +68,7 @@ export const BilibiliPage: React.FC<Props> = ({
   const [editingTplId, setEditingTplId] = useState<number | null>(null);
   const [tplName, setTplName] = useState("");
   const [tplPrefix, setTplPrefix] = useState("【AI熟肉】");
+  const [tplTitleTemplate, setTplTitleTemplate] = useState(DEFAULT_TITLE_TEMPLATE);
   const [tplTid, setTplTid] = useState(21);
   const [tplTags, setTplTags] = useState("VTuber, AI熟肉");
   const [tplMode, setTplMode] = useState<PublishMode>("private");
@@ -176,6 +187,7 @@ export const BilibiliPage: React.FC<Props> = ({
     setEditingTplId(null);
     setTplName("");
     setTplPrefix("【AI熟肉】");
+    setTplTitleTemplate(DEFAULT_TITLE_TEMPLATE);
     setTplTid(21);
     setTplTags("VTuber, AI熟肉");
     setTplMode("private");
@@ -188,6 +200,7 @@ export const BilibiliPage: React.FC<Props> = ({
     setEditingTplId(t.id);
     setTplName(t.name);
     setTplPrefix(t.title_prefix);
+    setTplTitleTemplate(t.title_template || DEFAULT_TITLE_TEMPLATE);
     setTplTid(t.bili_tid);
     setTplTags(t.bili_tags.join(", "));
     setTplMode(t.publish_mode);
@@ -210,6 +223,7 @@ export const BilibiliPage: React.FC<Props> = ({
         await api.createPublishTemplate({
           name: tplName.trim(),
           title_prefix: tplPrefix.trim(),
+          title_template: tplTitleTemplate.trim() || DEFAULT_TITLE_TEMPLATE,
           desc_template: tplDesc,
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
@@ -222,6 +236,7 @@ export const BilibiliPage: React.FC<Props> = ({
         await api.updatePublishTemplate(editingTplId, {
           name: tplName.trim(),
           title_prefix: tplPrefix.trim(),
+          title_template: tplTitleTemplate.trim() || DEFAULT_TITLE_TEMPLATE,
           desc_template: tplDesc,
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
@@ -323,6 +338,9 @@ export const BilibiliPage: React.FC<Props> = ({
                     </div>
                   </div>
                   <div className="md-card-subtitle">
+                    标题模板：{t.title_template || DEFAULT_TITLE_TEMPLATE}
+                  </div>
+                  <div className="md-card-subtitle">
                     前缀：{t.title_prefix || "(无)"} · 分区：{part ? part.name : t.bili_tid} · 模式：
                     {t.publish_mode === "scheduled" ? `定时延迟 ${t.delay_hours}h` : "仅自己可见"}
                   </div>
@@ -362,6 +380,39 @@ export const BilibiliPage: React.FC<Props> = ({
                   placeholder="【AI熟肉】"
                 />
               </label>
+            </div>
+
+            <div className="md-field">
+              <span className="md-field-label">标题模板（点击下方占位符插入，总长自动限 80 字内）</span>
+              <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                {TITLE_PLACEHOLDERS.map((ph) => (
+                  <button
+                    key={ph.token}
+                    type="button"
+                    className="md-chip"
+                    style={{ height: 24, fontSize: 11, padding: "0 9px" }}
+                    onClick={() => setTplTitleTemplate((prev) => `${prev}${ph.token}`)}
+                  >
+                    + {ph.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                className="md-input"
+                value={tplTitleTemplate}
+                onChange={(e) => setTplTitleTemplate(e.target.value)}
+                placeholder="{prefix}{vtuber_name}｜{title_zh}"
+              />
+              <span className="md-card-subtitle">
+                预览：
+                {(tplTitleTemplate || DEFAULT_TITLE_TEMPLATE)
+                  .replaceAll("{prefix}", tplPrefix.trim())
+                  .replaceAll("{vtuber_name}", "示例VTB")
+                  .replaceAll("{title_zh}", "深夜歌回精选")
+                  .replaceAll("{orig_title}", "【歌枠】Midnight Song")
+                  .replaceAll("{date}", "2026-12-17")
+                  .slice(0, 80)}
+              </span>
             </div>
 
             <div className="md-row">

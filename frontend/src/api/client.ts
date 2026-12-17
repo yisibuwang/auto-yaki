@@ -10,6 +10,8 @@ import type {
   PublishTemplate,
   ReviewBundle,
   StorageSummary,
+  SubtitlePreset,
+  SubtitleStyleConfig,
   SystemStatus,
   ToolCatalogItem,
   UpdateCheckResult,
@@ -40,6 +42,24 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
   checkUpdate: () => req<UpdateCheckResult>("/api/system/check-update"),
+  getSystemFonts: () => req<string[]>("/api/system/fonts"),
+
+  listSubtitlePresets: () => req<SubtitlePreset[]>("/api/subtitle-presets"),
+  createSubtitlePreset: (payload: { name: string; style: SubtitleStyleConfig; is_default?: boolean }) =>
+    req<SubtitlePreset>("/api/subtitle-presets", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSubtitlePreset: (
+    id: number,
+    payload: { name?: string; style?: SubtitleStyleConfig; is_default?: boolean }
+  ) =>
+    req<SubtitlePreset>(`/api/subtitle-presets/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteSubtitlePreset: (id: number) =>
+    req<{ deleted: boolean }>(`/api/subtitle-presets/${id}`, { method: "DELETE" }),
 
   listVtubers: () => req<Vtuber[]>("/api/vtubers"),
   createVtuber: (payload: Omit<Vtuber, "id" | "created_at" | "updated_at">) =>

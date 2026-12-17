@@ -9,10 +9,14 @@ from typing import Any
 from .database import Database
 from .models import (
     DEFAULT_DESC_TEMPLATE,
+    DEFAULT_TITLE_TEMPLATE,
     PublishMode,
     PublishTemplateCreate,
     PublishTemplateRecord,
     PublishTemplateUpdate,
+    SubtitlePresetCreate,
+    SubtitlePresetRecord,
+    SubtitlePresetUpdate,
     TaskRunRecord,
     VideoRecord,
     VideoStatus,
@@ -31,6 +35,7 @@ class Repository:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._ensure_default_publish_template()
+        self._ensure_default_subtitle_preset()
 
     def _ensure_default_publish_template(self) -> None:
         with self.db.read() as conn:
@@ -40,11 +45,29 @@ class Repository:
                 PublishTemplateCreate(
                     name="标准 AI 熟肉搬运模板",
                     title_prefix="【AI熟肉】",
+                    title_template=DEFAULT_TITLE_TEMPLATE,
                     desc_template=DEFAULT_DESC_TEMPLATE,
                     bili_tid=21,
                     bili_tags=["VTuber", "AI熟肉"],
                     publish_mode=PublishMode.PRIVATE,
                     delay_hours=8,
+                    is_default=True,
+                )
+            )
+
+    def _ensure_default_subtitle_preset(self) -> None:
+        with self.db.read() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM subtitle_presets").fetchone()[0]
+        if cnt == 0:
+            from ..pipeline.ass_colorizer import default_ja_lane, default_zh_lane
+
+            self.create_subtitle_preset(
+                SubtitlePresetCreate(
+                    name="默认双语字幕",
+                    style={
+                        "zh": default_zh_lane().model_dump(),
+                        "ja": default_ja_lane().model_dump(),
+                    },
                     is_default=True,
                 )
             )
@@ -479,10 +502,12 @@ class Repository:
     # ------------------------------------------------------------------
     @staticmethod
     def _row_to_template(row: Any) -> PublishTemplateRecord:
+        keys = set(row.keys())
         return PublishTemplateRecord(
             id=row["id"],
             name=row["name"],
             title_prefix=row["title_prefix"],
+            title_template=row["title_template"] if "title_template" in keys else DEFAULT_TITLE_TEMPLATE,
             desc_template=row["desc_template"],
             bili_tid=row["bili_tid"],
             bili_tags=json.loads(row["bili_tags_json"] or "[]"),
@@ -501,13 +526,14 @@ class Repository:
             cur = conn.execute(
                 """
                 INSERT INTO publish_templates (
-                    name, title_prefix, desc_template, bili_tid, bili_tags_json,
+                    name, title_prefix, title_template, desc_template, bili_tid, bili_tags_json,
                     publish_mode, delay_hours, is_default, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
                     data.title_prefix,
+                    data.title_template,
                     data.desc_template,
                     data.bili_tid,
                     json.dumps(data.bili_tags, ensure_ascii=False),
@@ -569,4 +595,74 @@ class Repository:
         with self.db.transaction() as conn:
             conn.execute("UPDATE vtubers SET publish_template_id = NULL WHERE publish_template_id = ?", (template_id,))
             cur = conn.execute("DELETE FROM publish_templates WHERE id = ?", (template_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Subtitle Style Presets
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_subtitle_preset(row: Any) -> SubtitlePresetRecord:
+        return SubtitlePresetRecord(
+            id=row["id"],
+            name=row["name"],
+            style=json.loads(row["style_json"] or "{}"),
+            is_default=bool(row["is_default"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_subtitle_presets(self) -> list[SubtitlePresetRecord]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM subtitle_presets ORDER BY is_default DESC, id ASC").fetchall()
+        return [self._row_to_subtitle_preset(r) for r in rows]
+
+    def get_subtitle_preset(self, preset_id: int) -> SubtitlePresetRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM subtitle_presets WHERE id = ?", (preset_id,)).fetchone()
+        return self._row_to_subtitle_preset(row) if row else None
+
+    def create_subtitle_preset(self, data: SubtitlePresetCreate) -> SubtitlePresetRecord:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            if data.is_default:
+                conn.execute("UPDATE subtitle_presets SET is_default = 0")
+            cur = conn.execute(
+                """
+                INSERT INTO subtitle_presets (name, style_json, is_default, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (data.name, json.dumps(data.style, ensure_ascii=False), int(data.is_default), now, now),
+            )
+            row = conn.execute("SELECT * FROM subtitle_presets WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._row_to_subtitle_preset(row)
+
+    def update_subtitle_preset(self, preset_id: int, patch: SubtitlePresetUpdate) -> SubtitlePresetRecord | None:
+        fields = patch.model_dump(exclude_none=True)
+        if not fields:
+            return self.get_subtitle_preset(preset_id)
+        assignments: list[str] = []
+        values: list[Any] = []
+        with self.db.transaction() as conn:
+            if fields.get("is_default"):
+                conn.execute("UPDATE subtitle_presets SET is_default = 0")
+            for key, value in fields.items():
+                if key == "style":
+                    assignments.append("style_json = ?")
+                    values.append(json.dumps(value, ensure_ascii=False))
+                elif key == "is_default":
+                    assignments.append("is_default = ?")
+                    values.append(int(bool(value)))
+                else:
+                    assignments.append(f"{key} = ?")
+                    values.append(value)
+            assignments.append("updated_at = ?")
+            values.append(utc_now_iso())
+            values.append(preset_id)
+            conn.execute(f"UPDATE subtitle_presets SET {', '.join(assignments)} WHERE id = ?", tuple(values))
+            row = conn.execute("SELECT * FROM subtitle_presets WHERE id = ?", (preset_id,)).fetchone()
+        return self._row_to_subtitle_preset(row) if row else None
+
+    def delete_subtitle_preset(self, preset_id: int) -> bool:
+        with self.db.transaction() as conn:
+            cur = conn.execute("DELETE FROM subtitle_presets WHERE id = ?", (preset_id,))
             return cur.rowcount > 0

@@ -51,6 +51,8 @@ class CleanupPolicy(BaseModel):
     max_age_days: int = Field(default=7, ge=1)
 
 
+DEFAULT_TITLE_TEMPLATE = "{prefix}{vtuber_name}｜{title_zh}"
+
 DEFAULT_DESC_TEMPLATE = (
     "{summary}\n\n"
     "──────── 原视频信息 ────────\n"
@@ -83,6 +85,7 @@ BILIBILI_PARTITIONS: list[dict[str, object]] = [
 class PublishTemplateCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     title_prefix: str = Field(default="【AI熟肉】", max_length=32)
+    title_template: str = Field(default=DEFAULT_TITLE_TEMPLATE, max_length=160)
     desc_template: str = Field(default=DEFAULT_DESC_TEMPLATE, max_length=2000)
     bili_tid: int = Field(default=21)
     bili_tags: list[str] = Field(default_factory=lambda: ["VTuber", "AI熟肉"])
@@ -94,6 +97,7 @@ class PublishTemplateCreate(BaseModel):
 class PublishTemplateUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     title_prefix: str | None = Field(default=None, max_length=32)
+    title_template: str | None = Field(default=None, max_length=160)
     desc_template: str | None = Field(default=None, max_length=2000)
     bili_tid: int | None = None
     bili_tags: list[str] | None = None
@@ -103,6 +107,24 @@ class PublishTemplateUpdate(BaseModel):
 
 
 class PublishTemplateRecord(PublishTemplateCreate):
+    id: int
+    created_at: str
+    updated_at: str
+
+
+class SubtitlePresetCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    style: dict[str, Any]
+    is_default: bool = False
+
+
+class SubtitlePresetUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    style: dict[str, Any] | None = None
+    is_default: bool | None = None
+
+
+class SubtitlePresetRecord(SubtitlePresetCreate):
     id: int
     created_at: str
     updated_at: str

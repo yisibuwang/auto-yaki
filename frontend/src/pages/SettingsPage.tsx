@@ -4,9 +4,16 @@ import type {
   EngineBackend,
   NonokaCapabilities,
   NonokaSettingsSnapshot,
+  SubtitleStyleConfig,
   SystemStatus,
 } from "../api/types";
 import { Icon } from "../components/Icon";
+import {
+  DEFAULT_JA_LANE,
+  DEFAULT_ZH_LANE,
+  normalizeSubtitleStyle,
+  SubtitleStyleEditor,
+} from "../components/SubtitleStyleEditor";
 
 interface Props {
   system: SystemStatus | null;
@@ -59,8 +66,14 @@ export const SettingsPage: React.FC<Props> = ({
   const [preferNvenc, setPreferNvenc] = useState(true);
   const [renderCrf, setRenderCrf] = useState(21);
   const [renderScaleHeight, setRenderScaleHeight] = useState(0);
-  const [showSourceLane, setShowSourceLane] = useState(true);
-  const [colorMode, setColorMode] = useState("outline");
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleConfig>({
+    zh: { ...DEFAULT_ZH_LANE },
+    ja: { ...DEFAULT_JA_LANE },
+  });
+
+  // 2b. Monitor polling interval & post-stream cooldown (hot-reloaded)
+  const [pollIntervalMin, setPollIntervalMin] = useState(15);
+  const [cooldownMin, setCooldownMin] = useState(20);
 
   // 3. Notifications & Windows Autostart
   const [tgToken, setTgToken] = useState("");
@@ -116,6 +129,7 @@ export const SettingsPage: React.FC<Props> = ({
         const ai = (s.ai as Record<string, unknown>) || {};
         const rn = (s.render as Record<string, unknown>) || {};
         const st = (s.subtitle_style as Record<string, unknown>) || {};
+        const mn = (s.monitor as Record<string, unknown>) || {};
         const nt = (s.notify as Record<string, string>) || {};
 
         setMaxHeight(Number(dl.max_height) || 1080);
@@ -135,8 +149,9 @@ export const SettingsPage: React.FC<Props> = ({
         setPreferNvenc(rn.prefer_nvenc !== false);
         setRenderCrf(Number(rn.crf) || 21);
         setRenderScaleHeight(Number(rn.scale_height) || 0);
-        setShowSourceLane(st.show_source_lane !== false);
-        setColorMode(String(st.color_mode || "outline"));
+        setSubtitleStyle(normalizeSubtitleStyle(st));
+        setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
+        setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
 
         setTgToken(nt.telegram_bot_token || "");
         setTgChatId(nt.telegram_chat_id || "");
@@ -177,8 +192,12 @@ export const SettingsPage: React.FC<Props> = ({
           scale_height: Number(renderScaleHeight) || 0,
         },
         subtitle_style: {
-          show_source_lane: showSourceLane,
-          color_mode: colorMode,
+          ...subtitleStyle,
+          show_source_lane: subtitleStyle.ja.visible,
+        },
+        monitor: {
+          poll_interval_minutes: Math.max(1, Math.min(1440, Math.round(Number(pollIntervalMin) || 15))),
+          post_stream_cooldown_minutes: Math.max(0, Math.min(240, Math.round(Number(cooldownMin) || 0))),
         },
         notify: {
           telegram_bot_token: tgToken.trim(),
@@ -653,7 +672,7 @@ export const SettingsPage: React.FC<Props> = ({
           </label>
         </div>
 
-        <div className="md-grid-4">
+        <div className="md-grid-2">
           <div className="md-row-between">
             <div>
               <div style={{ fontWeight: 600 }}>人声分离</div>
@@ -668,7 +687,7 @@ export const SettingsPage: React.FC<Props> = ({
           <div className="md-row-between">
             <div>
               <div style={{ fontWeight: 600 }}>NVENC 硬件压制</div>
-              <div className="md-card-subtitle">失败自动降级 x264</div>
+              <div className="md-card-subtitle">不支持时自动降级 x264</div>
             </div>
             <button
               type="button"
@@ -676,32 +695,78 @@ export const SettingsPage: React.FC<Props> = ({
               onClick={() => setPreferNvenc(!preferNvenc)}
             />
           </div>
-          <div className="md-row-between">
-            <div>
-              <div style={{ fontWeight: 600 }}>显示双语原文</div>
-              <div className="md-card-subtitle">关闭则仅压中文</div>
+        </div>
+      </div>
+
+      {/* 3. Granular Subtitle Style & Position Editor (Figure 1 inspired) */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <h3 className="md-card-title">3. 字幕样式与位置精调</h3>
+          <p className="md-card-subtitle">
+            独立配置译文 / 原文显示开关、字体字号、B/I/U/S 字形、9 宫格对齐与边距位置、文字/描边/阴影颜色，并支持保存多套样式模板（点击右上角「保存处理与通知设置」生效）。
+          </p>
+        </div>
+        <SubtitleStyleEditor value={subtitleStyle} onChange={setSubtitleStyle} onToast={onToast} />
+      </div>
+
+      {/* 4. Monitor Polling Interval & Cooldown (Hot-reloaded) */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div>
+          <h3 className="md-card-title">4. 追更查询频率与下播缓冲</h3>
+          <p className="md-card-subtitle">
+            自定义自动检查 YouTube 频道新视频的时间间隔，保存后立即动态生效（无需重启软件）。
+          </p>
+        </div>
+        <div className="md-grid-2">
+          <div className="md-field">
+            <span className="md-field-label">自动查询视频更新间隔（分钟，1～1440）</span>
+            <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
+              {[5, 10, 15, 30, 60].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`md-chip ${pollIntervalMin === m ? "selected" : ""}`}
+                  style={{ height: 30, fontSize: 12 }}
+                  onClick={() => setPollIntervalMin(m)}
+                >
+                  {m} 分钟
+                </button>
+              ))}
+              <input
+                type="number"
+                min={1}
+                max={1440}
+                className="md-input tabular-nums"
+                style={{ width: 92, padding: "5px 10px" }}
+                value={pollIntervalMin}
+                onChange={(e) => setPollIntervalMin(Math.max(1, Math.min(1440, Number(e.target.value) || 15)))}
+              />
             </div>
-            <button
-              type="button"
-              className={`md-switch ${showSourceLane ? "checked" : ""}`}
-              onClick={() => setShowSourceLane(!showSourceLane)}
-            />
           </div>
+
           <label className="md-field">
-            <span className="md-field-label">字幕配色风格</span>
-            <select className="md-select" value={colorMode} onChange={(e) => setColorMode(e.target.value)}>
-              <option value="outline">白字 + 应援色描边</option>
-              <option value="primary">应援色字 + 黑描边</option>
-            </select>
+            <span className="md-field-label">直播结束后冷却缓冲时长（分钟，0～240，避开转码期）</span>
+            <div className="md-row" style={{ gap: 8 }}>
+              <input
+                type="number"
+                min={0}
+                max={240}
+                className="md-input tabular-nums"
+                style={{ width: 110 }}
+                value={cooldownMin}
+                onChange={(e) => setCooldownMin(Math.max(0, Math.min(240, Number(e.target.value) || 0)))}
+              />
+              <span className="md-card-subtitle">设为 0 表示下播后立即可抓取</span>
+            </div>
           </label>
         </div>
       </div>
 
-      {/* 3. Review Push Notifications & Windows Autostart */}
+      {/* 5. Review Push Notifications & Windows Autostart */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="md-row-between" style={{ flexWrap: "wrap" }}>
           <div>
-            <h3 className="md-card-title">3. 审片推送通知与系统启动</h3>
+            <h3 className="md-card-title">5. 审片推送通知与系统启动</h3>
             <p className="md-card-subtitle">
               成品进入「待审片」状态时自动向手机/桌面端发送抽样字幕提醒，支持一键测试连通性。
             </p>

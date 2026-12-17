@@ -142,13 +142,59 @@ def load_info_json(info_json_path: Path | None) -> dict[str, Any]:
         return {}
 
 
-def build_compliant_title(translated_title: str, *, prefix: str = "【AI熟肉】", vtuber_name: str = "") -> str:
-    cleaned = translated_title.strip().replace("\n", " ")
-    if prefix and not cleaned.startswith(prefix):
-        if vtuber_name and vtuber_name not in cleaned:
-            cleaned = f"{prefix}{vtuber_name}｜{cleaned}"
+def _normalize_date(published_at: str) -> str:
+    raw = (published_at or "").strip()
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    return raw
+
+
+def build_compliant_title(
+    translated_title: str,
+    *,
+    prefix: str = "【AI熟肉】",
+    vtuber_name: str = "",
+    title_template: str = "",
+    orig_title: str = "",
+    author: str = "",
+    published_at: str = "",
+) -> str:
+    cleaned_zh = translated_title.strip().replace("\n", " ")
+    cleaned_orig = (orig_title or translated_title).strip().replace("\n", " ")
+    vtb = vtuber_name.strip()
+    pref = prefix.strip()
+
+    if title_template.strip():
+        mapping = {
+            "prefix": pref,
+            "vtuber_name": vtb or author.strip(),
+            "title_zh": cleaned_zh or cleaned_orig,
+            "orig_title": cleaned_orig,
+            "author": author.strip() or vtb,
+            "date": _normalize_date(published_at),
+        }
+        try:
+            # Avoid duplicating `{vtuber_name}｜` if `{title_zh}` already contains it
+            tpl_str = title_template
+            if mapping["vtuber_name"] and mapping["vtuber_name"] in mapping["title_zh"]:
+                tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
+            elif not mapping["vtuber_name"]:
+                tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
+            rendered = tpl_str.format_map(mapping).strip()
+            rendered = rendered.replace("｜｜", "｜").strip("｜| ")
+            if rendered:
+                return rendered[:80]
+        except Exception:  # noqa: BLE001 - safe fallback below
+            pass
+
+    cleaned = cleaned_zh
+    if pref and not cleaned.startswith(pref):
+        if vtb and vtb not in cleaned:
+            cleaned = f"{pref}{vtb}｜{cleaned}"
         else:
-            cleaned = f"{prefix}{cleaned}"
+            cleaned = f"{pref}{cleaned}"
     return cleaned[:80]
 
 
@@ -207,6 +253,7 @@ def translate_metadata(
     published_at: str,
     vtuber_name: str = "",
     title_prefix: str = "【AI熟肉】",
+    title_template: str = "",
     desc_template: str = "",
     adapter: SubtitleEngineAdapter | None = None,
 ) -> MetadataResult:
@@ -248,7 +295,15 @@ def translate_metadata(
         except Exception:  # noqa: BLE001 - safe fallback to original title
             pass
 
-    final_title = build_compliant_title(translated_title, prefix=title_prefix, vtuber_name=vtuber_name)
+    final_title = build_compliant_title(
+        translated_title,
+        prefix=title_prefix,
+        vtuber_name=vtuber_name,
+        title_template=title_template,
+        orig_title=orig_title,
+        author=author or vtuber_name,
+        published_at=published_at,
+    )
     final_desc = build_compliant_description(
         summary_zh,
         source_url=source_url,
