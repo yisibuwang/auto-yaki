@@ -673,10 +673,17 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
 
         <div className="md-grid-2">
-          <div className="md-row-between">
+          <div
+            className="md-card md-row-between"
+            style={{
+              padding: "12px 16px",
+              borderRadius: 14,
+              border: "1px solid var(--md-sys-color-outline-variant)",
+            }}
+          >
             <div>
               <div style={{ fontWeight: 600 }}>人声分离</div>
-              <div className="md-card-subtitle">歌回/BGM 降噪</div>
+              <div className="md-card-subtitle">歌回 / BGM 降噪，听译前剥离伴奏</div>
             </div>
             <button
               type="button"
@@ -684,10 +691,17 @@ export const SettingsPage: React.FC<Props> = ({
               onClick={() => setAiSeparate(!aiSeparate)}
             />
           </div>
-          <div className="md-row-between">
+          <div
+            className="md-card md-row-between"
+            style={{
+              padding: "12px 16px",
+              borderRadius: 14,
+              border: "1px solid var(--md-sys-color-outline-variant)",
+            }}
+          >
             <div>
               <div style={{ fontWeight: 600 }}>NVENC 硬件压制</div>
-              <div className="md-card-subtitle">不支持时自动降级 x264</div>
+              <div className="md-card-subtitle">不支持硬件编码时自动降级 x264</div>
             </div>
             <button
               type="button"

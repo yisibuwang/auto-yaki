@@ -456,7 +456,15 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
             </div>
 
             <div className="md-grid-2" style={{ gap: 10 }}>
-              <div className="md-row-between">
+              <div
+                className="md-row-between"
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 12,
+                  background: "var(--md-sys-color-surface-container-lowest)",
+                  border: "1px solid var(--md-sys-color-outline-variant)",
+                }}
+              >
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 13 }}>显示译文（中文）</div>
                   <div className="md-card-subtitle">控制译文轨道压制开关</div>
@@ -468,7 +476,15 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onToast 
                 />
               </div>
 
-              <div className="md-row-between">
+              <div
+                className="md-row-between"
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 12,
+                  background: "var(--md-sys-color-surface-container-lowest)",
+                  border: "1px solid var(--md-sys-color-outline-variant)",
+                }}
+              >
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 13 }}>显示原文（外文）</div>
                   <div className="md-card-subtitle">关闭则仅压制单语译文</div>
