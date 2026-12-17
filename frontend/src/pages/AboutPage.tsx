@@ -1,7 +1,7 @@
 import React, { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { SystemStatus, UpdateCheckResult, Vtuber } from "../api/types";
+import type { AppUpdateState, SystemStatus, UpdateCheckResult, Vtuber } from "../api/types";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
 
@@ -9,8 +9,12 @@ interface Props {
   system: SystemStatus | null;
   vtubers: Vtuber[];
   updateInfo: UpdateCheckResult | null;
+  updateState: AppUpdateState | null;
   checkingUpdate: boolean;
   onCheckUpdate: () => Promise<void>;
+  onStartUpdateDownload: (autoApply?: boolean) => Promise<void>;
+  onApplyUpdate: (force?: boolean) => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onRefreshSystem: () => Promise<void>;
   onGoQueue: () => void;
   onToast: (msg: string) => void;
@@ -86,19 +90,48 @@ export const AboutPage: React.FC<Props> = ({
   system,
   vtubers,
   updateInfo,
+  updateState,
   checkingUpdate,
   onCheckUpdate,
+  onStartUpdateDownload,
+  onApplyUpdate,
+  onCancelUpdate,
   onRefreshSystem,
   onGoQueue,
   onToast,
 }) => {
   const developerMode = Boolean(system?.developer_mode);
   const appVersion = system?.app_version || "V1.0";
+  const autoUpdateEnabled = system?.auto_update?.enabled ?? true;
+  const autoApplyWhenIdle = system?.auto_update?.auto_apply_when_idle ?? true;
+  const uState = updateState?.state || "idle";
 
   const [tapCount, setTapCount] = useState(0);
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [savingUpdatePref, setSavingUpdatePref] = useState(false);
   const lastTapRef = useRef<number>(0);
+
+  const handleToggleAutoUpdate = async (patch: { enabled?: boolean; auto_apply_when_idle?: boolean }) => {
+    setSavingUpdatePref(true);
+    try {
+      const next = {
+        enabled: patch.enabled ?? autoUpdateEnabled,
+        auto_apply_when_idle: patch.auto_apply_when_idle ?? autoApplyWhenIdle,
+      };
+      await api.saveSettings({ auto_update: next });
+      await onRefreshSystem();
+      onToast(
+        next.enabled
+          ? "已开启发现新版本自动下载并替换更新"
+          : "已关闭自动下载更新（仍可手动检查并点击更新）"
+      );
+    } catch (err) {
+      onToast(`保存更新设置失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingUpdatePref(false);
+    }
+  };
 
   const handleExportDiagnostics = async () => {
     setExportingDiag(true);
@@ -246,58 +279,151 @@ export const AboutPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Update Check Result Banner */}
-      {updateInfo && (
-        <div
-          className="md-card outlined md-card-reveal"
-          style={{
-            borderColor: updateInfo.has_update
-              ? "var(--md-sys-color-primary)"
-              : updateInfo.status === "error"
+      {/* Auto-Update Policy & Live Update Result Card */}
+      <div
+        className="md-card outlined md-card-reveal"
+        style={{
+          borderColor:
+            updateInfo?.has_update || uState !== "idle"
+              ? uState === "error"
+                ? "var(--md-sys-color-error)"
+                : "var(--md-sys-color-primary)"
+              : updateInfo?.status === "error"
                 ? "var(--md-sys-color-warning)"
                 : "var(--md-sys-color-outline-variant)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          <div className="md-row-between" style={{ flexWrap: "wrap" }}>
-            <div className="md-row" style={{ gap: 10 }}>
-              <span
-                className={`md-status-pill ${
-                  updateInfo.has_update ? "primary" : updateInfo.status === "error" ? "warning" : "success"
-                }`}
-              >
-                {updateInfo.has_update
-                  ? `新版本 ${updateInfo.latest_version}`
-                  : updateInfo.status === "error"
-                    ? "检查失败"
-                    : "已是最新"}
-              </span>
-              <span style={{ fontSize: 13.5 }}>{updateInfo.message}</span>
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 12 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 15 }}>发现新版本自动下载并替换更新</div>
+            <div className="md-card-subtitle">
+              启动或手动检查到 GitHub 新版本时自动拉取压缩包并校验，当前无烤肉/投稿任务时倒计时安全替换重启（完整保留 data 目录与配置）。
             </div>
-            {updateInfo.has_update && (
-              <a
-                href={updateInfo.release_url}
-                target="_blank"
-                rel="noreferrer"
-                className="md-btn filled sm"
-                style={{ textDecoration: "none" }}
+          </div>
+          <button
+            type="button"
+            disabled={savingUpdatePref}
+            className={`md-switch ${autoUpdateEnabled ? "checked" : ""}`}
+            onClick={() => handleToggleAutoUpdate({ enabled: !autoUpdateEnabled })}
+            title="开启/关闭自动下载替换更新"
+          />
+        </div>
+
+        {(updateInfo || uState !== "idle") && (
+          <div
+            style={{
+              padding: "12px 14px",
+              borderRadius: 12,
+              background: "var(--md-sys-color-surface-container-low)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div className="md-row" style={{ gap: 10, flexWrap: "wrap" }}>
+                <span
+                  className={`md-status-pill ${
+                    uState === "error"
+                      ? "error"
+                      : updateInfo?.has_update || uState !== "idle"
+                        ? "primary"
+                        : updateInfo?.status === "error"
+                          ? "warning"
+                          : "success"
+                  }`}
+                >
+                  {uState === "downloading"
+                    ? `下载中 ${(updateState?.progress_pct || 0).toFixed(0)}%`
+                    : uState === "extracting"
+                      ? "解压校验中"
+                      : uState === "countdown"
+                        ? `${updateState?.countdown_sec || 0} 秒后重启`
+                        : uState === "waiting_for_idle"
+                          ? "等待任务完成"
+                          : uState === "ready_to_apply"
+                            ? "更新包就绪"
+                            : uState === "applying"
+                              ? "正在替换重启"
+                              : uState === "error"
+                                ? "更新失败"
+                                : updateInfo?.has_update
+                                  ? `新版本 ${updateInfo.latest_version}`
+                                  : updateInfo?.status === "error"
+                                    ? "检查失败"
+                                    : "已是最新"}
+                </span>
+                <span style={{ fontSize: 13.5 }}>
+                  {(uState !== "idle" && updateState?.message) || updateInfo?.message || ""}
+                </span>
+              </div>
+
+              <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                {(uState === "ready_to_apply" || uState === "countdown" || uState === "waiting_for_idle") &&
+                  (updateState?.self_update_supported ?? updateInfo?.self_update_supported) && (
+                    <button
+                      type="button"
+                      className="md-btn filled sm"
+                      onClick={() => onApplyUpdate(false)}
+                    >
+                      立即重启并替换
+                    </button>
+                  )}
+                {(uState === "idle" || uState === "error") && updateInfo?.has_update && updateInfo.asset_url && (
+                  <button
+                    type="button"
+                    className="md-btn filled sm"
+                    onClick={() => onStartUpdateDownload(true)}
+                  >
+                    {uState === "error"
+                      ? "重试自动更新"
+                      : updateInfo.can_auto_update
+                        ? "下载并自动替换"
+                        : "下载校验更新包"}
+                  </button>
+                )}
+                {["downloading", "extracting", "countdown", "waiting_for_idle"].includes(uState) && (
+                  <button type="button" className="md-btn outlined sm" onClick={onCancelUpdate}>
+                    {uState === "countdown" ? "取消自动重启" : "取消"}
+                  </button>
+                )}
+                {updateInfo?.has_update && (
+                  <a
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="md-btn tonal sm"
+                    style={{ textDecoration: "none" }}
+                  >
+                    前往 GitHub <Icon name="open" size={14} />
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {["downloading", "extracting"].includes(uState) && (
+              <div className="md-progress-track">
+                <div
+                  className="md-progress-fill"
+                  style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
+                />
+              </div>
+            )}
+
+            {updateInfo?.has_update && updateInfo.release_notes && (
+              <pre
+                className="md-log-box"
+                style={{ margin: 0, whiteSpace: "pre-wrap", maxHeight: 160, fontFamily: "inherit" }}
               >
-                前往 GitHub 下载 <Icon name="open" size={14} />
-              </a>
+                {updateInfo.release_notes}
+              </pre>
             )}
           </div>
-          {updateInfo.has_update && updateInfo.release_notes && (
-            <pre
-              className="md-log-box"
-              style={{ margin: 0, whiteSpace: "pre-wrap", maxHeight: 160, fontFamily: "inherit" }}
-            >
-              {updateInfo.release_notes}
-            </pre>
-          )}
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Developer Mode Panel (visible once unlocked via 10 consecutive taps on the icon) */}
       {developerMode && (

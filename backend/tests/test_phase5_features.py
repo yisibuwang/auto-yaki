@@ -2534,6 +2534,219 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
     assert manifest_after["chunks"][0].get("rescue_attempted") is True
 
 
+def test_auto_update_asset_download_zip_guard_busy_protection_and_swap_script(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import hashlib
+    import io
+    import time
+    import zipfile
+
+    from app.api import routes as routes_mod
+    from app.system import updater as updater_mod
+    from app.system.updater import (
+        AppUpdateManager,
+        build_windows_updater_script,
+        is_allowed_update_url,
+        safe_extract_update_zip,
+        select_windows_release_asset,
+    )
+
+    # 1) URL allowlist & Windows release asset selection
+    assert is_allowed_update_url("https://github.com/yisibuwang/auto-yaki/releases/download/v1.1.0/AutoYaki-V1.1-win64.zip")
+    assert is_allowed_update_url("https://objects.githubusercontent.com/github-production-release-asset/foo.zip")
+    assert not is_allowed_update_url("http://github.com/yisibuwang/auto-yaki/releases/download/v1.1.0/a.zip")
+    assert not is_allowed_update_url("https://evil.example.com/AutoYaki-V1.1-win64.zip")
+
+    picked = select_windows_release_asset(
+        [
+            {"name": "source-code.zip", "browser_download_url": "https://github.com/a/b/source-code.zip", "size": 999999},
+            {"name": "AutoYaki-V1.1-linux.zip", "browser_download_url": "https://github.com/a/b/AutoYaki-V1.1-linux.zip", "size": 500000},
+            {"name": "AutoYaki-V1.1-win64.zip", "browser_download_url": "https://github.com/a/b/AutoYaki-V1.1-win64.zip", "size": 30000000},
+        ]
+    )
+    assert picked is not None and picked["name"] == "AutoYaki-V1.1-win64.zip"
+
+    # 2) Zip-Slip guard, missing-exe guard, and portable `data/` preservation guard
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "pwn")
+    try:
+        safe_extract_update_zip(evil_zip, tmp_path / "ext_evil")
+        raise AssertionError("Should reject Zip-Slip")
+    except ValueError as exc:
+        assert "穿越" in str(exc) or "非法" in str(exc)
+
+    no_exe_zip = tmp_path / "no_exe.zip"
+    with zipfile.ZipFile(no_exe_zip, "w") as zf:
+        zf.writestr("AutoYaki/readme.txt", "hi")
+    try:
+        safe_extract_update_zip(no_exe_zip, tmp_path / "ext_noexe")
+        raise AssertionError("Should reject zip missing AutoYaki.exe")
+    except ValueError as exc:
+        assert "AutoYaki.exe" in str(exc)
+
+    good_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(good_zip_buf, "w") as zf:
+        zf.writestr("AutoYaki/AutoYaki.exe", b"MZ-NEW-BINARY-V11")
+        zf.writestr("AutoYaki/_internal/core.dll", b"new-dll")
+        # Even if a zip mistakenly contained `data/`, extractor MUST strip it so user data is never touched!
+        zf.writestr("AutoYaki/data/auto_yaki.db", b"should-be-stripped")
+    good_zip_bytes = good_zip_buf.getvalue()
+    good_sha256 = hashlib.sha256(good_zip_bytes).hexdigest()
+
+    good_zip = tmp_path / "AutoYaki-V1.1-win64.zip"
+    good_zip.write_bytes(good_zip_bytes)
+    payload_root = safe_extract_update_zip(good_zip, tmp_path / "ext_good")
+    assert (payload_root / "AutoYaki.exe").is_file()
+    assert (payload_root / "_internal" / "core.dll").is_file()
+    assert not (payload_root / "data").exists()
+
+    # 3) Transactional PowerShell swap script handles Chinese paths, preserves `data/`, and rolls back on failure
+    fake_install = tmp_path / "桌面测试" / "AutoYaki"
+    fake_install.mkdir(parents=True, exist_ok=True)
+    ps_script = build_windows_updater_script(
+        parent_pid=12345,
+        install_dir=fake_install,
+        payload_dir=payload_root,
+        stage_root=tmp_path / "stage",
+        log_path=fake_install / "data" / "logs" / "updater.log",
+    )
+    assert "桌面测试" in ps_script
+    assert "$item.Name -ieq 'data'" in ps_script
+    assert "Rolling back" in ps_script
+    assert "Start-Process -FilePath $exePath" in ps_script
+
+    # 4) End-to-end AppUpdateManager + FastAPI routes (auto-download on check-update, busy guard, apply script)
+    busy_flag = {"busy": True}
+    cfg = AppConfig(data_dir=tmp_path / "app_data")
+    app = create_app(cfg, start_background=False)
+    # Replace updater with one pointing at fake_install and controlled busy flag
+    mgr = AppUpdateManager(
+        logs_dir=cfg.logs_dir,
+        events=app.state.events,
+        is_busy_fn=lambda: busy_flag["busy"],
+        install_dir_override=fake_install,
+        countdown_seconds=0,
+    )
+    app.state.updater = mgr
+
+    # Re-create clean app router bound to our test AppUpdateManager via dependency injection on a fresh FastAPI
+    from fastapi import FastAPI
+    from app.api.routes import create_router
+
+    test_app = FastAPI()
+    test_app.include_router(
+        create_router(
+            cfg,
+            app.state.repo,
+            app.state.worker,
+            app.state.scheduler,
+            app.state.events,
+            autostart=app.state.autostart,
+            nonoka_sessions=app.state.nonoka_sessions,
+            updater=mgr,
+            enable_background_avatar_sync=False,
+        )
+    )
+    client = TestClient(test_app)
+
+    asset_url = "https://github.com/yisibuwang/auto-yaki/releases/download/v1.1.0/AutoYaki-V1.1-win64.zip"
+
+    def _fake_check_github_update(*, current_version: str = "V1.0", proxy: str = "", timeout: float = 8.0) -> dict[str, Any]:
+        return {
+            "status": "update_available",
+            "current_version": current_version,
+            "latest_version": "v1.1.0",
+            "has_update": True,
+            "release_name": "Auto-Yaki V1.1",
+            "release_notes": "自动更新测试版",
+            "release_url": "https://github.com/yisibuwang/auto-yaki/releases/tag/v1.1.0",
+            "published_at": "2026-12-18T00:00:00Z",
+            "message": "发现新版本 v1.1.0",
+            "asset_name": "AutoYaki-V1.1-win64.zip",
+            "asset_url": asset_url,
+            "asset_size": len(good_zip_bytes),
+            "asset_sha256": good_sha256,
+            "self_update_supported": True,
+            "can_auto_update": True,
+        }
+
+    class _FakeStreamResp:
+        status_code = 200
+        url = asset_url
+        headers = {"content-length": str(len(good_zip_bytes))}
+
+        def __enter__(self) -> "_FakeStreamResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def iter_bytes(self, chunk_size: int = 131072):
+            yield good_zip_bytes
+
+    class _FakeHttpxClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeHttpxClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _FakeStreamResp:
+            return _FakeStreamResp()
+
+    monkeypatch.setattr(routes_mod, "check_github_update", _fake_check_github_update)
+    monkeypatch.setattr(updater_mod.httpx, "Client", _FakeHttpxClient)
+
+    # Trigger check-update?auto_download=true while worker is BUSY -> downloads & waits safely for idle!
+    r_chk = client.get("/api/system/check-update?auto_download=true")
+    assert r_chk.status_code == 200
+    assert r_chk.json()["has_update"] is True
+    assert r_chk.json()["can_auto_update"] is True
+
+    # Poll until waiting_for_idle (max 3s)
+    deadline = time.monotonic() + 3.0
+    st = {}
+    while time.monotonic() < deadline:
+        st = client.get("/api/system/update/status").json()
+        if st["state"] == "waiting_for_idle":
+            break
+        time.sleep(0.05)
+    assert st["state"] == "waiting_for_idle"
+    assert st["progress_pct"] == 100.0
+
+    # While worker is busy, `POST /api/system/update/apply` refuses with HTTP 409 (never kills active render/upload!)
+    r_busy = client.post("/api/system/update/apply", json={"force": False})
+    assert r_busy.status_code == 409
+
+    # Cancel idle-wait keeps the verified staged package ready for manual apply
+    r_cancel = client.post("/api/system/update/cancel")
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["state"] == "ready_to_apply"
+
+    # Once worker becomes idle, apply_update(spawn_updater=False) writes UTF-8-BOM apply_update.ps1
+    busy_flag["busy"] = False
+    applied = mgr.apply_update(force=False, spawn_updater=False)
+    assert applied["state"] == "applying"
+    script_file = Path(applied["script_path"])
+    assert script_file.is_file()
+    raw_bytes = script_file.read_bytes()
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM for PowerShell 5.1 Chinese path safety
+
+    # Settings toggle persists `auto_update`
+    r_set = client.put("/api/settings", json={"values": {"auto_update": {"enabled": False, "auto_apply_when_idle": False}}})
+    assert r_set.status_code == 200
+    assert client.get("/api/system/status").json()["auto_update"] == {
+        "enabled": False,
+        "auto_apply_when_idle": False,
+    }
+
+
+
 
 
 

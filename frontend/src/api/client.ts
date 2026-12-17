@@ -1,4 +1,5 @@
 import type {
+  AppUpdateState,
   BiliQrPollResult,
   BiliQrStartResult,
   BilibiliPartition,
@@ -43,7 +44,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
-  checkUpdate: () => req<UpdateCheckResult>("/api/system/check-update"),
+  checkUpdate: (autoDownload = false) =>
+    req<UpdateCheckResult>(`/api/system/check-update${autoDownload ? "?auto_download=true" : ""}`),
+  getUpdateStatus: () => req<AppUpdateState>("/api/system/update/status"),
+  startUpdateDownload: (autoApply?: boolean) =>
+    req<AppUpdateState>("/api/system/update/download", {
+      method: "POST",
+      body: JSON.stringify(autoApply === undefined ? {} : { auto_apply: autoApply }),
+    }),
+  applyStagedUpdate: (force = false) =>
+    req<AppUpdateState>("/api/system/update/apply", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  cancelUpdate: () => req<AppUpdateState>("/api/system/update/cancel", { method: "POST" }),
   downloadDiagnosticsBundle: async (): Promise<string> => {
     const res = await fetch("/api/system/diagnostics/export");
     if (!res.ok) {

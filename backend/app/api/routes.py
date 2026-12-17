@@ -80,7 +80,12 @@ from ..system.file_dialog import pick_local_file
 from ..system.fonts import list_system_fonts
 from ..system.process import hidden_subprocess_kwargs
 from ..system.proxy import resolve_effective_proxy, resolve_proxy_info
-from ..system.updater import APP_VERSION, check_github_update
+from ..system.updater import (
+    APP_VERSION,
+    AppUpdateManager,
+    check_github_update,
+    resolve_auto_update_config,
+)
 from ..worker.runner import EventHub, SerialWorker
 from ..worker.scheduler import PollScheduler
 
@@ -124,6 +129,14 @@ class RenderEstimatePayload(BaseModel):
     max_bitrate_kbps: int = 0
     complexity: str = "medium"
     source_size_bytes: int = 0
+
+
+class UpdateDownloadPayload(BaseModel):
+    auto_apply: bool | None = None
+
+
+class UpdateApplyPayload(BaseModel):
+    force: bool = False
 
 
 class ResolveChannelPayload(BaseModel):
@@ -216,11 +229,19 @@ def create_router(
     *,
     autostart: AutostartManager | None = None,
     nonoka_sessions: NonokaSessionManager | None = None,
+    updater: AppUpdateManager | None = None,
     enable_background_avatar_sync: bool = True,
 ) -> APIRouter:
     router = APIRouter()
     autostart_mgr = autostart or AutostartManager()
     session_mgr = nonoka_sessions or NonokaSessionManager()
+    update_mgr = updater or AppUpdateManager(
+        logs_dir=config.logs_dir,
+        events=events,
+        is_busy_fn=lambda: bool(
+            (snap := worker.snapshot()).get("active_video_id") is not None or snap.get("active_upload") is not None
+        ),
+    )
     tool_install_state: dict[str, dict[str, Any]] = {}
     tool_install_lock = threading.Lock()
 
@@ -307,6 +328,8 @@ def create_router(
             "timeouts": resolve_timeout_config(repo),
             "retry": resolve_retry_config(repo),
             "auto_upload_all": bool(upload_cfg.get("auto_upload_all", False)),
+            "auto_update": resolve_auto_update_config(repo.get_setting("auto_update")),
+            "update_state": update_mgr.get_status(),
             "ai_engine_profiles": ENGINE_LIMIT_PROFILES,
             "data_dir": str(config.data_dir),
         }
@@ -371,9 +394,76 @@ def create_router(
         return {"deleted": True}
 
     @router.get("/api/system/check-update")
-    def check_update() -> dict[str, Any]:
+    def check_update(auto_download: bool = False) -> dict[str, Any]:
         proxy = resolve_effective_proxy(repo)
-        return check_github_update(current_version=APP_VERSION, proxy=proxy)
+        res = check_github_update(current_version=APP_VERSION, proxy=proxy)
+        auto_cfg = resolve_auto_update_config(repo.get_setting("auto_update"))
+        if auto_download and auto_cfg["enabled"] and res.get("has_update") and res.get("can_auto_update") and res.get("asset_url"):
+            try:
+                update_mgr.start_download(
+                    version=str(res.get("latest_version") or ""),
+                    asset_url=str(res.get("asset_url") or ""),
+                    asset_name=str(res.get("asset_name") or ""),
+                    asset_size=int(res.get("asset_size") or 0),
+                    asset_sha256=str(res.get("asset_sha256") or ""),
+                    proxy=proxy,
+                    auto_apply=auto_cfg["auto_apply_when_idle"],
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        res["update_state"] = update_mgr.get_status()
+        return res
+
+    @router.get("/api/system/update/status")
+    def get_update_status() -> dict[str, Any]:
+        return update_mgr.get_status()
+
+    @router.post("/api/system/update/download")
+    def start_update_download(payload: UpdateDownloadPayload | None = None) -> dict[str, Any]:
+        proxy = resolve_effective_proxy(repo)
+        info = check_github_update(current_version=APP_VERSION, proxy=proxy)
+        if info.get("status") == "error":
+            raise HTTPException(status_code=502, detail=str(info.get("message") or "检查更新失败"))
+        if not info.get("has_update"):
+            raise HTTPException(status_code=400, detail=f"当前已是最新版本（{APP_VERSION}），无需更新。")
+        asset_url = str(info.get("asset_url") or "")
+        if not asset_url:
+            raise HTTPException(
+                status_code=400,
+                detail="最新 Release 中未找到 Windows 压缩包附件，请前往 GitHub 页面手动下载。",
+            )
+        auto_cfg = resolve_auto_update_config(repo.get_setting("auto_update"))
+        effective_auto_apply = (
+            payload.auto_apply
+            if (payload is not None and payload.auto_apply is not None)
+            else auto_cfg["auto_apply_when_idle"]
+        )
+        try:
+            return update_mgr.start_download(
+                version=str(info.get("latest_version") or ""),
+                asset_url=asset_url,
+                asset_name=str(info.get("asset_name") or ""),
+                asset_size=int(info.get("asset_size") or 0),
+                asset_sha256=str(info.get("asset_sha256") or ""),
+                proxy=proxy,
+                auto_apply=effective_auto_apply,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/system/update/apply")
+    def apply_staged_update(payload: UpdateApplyPayload | None = None) -> dict[str, Any]:
+        force = bool(payload.force) if payload is not None else False
+        try:
+            return update_mgr.apply_update(force=force)
+        except RuntimeError as exc:
+            msg = str(exc)
+            code = 409 if "正在执行" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    @router.post("/api/system/update/cancel")
+    def cancel_update() -> dict[str, Any]:
+        return update_mgr.cancel()
 
     _UNAVAILABLE_NONOKA_CODES = {
         NonokaStatus.NOT_INSTALLED.value,
@@ -1452,6 +1542,8 @@ def create_router(
             elif key == "retry" and isinstance(value, dict):
                 repo.set_setting("retry", value)
                 repo.set_setting("retry", resolve_retry_config(repo))
+            elif key == "auto_update" and isinstance(value, dict):
+                repo.set_setting("auto_update", resolve_auto_update_config(value))
             else:
                 repo.set_setting(key, value)
         return repo.get_all_settings()

@@ -23,6 +23,7 @@ from .pipeline.avatar import backfill_missing_avatars
 from .pipeline.tool_installer import resolve_tool_executable
 from .system.autostart import AutostartManager
 from .system.proxy import resolve_effective_proxy
+from .system.updater import AppUpdateManager
 from .worker.recovery import recover_interrupted_tasks
 from .worker.runner import EventHub, SerialWorker
 from .worker.scheduler import PollScheduler
@@ -56,6 +57,13 @@ def create_app(
     worker = SerialWorker(cfg, repo, events, nonoka_sessions=nonoka_sessions)
     scheduler = PollScheduler(cfg, repo, events)
     autostart = AutostartManager()
+    updater = AppUpdateManager(
+        logs_dir=cfg.logs_dir,
+        events=events,
+        is_busy_fn=lambda: bool(
+            (snap := worker.snapshot()).get("active_video_id") is not None or snap.get("active_upload") is not None
+        ),
+    )
 
     avatar_stop = threading.Event()
 
@@ -109,6 +117,7 @@ def create_app(
             events,
             autostart=autostart,
             nonoka_sessions=nonoka_sessions,
+            updater=updater,
             enable_background_avatar_sync=start_background,
         )
     )
@@ -119,6 +128,7 @@ def create_app(
     app.state.events = events
     app.state.autostart = autostart
     app.state.nonoka_sessions = nonoka_sessions
+    app.state.updater = updater
 
     dist_dir = frontend_dist if frontend_dist is not None else resolve_frontend_dist()
     if dist_dir is not None and (dist_dir / "index.html").is_file():

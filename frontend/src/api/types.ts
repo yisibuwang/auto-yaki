@@ -240,6 +240,35 @@ export interface NonokaCapabilities {
   settings: Record<string, unknown>;
 }
 
+export interface AutoUpdateConfig {
+  enabled: boolean;
+  auto_apply_when_idle: boolean;
+}
+
+export interface AppUpdateState {
+  state:
+    | "idle"
+    | "downloading"
+    | "extracting"
+    | "ready_to_apply"
+    | "waiting_for_idle"
+    | "countdown"
+    | "applying"
+    | "error";
+  version: string;
+  asset_name: string;
+  asset_url: string;
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  countdown_sec: number;
+  message: string;
+  error: string;
+  self_update_supported: boolean;
+  auto_apply: boolean;
+  worker_busy?: boolean;
+}
+
 export interface UpdateCheckResult {
   status: "up_to_date" | "update_available" | "error";
   current_version: string;
@@ -250,6 +279,13 @@ export interface UpdateCheckResult {
   release_url: string;
   published_at: string;
   message: string;
+  asset_name?: string;
+  asset_url?: string;
+  asset_size?: number;
+  asset_sha256?: string;
+  self_update_supported?: boolean;
+  can_auto_update?: boolean;
+  update_state?: AppUpdateState;
 }
 
 export interface SystemStatus {
@@ -288,6 +324,8 @@ export interface SystemStatus {
   timeouts?: TimeoutSettings;
   retry?: RetrySettings;
   auto_upload_all?: boolean;
+  auto_update?: AutoUpdateConfig;
+  update_state?: AppUpdateState;
   ai_engine_profiles?: Record<string, AiEngineProfile>;
   data_dir: string;
 }

@@ -1,6 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, connectEventStream } from "./api/client";
-import type { LiveEvent, SystemStatus, UpdateCheckResult, VideoRecord, Vtuber } from "./api/types";
+import type {
+  AppUpdateState,
+  LiveEvent,
+  SystemStatus,
+  UpdateCheckResult,
+  VideoRecord,
+  Vtuber,
+} from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
 import { NonokaStatusPill } from "./components/StatusPill";
 import { AboutPage } from "./pages/AboutPage";
@@ -55,6 +62,7 @@ export const App: React.FC = () => {
   const [reviewVideoId, setReviewVideoId] = useState<number | null>(null);
   const [openQueueUrlForm, setOpenQueueUrlForm] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [toast, setToast] = useState<string>("");
@@ -68,11 +76,21 @@ export const App: React.FC = () => {
     async (silent = false) => {
       setCheckingUpdate(true);
       try {
-        const res = await api.checkUpdate();
+        const res = await api.checkUpdate(true);
         setUpdateInfo(res);
+        if (res.update_state) {
+          setUpdateState(res.update_state);
+        }
         if (res.has_update) {
           setUpdateBannerDismissed(false);
-          if (!silent) showToast(`发现新版本 ${res.latest_version}，可前往 GitHub 下载`);
+          const st = res.update_state?.state;
+          if (!silent) {
+            if (st === "downloading" || st === "extracting") {
+              showToast(`发现新版本 ${res.latest_version}，已自动开始下载更新`);
+            } else {
+              showToast(res.message);
+            }
+          }
         } else if (!silent) {
           showToast(res.message);
         }
@@ -84,6 +102,43 @@ export const App: React.FC = () => {
     },
     [showToast]
   );
+
+  const handleStartUpdateDownload = useCallback(
+    async (autoApply?: boolean) => {
+      try {
+        setUpdateBannerDismissed(false);
+        const st = await api.startUpdateDownload(autoApply);
+        setUpdateState(st);
+        showToast(st.message || "已开始下载新版本更新包...");
+      } catch (err) {
+        showToast(`启动更新下载失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleApplyUpdate = useCallback(
+    async (force = false) => {
+      try {
+        const st = await api.applyStagedUpdate(force);
+        setUpdateState(st);
+        showToast(st.message || "正在安全退出并自动替换更新...");
+      } catch (err) {
+        showToast(`应用更新失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleCancelUpdate = useCallback(async () => {
+    try {
+      const st = await api.cancelUpdate();
+      setUpdateState(st);
+      showToast(st.message || "已取消自动更新");
+    } catch (err) {
+      showToast(`取消失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [showToast]);
 
   // Automatically check GitHub Releases once on every app startup
   useEffect(() => {
@@ -109,6 +164,9 @@ export const App: React.FC = () => {
         api.listVideos(),
       ]);
       setSystem(st);
+      if (st.update_state && st.update_state.state !== "idle") {
+        setUpdateState(st.update_state);
+      }
       setVtubers(vtbs);
       setVideos(vids);
     } catch (err) {
@@ -121,6 +179,13 @@ export const App: React.FC = () => {
     const timer = window.setInterval(refreshAll, 8000);
     const disconnect = connectEventStream((ev) => {
       setEvents((prev) => [...prev.slice(-120), ev]);
+      if (ev.type === "app.update_status" && ev.payload) {
+        const nextSt = ev.payload as unknown as AppUpdateState;
+        setUpdateState(nextSt);
+        if (nextSt.state !== "idle") {
+          setUpdateBannerDismissed(false);
+        }
+      }
       if (ev.type === "task.progress") {
         const p = ev.payload || {};
         const vid = typeof p.video_id === "number" ? p.video_id : null;
@@ -277,46 +342,126 @@ export const App: React.FC = () => {
 
         <main className="md-page-scroll">
           {/* Auto-Detected GitHub Release Update Banner */}
-          {updateInfo?.has_update && !updateBannerDismissed && (
-            <div style={{ maxWidth: 1360, margin: "0 auto 14px" }}>
-              <div
-                className="md-banner"
-                style={{
-                  background: "var(--md-sys-color-primary-container)",
-                  color: "var(--md-sys-color-on-primary-container)",
-                }}
-              >
-                <div className="md-row">
-                  <Icon name="info" size={20} />
-                  <div>
-                    <strong>发现新版本 {updateInfo.latest_version}</strong>
-                    <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.9 }}>
-                      （当前 {updateInfo.current_version}）{updateInfo.release_name ? `· ${updateInfo.release_name}` : ""}
-                    </span>
+          {(updateInfo?.has_update || (updateState && updateState.state !== "idle")) && !updateBannerDismissed && (() => {
+            const uState = updateState?.state || "idle";
+            const isBusyUpdating = ["downloading", "extracting", "applying"].includes(uState);
+            const showProgress = ["downloading", "extracting"].includes(uState);
+            const latestVer = updateState?.version || updateInfo?.latest_version || "";
+            const canDownload = Boolean(updateInfo?.asset_url || updateState?.asset_url);
+            const canSelfReplace = Boolean(
+              updateState?.self_update_supported ?? updateInfo?.self_update_supported
+            );
+            return (
+              <div style={{ maxWidth: 1360, margin: "0 auto 14px" }}>
+                <div
+                  className="md-banner"
+                  style={{
+                    background:
+                      uState === "error"
+                        ? "var(--md-sys-color-error-container)"
+                        : "var(--md-sys-color-primary-container)",
+                    color:
+                      uState === "error"
+                        ? "var(--md-sys-color-on-error-container)"
+                        : "var(--md-sys-color-on-primary-container)",
+                    flexDirection: "column",
+                    alignItems: "stretch",
+                    gap: 10,
+                  }}
+                >
+                  <div className="md-row-between" style={{ gap: 12, flexWrap: "wrap" }}>
+                    <div className="md-row" style={{ gap: 10 }}>
+                      <Icon
+                        name={isBusyUpdating ? "refresh" : uState === "error" ? "error" : "info"}
+                        size={20}
+                        className={isBusyUpdating ? "md-spin" : undefined}
+                      />
+                      <div>
+                        <strong>
+                          {uState === "applying"
+                            ? `正在替换更新至 ${latestVer}...`
+                            : uState === "countdown"
+                              ? `即将自动重启更新至 ${latestVer}（${updateState?.countdown_sec || 0}s）`
+                              : uState === "waiting_for_idle"
+                                ? `新版本 ${latestVer} 已就绪（等待当前任务完成）`
+                                : uState === "ready_to_apply"
+                                  ? `新版本 ${latestVer} 已下载就绪`
+                                  : uState === "downloading"
+                                    ? `正在下载新版本 ${latestVer}（${(updateState?.progress_pct || 0).toFixed(0)}%）`
+                                    : uState === "extracting"
+                                      ? `正在解压校验 ${latestVer}...`
+                                      : uState === "error"
+                                        ? `自动更新失败`
+                                        : `发现新版本 ${latestVer}`}
+                        </strong>
+                        <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.92 }}>
+                          {updateState?.message ||
+                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.0"}）${
+                              updateInfo?.release_name ? `· ${updateInfo.release_name}` : ""
+                            }`}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                      {(uState === "ready_to_apply" || uState === "countdown" || uState === "waiting_for_idle") &&
+                        canSelfReplace && (
+                          <button
+                            type="button"
+                            className="md-btn filled sm"
+                            onClick={() => handleApplyUpdate(false)}
+                          >
+                            立即重启更新
+                          </button>
+                        )}
+                      {(uState === "idle" || uState === "error") && canDownload && (
+                        <button
+                          type="button"
+                          className="md-btn filled sm"
+                          onClick={() => handleStartUpdateDownload(true)}
+                        >
+                          {uState === "error" ? "重试下载更新" : canSelfReplace ? "自动下载并替换" : "下载校验更新包"}
+                        </button>
+                      )}
+                      {["downloading", "extracting", "countdown", "waiting_for_idle"].includes(uState) && (
+                        <button type="button" className="md-btn outlined sm" onClick={handleCancelUpdate}>
+                          {uState === "countdown" ? "取消自动重启" : "取消"}
+                        </button>
+                      )}
+                      {updateInfo?.release_url && (
+                        <a
+                          href={updateInfo.release_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="md-btn tonal sm"
+                          style={{ textDecoration: "none" }}
+                        >
+                          GitHub <Icon name="open" size={14} />
+                        </a>
+                      )}
+                      {uState !== "applying" && (
+                        <button
+                          type="button"
+                          className="md-icon-btn"
+                          title="暂不提醒"
+                          onClick={() => setUpdateBannerDismissed(true)}
+                        >
+                          <Icon name="close" size={16} />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <div className="md-row" style={{ gap: 8 }}>
-                  <a
-                    href={updateInfo.release_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="md-btn filled sm"
-                    style={{ textDecoration: "none" }}
-                  >
-                    前往下载 <Icon name="open" size={14} />
-                  </a>
-                  <button
-                    type="button"
-                    className="md-icon-btn"
-                    title="暂不提醒"
-                    onClick={() => setUpdateBannerDismissed(true)}
-                  >
-                    <Icon name="close" size={16} />
-                  </button>
+                  {showProgress && (
+                    <div className="md-progress-track">
+                      <div
+                        className="md-progress-fill"
+                        style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Global Decoupled Nonoka Sub X Gatekeeper Banner */}
           {system && !system.can_run_ai && (
@@ -442,8 +587,12 @@ export const App: React.FC = () => {
                 system={system}
                 vtubers={vtubers}
                 updateInfo={updateInfo}
+                updateState={updateState}
                 checkingUpdate={checkingUpdate}
                 onCheckUpdate={() => handleCheckUpdate(false)}
+                onStartUpdateDownload={handleStartUpdateDownload}
+                onApplyUpdate={handleApplyUpdate}
+                onCancelUpdate={handleCancelUpdate}
                 onRefreshSystem={refreshAll}
                 onGoQueue={() => setTab("queue")}
                 onToast={showToast}

@@ -68,6 +68,16 @@ def acquire_single_instance_mutex() -> int | None:
     return int(handle)
 
 
+def release_single_instance_mutex(handle: int | None) -> None:
+    """Explicitly release the Windows Mutex before process exit so auto-update relaunch never collides."""
+    if sys.platform != "win32" or not handle or handle == 1:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def pick_port(preferred: int) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sock.connect_ex(("127.0.0.1", preferred)) != 0:
@@ -175,92 +185,111 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pystray = None
 
-    if webview is not None:
-        try:
-            window_title = "Auto-Yaki · VTB 熟肉自动化工作台"
-            window = webview.create_window(
-                window_title,
-                url=url,
-                width=1340,
-                height=860,
-                min_size=(960, 640),
-            )
-            threading.Thread(
-                target=apply_win32_window_icon,
-                args=(window_title,),
-                daemon=True,
-            ).start()
-            tray_icon = None
-            should_quit = threading.Event()
-
-            if pystray is not None:
-                def _show() -> None:
-                    window.show()
-
-                def _open_browser() -> None:
-                    webbrowser.open(url)
+    try:
+        if webview is not None:
+            try:
+                window_title = "Auto-Yaki · VTB 熟肉自动化工作台"
+                window = webview.create_window(
+                    window_title,
+                    url=url,
+                    width=1340,
+                    height=860,
+                    min_size=(960, 640),
+                )
+                threading.Thread(
+                    target=apply_win32_window_icon,
+                    args=(window_title,),
+                    daemon=True,
+                ).start()
+                tray_icon = None
+                should_quit = threading.Event()
 
                 def _quit() -> None:
                     should_quit.set()
                     if tray_icon is not None:
-                        tray_icon.stop()
-                    window.destroy()
+                        try:
+                            tray_icon.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        window.destroy()
+                    except Exception:  # noqa: BLE001
+                        pass
 
-                def _on_closing() -> bool:
-                    if should_quit.is_set():
-                        return True
-                    window.hide()
-                    return False
+                if hasattr(app.state, "updater"):
+                    app.state.updater.set_shutdown_callback(_quit)
 
-                window.events.closing += _on_closing
-                tray_icon = pystray.Icon(
-                    "auto-yaki",
-                    create_tray_icon_image(),
-                    "Auto-Yaki (后台运行中)",
-                    menu=pystray.Menu(
-                        pystray.MenuItem("打开工作台", lambda _i, _m: _show(), default=True),
-                        pystray.MenuItem("在浏览器打开", lambda _i, _m: _open_browser()),
-                        pystray.MenuItem("安全退出", lambda _i, _m: _quit()),
-                    ),
-                )
-                threading.Thread(target=tray_icon.run, daemon=True).start()
+                if pystray is not None:
+                    def _show() -> None:
+                        window.show()
 
-            webview.start(gui="edgechromium")
+                    def _open_browser() -> None:
+                        webbrowser.open(url)
+
+                    def _on_closing() -> bool:
+                        if should_quit.is_set():
+                            return True
+                        window.hide()
+                        return False
+
+                    window.events.closing += _on_closing
+                    tray_icon = pystray.Icon(
+                        "auto-yaki",
+                        create_tray_icon_image(),
+                        "Auto-Yaki (后台运行中)",
+                        menu=pystray.Menu(
+                            pystray.MenuItem("打开工作台", lambda _i, _m: _show(), default=True),
+                            pystray.MenuItem("在浏览器打开", lambda _i, _m: _open_browser()),
+                            pystray.MenuItem("安全退出", lambda _i, _m: _quit()),
+                        ),
+                    )
+                    threading.Thread(target=tray_icon.run, daemon=True).start()
+
+                webview.start(gui="edgechromium")
+                server.should_exit = True
+                server_thread.join(timeout=5.0)
+                return 0
+            except Exception:  # noqa: BLE001
+                logging.error("WebView2 failed, falling back to browser + tray:\n%s", traceback.format_exc())
+
+        webbrowser.open(url)
+        if pystray is not None:
+            stop_flag = threading.Event()
+
+            def _quit_tray(icon, _item=None) -> None:
+                stop_flag.set()
+                try:
+                    icon.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            icon = pystray.Icon(
+                "auto-yaki",
+                create_tray_icon_image(),
+                f"Auto-Yaki ({url})",
+                menu=pystray.Menu(
+                    pystray.MenuItem("打开工作台", lambda _i, _m: webbrowser.open(url), default=True),
+                    pystray.MenuItem("安全退出", _quit_tray),
+                ),
+            )
+            if hasattr(app.state, "updater"):
+                app.state.updater.set_shutdown_callback(lambda: _quit_tray(icon))
+            icon.run()
             server.should_exit = True
             server_thread.join(timeout=5.0)
             return 0
-        except Exception:  # noqa: BLE001
-            logging.error("WebView2 failed, falling back to browser + tray:\n%s", traceback.format_exc())
 
-    webbrowser.open(url)
-    if pystray is not None:
-        stop_flag = threading.Event()
-
-        def _quit_tray(icon, _item) -> None:
-            stop_flag.set()
-            icon.stop()
-
-        icon = pystray.Icon(
-            "auto-yaki",
-            create_tray_icon_image(),
-            f"Auto-Yaki ({url})",
-            menu=pystray.Menu(
-                pystray.MenuItem("打开工作台", lambda _i, _m: webbrowser.open(url), default=True),
-                pystray.MenuItem("安全退出", _quit_tray),
-            ),
-        )
-        icon.run()
-        server.should_exit = True
-        server_thread.join(timeout=5.0)
+        if hasattr(app.state, "updater"):
+            app.state.updater.set_shutdown_callback(lambda: setattr(server, "should_exit", True))
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            server.should_exit = True
+            server_thread.join(timeout=5.0)
         return 0
-
-    try:
-        while server_thread.is_alive():
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        server.should_exit = True
-        server_thread.join(timeout=5.0)
-    return 0
+    finally:
+        release_single_instance_mutex(mutex)
 
 
 if __name__ == "__main__":
