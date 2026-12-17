@@ -933,6 +933,77 @@ def test_proxy_modes_system_custom_and_direct(tmp_path: Path, monkeypatch: pytes
     assert proxy_mod.ytdlp_proxy_args(eff) == ["--proxy", ""]
 
 
+def test_feishu_dingtalk_wecom_webhook_formats_and_error_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.pipeline.notifier import NotificationConfig, Notifier, build_webhook_request
+
+    # 1) Auto-detection of Feishu / DingTalk / WeCom / Generic payload formats
+    k1, p1 = build_webhook_request("https://open.feishu.cn/open-apis/bot/v2/hook/abc", "测试标题", "测试内容")
+    assert k1 == "feishu"
+    assert p1["msg_type"] == "text"
+    assert "测试标题" in p1["content"]["text"]
+
+    k2, p2 = build_webhook_request("https://oapi.dingtalk.com/robot/send?access_token=abc", "测试标题", "测试内容")
+    assert k2 == "dingtalk"
+    assert p2["msgtype"] == "text"
+    assert "测试内容" in p2["text"]["content"]
+
+    k3, p3 = build_webhook_request("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", "测试标题", "测试内容")
+    assert k3 == "wecom"
+    assert p3["msgtype"] == "text"
+
+    # 2) Feishu HTTP 200 with non-zero code raises clear error instead of silent success
+    class _Resp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    sent: list[dict[str, Any]] = []
+    reply_box = {"body": {"code": 0, "msg": "success"}}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_Client":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, json: dict[str, Any] | None = None) -> _Resp:
+            sent.append({"url": url, "json": json})
+            return _Resp(reply_box["body"])
+
+    monkeypatch.setattr(httpx, "Client", _Client)
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # Instant test-notify auto-saves and delivers Feishu message
+    ok = client.post(
+        "/api/settings/test-notify",
+        json={"generic_webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo-token"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["delivered"] == ["feishu"]
+    assert sent[-1]["json"]["msg_type"] == "text"
+
+    # Non-zero Feishu business code surfaces as HTTP 400 error
+    reply_box["body"] = {"code": 19024, "msg": "Key Words Not Found"}
+    err = client.post("/api/settings/test-notify")
+    assert err.status_code == 400
+    assert "19024" in err.json()["detail"]
+
+
+
 
 
 

@@ -114,6 +114,13 @@ class VoiceprintEnrollPayload(BaseModel):
     precomputed_embedding: list[float] | None = None
 
 
+class TestNotifyPayload(BaseModel):
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    discord_webhook_url: str | None = None
+    generic_webhook_url: str | None = None
+
+
 class AutostartPayload(BaseModel):
     enabled: bool
 
@@ -1200,8 +1207,13 @@ def create_router(
         return repo.get_all_settings()
 
     @router.post("/api/settings/test-notify")
-    def test_notify() -> dict[str, Any]:
-        notify_raw = repo.get_setting("notify", {}) or {}
+    def test_notify(payload: TestNotifyPayload | None = None) -> dict[str, Any]:
+        notify_raw = dict(repo.get_setting("notify", {}) or {})
+        if payload is not None:
+            overrides = payload.model_dump(exclude_none=True)
+            if overrides:
+                notify_raw.update({k: str(v).strip() for k, v in overrides.items()})
+                repo.set_setting("notify", notify_raw)
         notifier = Notifier(
             NotificationConfig(
                 telegram_bot_token=str(notify_raw.get("telegram_bot_token") or ""),
@@ -1212,7 +1224,7 @@ def create_router(
             )
         )
         try:
-            delivered = notifier.send("Auto-Yaki 测试通知", "推送配置连通正常！")
+            delivered = notifier.send("Auto-Yaki 测试通知", "推送配置连通正常！当熟肉进入审片台时会自动向此群发送提醒。")
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"delivered": delivered}

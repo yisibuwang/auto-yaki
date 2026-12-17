@@ -1,8 +1,10 @@
-"""Notification dispatcher (Telegram / Discord / generic Webhook)."""
+"""Notification dispatcher (Telegram / Discord / Feishu / DingTalk / WeCom / generic Webhook)."""
 
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
+
 import httpx
 from pydantic import BaseModel
 
@@ -15,6 +17,62 @@ class NotificationConfig(BaseModel):
     discord_webhook_url: str = ""
     generic_webhook_url: str = ""
     proxy: str = ""
+
+
+def build_webhook_request(url: str, title: str, body: str, extra: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    """Auto-detect Feishu/Lark, DingTalk, WeCom, or generic Webhook and build the proper JSON payload."""
+    host = (urlparse(url).hostname or "").lower()
+    full_text = f"{title}\n\n{body}".strip() if body else title
+
+    # 飞书 / Lark 群自定义机器人
+    if "feishu.cn" in host or "larksuite.com" in host or "larkoffice.com" in host:
+        return "feishu", {
+            "msg_type": "text",
+            "content": {"text": full_text},
+        }
+
+    # 钉钉群自定义机器人
+    if "dingtalk.com" in host:
+        return "dingtalk", {
+            "msgtype": "text",
+            "text": {"content": full_text},
+        }
+
+    # 企业微信群机器人
+    if "qyapi.weixin.qq.com" in host:
+        return "wecom", {
+            "msgtype": "text",
+            "text": {"content": full_text},
+        }
+
+    return "webhook", {
+        "title": title,
+        "body": body,
+        "text": full_text,
+        "extra": extra or {},
+    }
+
+
+def _check_webhook_business_error(kind: str, resp: httpx.Response) -> None:
+    """Feishu / DingTalk / WeCom return HTTP 200 even on business errors; validate JSON status codes."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+
+    if kind == "feishu":
+        code = data.get("code", data.get("StatusCode", 0))
+        if code not in (0, None, "0"):
+            msg = data.get("msg") or data.get("StatusMessage") or str(data)
+            raise RuntimeError(f"飞书机器人返回错误（code={code}）：{msg}")
+    elif kind in {"dingtalk", "wecom"}:
+        errcode = data.get("errcode", 0)
+        if errcode not in (0, None, "0"):
+            errmsg = data.get("errmsg") or str(data)
+            label = "钉钉" if kind == "dingtalk" else "企业微信"
+            raise RuntimeError(f"{label}机器人返回错误（errcode={errcode}）：{errmsg}")
 
 
 class Notifier:
@@ -50,9 +108,10 @@ class Notifier:
                 delivered.append("discord")
 
             if self.config.generic_webhook_url:
-                payload = {"title": title, "body": body, "extra": extra or {}}
+                kind, payload = build_webhook_request(self.config.generic_webhook_url, title, body, extra)
                 resp = client.post(self.config.generic_webhook_url, json=payload)
                 resp.raise_for_status()
-                delivered.append("webhook")
+                _check_webhook_business_error(kind, resp)
+                delivered.append(kind)
 
         return delivered

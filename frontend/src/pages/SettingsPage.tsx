@@ -262,8 +262,13 @@ export const SettingsPage: React.FC<Props> = ({
 
   const handleTestNotify = async () => {
     try {
-      const res = await api.testNotify();
-      onToast(res.delivered.length > 0 ? `已推送至：${res.delivered.join(", ")}` : "尚未配置推送渠道");
+      const res = await api.testNotify({
+        telegram_bot_token: tgToken.trim(),
+        telegram_chat_id: tgChatId.trim(),
+        discord_webhook_url: discordUrl.trim(),
+        generic_webhook_url: webhookUrl.trim(),
+      });
+      onToast(res.delivered.length > 0 ? `已保存并推送至：${res.delivered.join(", ")}` : "尚未配置推送渠道");
     } catch (err) {
       onToast(`推送失败：${err instanceof Error ? err.message : String(err)}`);
     }

@@ -137,7 +137,16 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ values }),
     }),
-  testNotify: () => req<{ delivered: string[] }>("/api/settings/test-notify", { method: "POST" }),
+  testNotify: (payload?: {
+    telegram_bot_token?: string;
+    telegram_chat_id?: string;
+    discord_webhook_url?: string;
+    generic_webhook_url?: string;
+  }) =>
+    req<{ delivered: string[] }>("/api/settings/test-notify", {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    }),
 
   listVoiceprints: (vtuberId: number) =>
     req<VoiceprintRecord[]>(`/api/vtubers/${vtuberId}/voiceprints`),
