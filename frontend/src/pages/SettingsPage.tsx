@@ -62,6 +62,8 @@ export const SettingsPage: React.FC<Props> = ({
   const [correctionFast, setCorrectionFast] = useState("auto");
   const [correctionExtraStyle, setCorrectionExtraStyle] = useState("");
   const [correctionExtraInfo, setCorrectionExtraInfo] = useState("");
+  const [chunkMode, setChunkMode] = useState<"auto" | "custom" | "off">("auto");
+  const [chunkMinutes, setChunkMinutes] = useState(20);
   const [maxHeight, setMaxHeight] = useState(1080);
 
   // 2b. Monitor polling interval & post-stream cooldown (hot-reloaded)
@@ -158,6 +160,9 @@ export const SettingsPage: React.FC<Props> = ({
         setCorrectionFast(String(ai.correction_fast || "auto"));
         setCorrectionExtraStyle(String(ai.correction_extra_style || ""));
         setCorrectionExtraInfo(String(ai.correction_extra_info || ""));
+        const cm = String(ai.chunk_mode || "auto");
+        setChunkMode(cm === "custom" || cm === "off" ? cm : "auto");
+        setChunkMinutes(Math.max(5, Math.min(180, Number(ai.chunk_minutes) || 20)));
 
         setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
         setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
@@ -218,6 +223,8 @@ export const SettingsPage: React.FC<Props> = ({
           correction_fast: correctionFast,
           correction_extra_style: correctionExtraStyle.trim(),
           correction_extra_info: correctionExtraInfo.trim(),
+          chunk_mode: chunkMode,
+          chunk_minutes: Math.max(5, Math.min(180, Math.round(Number(chunkMinutes) || 20))),
         },
         monitor: {
           poll_interval_minutes: Math.max(1, Math.min(1440, Math.round(Number(pollIntervalMin) || 15))),
@@ -569,6 +576,103 @@ export const SettingsPage: React.FC<Props> = ({
             </button>
           )}
         </div>
+
+        {/* Cross-Engine Adaptive Chunking & Risk Advisory */}
+        {(() => {
+          const activeEngineKey = engineBackend === "finesub" ? "finesub-cli" : transcriptionEngine || "finesub";
+          const prof = system?.ai_engine_profiles?.[activeEngineKey];
+          const autoMin = prof?.recommended_chunk_minutes ?? 30;
+          return (
+            <div
+              className="md-card"
+              style={{
+                padding: 14,
+                borderRadius: 14,
+                border: "1px solid var(--md-sys-color-outline-variant)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>
+                    超长视频自动分段听译与断点拼接（全引擎通用防护）
+                  </div>
+                  <div className="md-card-subtitle">
+                    {prof
+                      ? `${prof.label}：${prof.risk_note}`
+                      : "超过单段上限时，按静音停顿自动切分无损音频分段送入引擎，完成后无缝拼接字幕并逐片缓存断点。"}
+                  </div>
+                </div>
+                <span className="md-status-pill primary tabular-nums">
+                  {chunkMode === "off"
+                    ? "已关闭分段"
+                    : chunkMode === "custom"
+                      ? `自定义 ${chunkMinutes} 分钟/段`
+                      : `自动 ${autoMin} 分钟/段`}
+                </span>
+              </div>
+
+              <div className="md-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+                <div className="md-segmented">
+                  <button
+                    type="button"
+                    className={`md-segmented-item ${chunkMode === "auto" ? "active" : ""}`}
+                    onClick={() => setChunkMode("auto")}
+                  >
+                    {chunkMode === "auto" && <Icon name="check" size={15} />}
+                    按引擎自动分段（{autoMin} 分钟）
+                  </button>
+                  <button
+                    type="button"
+                    className={`md-segmented-item ${chunkMode === "custom" ? "active" : ""}`}
+                    onClick={() => {
+                      setChunkMode("custom");
+                      setChunkMinutes(autoMin);
+                    }}
+                  >
+                    {chunkMode === "custom" && <Icon name="check" size={15} />}
+                    自定义时长
+                  </button>
+                  <button
+                    type="button"
+                    className={`md-segmented-item ${chunkMode === "off" ? "active" : ""}`}
+                    onClick={() => setChunkMode("off")}
+                  >
+                    {chunkMode === "off" && <Icon name="check" size={15} />}
+                    整段不分片
+                  </button>
+                </div>
+
+                {chunkMode === "custom" && (
+                  <div className="md-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {[15, 20, 25, 30, 45, 60].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`md-chip ${chunkMinutes === m ? "selected" : ""}`}
+                        style={{ height: 28, fontSize: 12 }}
+                        onClick={() => setChunkMinutes(m)}
+                      >
+                        {m} 分钟
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={5}
+                      max={180}
+                      className="md-input tabular-nums"
+                      style={{ width: 82, padding: "4px 8px" }}
+                      value={chunkMinutes}
+                      onChange={(e) => setChunkMinutes(Math.max(5, Math.min(180, Number(e.target.value) || 20)))}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         <div className="md-grid-3">
           {engineBackend === "nonoka" ? (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -31,15 +32,44 @@ DEFAULT_RETRY_CONFIG: dict[str, Any] = {
 }
 
 _PERMANENT_ERROR_PATTERNS = (
+    # Media / platform access errors
     "private video",
     "members-only",
     "subscriber_only",
     "video unavailable",
     "copyright",
+    # Auth / quota / billing exhaustion across ALL cloud engines (MOSS Pro / MAI2 / Scribe / Gemini)
+    "quotaexhausted",
+    "http 402",
+    "status 402",
+    "balance is empty",
+    "free hours",
+    "out of credits",
+    "insufficient_quota",
+    "mossprorefused",
+    "scriberefused",
     "unauthorized",
     "invalid api key",
+    "missing_key",
     "http 401",
     "status 401",
+    "http 403",
+    "status 403",
+    # Payload / request validation / script mismatch (retrying verbatim will fail 100%)
+    "http 400",
+    "status 400",
+    "http 413",
+    "status 413",
+    "payload too large",
+    "http 422",
+    "status 422",
+    "use another transcription engine",
+    # Local environment / GPU OOM fatal errors
+    "jointasrerror",
+    "cuda out of memory",
+    "outofmemoryerror",
+    "no suitable card",
+    "mediatoolmissing",
     "executable not found",
     "filenotfounderror",
     "not found in",
@@ -49,6 +79,26 @@ _PERMANENT_ERROR_PATTERNS = (
     "已由用户取消",
     "cancelled by user",
 )
+
+_CREATED_AT_RE = re.compile(r'"created_at"\s*:\s*(\d+)')
+_UPDATED_AT_RE = re.compile(r'"updated_at"\s*:\s*(\d+)')
+
+
+def is_long_cloud_task_timeout(error_msg: str) -> bool:
+    """Detect deterministic server-side long-audio timeout (e.g. MOSS Pro 14001 after >=10 min)."""
+    text = error_msg or ""
+    if "14001" not in text and "audio transcription model call failed" not in text.lower():
+        return False
+    m_c = _CREATED_AT_RE.search(text)
+    m_u = _UPDATED_AT_RE.search(text)
+    if m_c and m_u:
+        try:
+            elapsed = int(m_u.group(1)) - int(m_c.group(1))
+            if elapsed >= 600:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:
@@ -98,6 +148,10 @@ def is_retryable_error(stage: str, error_msg: str) -> bool:
         return False
     low = (error_msg or "").lower()
     if any(pat in low for pat in _PERMANENT_ERROR_PATTERNS):
+        return False
+    if stage == "ai" and is_long_cloud_task_timeout(error_msg):
+        # Deterministic server-side duration timeout (>=10m): retrying same span burns time/quota;
+        # chunked AI mode should be used instead.
         return False
     return True
 

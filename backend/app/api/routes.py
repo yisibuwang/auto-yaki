@@ -46,6 +46,7 @@ from ..db.models import (
     VtuberUpdate,
 )
 from ..db.repository import Repository
+from ..pipeline.ai_chunker import ENGINE_LIMIT_PROFILES
 from ..pipeline.avatar import (
     avatar_path_for,
     cache_vtuber_avatar,
@@ -306,6 +307,7 @@ def create_router(
             "timeouts": resolve_timeout_config(repo),
             "retry": resolve_retry_config(repo),
             "auto_upload_all": bool(upload_cfg.get("auto_upload_all", False)),
+            "ai_engine_profiles": ENGINE_LIMIT_PROFILES,
             "data_dir": str(config.data_dir),
         }
 
@@ -990,6 +992,9 @@ def create_router(
         if fresh:
             patch["nonoka_task_id"] = ""
             patch["nonoka_task_sig"] = ""
+            chunks_dir = _video_work_dir(video) / "ai_chunks"
+            if chunks_dir.is_dir():
+                shutil.rmtree(chunks_dir, ignore_errors=True)
         updated = repo.update_video(video_row_id, **patch)
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")

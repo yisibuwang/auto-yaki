@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import re
@@ -21,11 +22,22 @@ from ..adapters.nonoka_library import (
     is_valid_nonoka_media_id,
     probe_media_info,
     register_in_nonoka_library,
+    write_nonoka_document,
 )
 from ..adapters.nonoka_sidecar import ManagedNonokaAdapter, NonokaSessionManager
 from ..config import AppConfig
 from ..db.models import VideoRecord, VideoStatus, VtuberRecord
 from ..db.repository import Repository, utc_now_iso
+from ..pipeline.ai_chunker import (
+    consolidate_chunk_tracks,
+    extract_ai_chunk,
+    load_chunk_manifest,
+    make_chunk_media_id,
+    plan_chunk_spans,
+    resolve_chunk_policy,
+    save_chunk_manifest,
+    stitch_chunk_documents,
+)
 from ..pipeline.ass_colorizer import (
     StyleProfile,
     colorize_document,
@@ -41,6 +53,7 @@ from ..pipeline.upload_orchestrator import (
     UploadPreconditionError,
     compute_backoff_delay_sec,
     compute_smart_retry_status,
+    is_long_cloud_task_timeout,
     is_retryable_error,
     resolve_retry_config,
     resolve_timeout_config,
@@ -440,6 +453,16 @@ class SerialWorker:
     ) -> None:
         """Record stage failure and optionally schedule an exponential-backoff automatic retry."""
         err_text = str(exc)
+        low_err = err_text.lower()
+        if stage == "ai" and (
+            is_long_cloud_task_timeout(err_text)
+            or "http 413" in low_err
+            or "payload too large" in low_err
+        ):
+            err_text = (
+                f"{err_text}\n[提示：检测到云端单段音频过长触发服务端超时或体积限制，"
+                "建议在「模型设置 → 超长视频分段听译」开启自动分段或调小每段分钟数（如 15～20 分钟）后重试]"
+            )
         retry_cfg = resolve_retry_config(self.repo)
         max_attempts = int(retry_cfg["max_attempts"])
         will_retry = bool(
@@ -651,8 +674,192 @@ class SerialWorker:
             self._set_active(None, "", 0.0)
 
     # ------------------------------------------------------------------
-    # Stage 2: External Nonoka Sub X AI Transcription & Diarization
+    # Stage 2: External Nonoka Sub X / FineSub AI Transcription & Diarization
     # ------------------------------------------------------------------
+    def _execute_ai_unit(
+        self,
+        *,
+        adapter: SubtitleEngineAdapter,
+        video_id: int,
+        run_id: int,
+        engine_backend: str,
+        task_req: SubtitleTaskRequest,
+        prev_task_id: str = "",
+        allow_list_lookup: bool = False,
+        on_task_id: Callable[[str], None] | None = None,
+        progress_range: tuple[float, float] = (0.0, 100.0),
+        chunk_label: str = "",
+    ) -> tuple[dict[str, Any] | None, str, bool, float]:
+        """Run one AI transcription/translation task (whole video or one chunk).
+
+        Returns `(document_or_none, task_id, cancelled_by_user, last_overall_pct)`.
+        """
+        task_id = ""
+        cursor = 0
+        resumed_mode = ""
+        reused_completed_doc: dict[str, Any] | None = None
+        cand_prev = (prev_task_id or "").strip()
+
+        if not cand_prev and allow_list_lookup and engine_backend == "nonoka" and task_req.video_id:
+            try:
+                listed = adapter.list_tasks(limit=50)
+                for item in listed.get("tasks") or []:
+                    if str(item.get("media_id") or "") == task_req.video_id:
+                        cand_snap = item.get("snapshot") if isinstance(item.get("snapshot"), dict) else {}
+                        cand_id = str(cand_snap.get("task_id") or "").strip()
+                        if cand_id:
+                            cand_prev = cand_id
+                            break
+            except Exception:  # noqa: BLE001
+                cand_prev = ""
+
+        if engine_backend == "nonoka" and cand_prev:
+            try:
+                prev_snap = adapter.get_task_status(cand_prev)
+                prev_state = str(prev_snap.get("state") or "")
+                prev_cursor = int(prev_snap.get("last_cursor") or 0)
+                if prev_state == "completed":
+                    try:
+                        reused_completed_doc = adapter.get_document(task_req.video_id)
+                        task_id = cand_prev
+                        resumed_mode = "completed"
+                    except Exception:  # noqa: BLE001
+                        reused_completed_doc = None
+                elif prev_state == "interrupted":
+                    snap_res = adapter.resume_task(cand_prev)
+                    task_id = str(snap_res.get("task_id") or cand_prev)
+                    cursor = prev_cursor
+                    resumed_mode = "resume"
+                elif prev_state in {"failed", "cancelled"}:
+                    snap_res = adapter.retry_task(cand_prev)
+                    task_id = str(snap_res.get("task_id") or cand_prev)
+                    cursor = prev_cursor
+                    resumed_mode = "retry"
+                elif prev_state in {"queued", "running"}:
+                    task_id = cand_prev
+                    cursor = prev_cursor
+                    resumed_mode = "attach"
+            except (NotImplementedError, Exception):  # noqa: BLE001 - safe fallback to fresh task
+                task_id = ""
+                cursor = 0
+                resumed_mode = ""
+
+        if not task_id:
+            snapshot = adapter.start_task(task_req)
+            task_id = str(snapshot.get("task_id") or "")
+            cursor = 0
+
+        if on_task_id is not None and task_id:
+            on_task_id(task_id)
+        if task_id:
+            self.repo.set_task_run_nonoka_id(run_id, task_id)
+            with self._lock:
+                self._active_ai_adapter = adapter
+                self._active_ai_task_id = task_id
+
+        if resumed_mode:
+            mode_labels = {
+                "resume": "检测到上次中断的 Nonoka 任务，已原地断点续跑（继承云端转写与翻译缓存）",
+                "retry": "检测到上次失败的 Nonoka 任务，已原地断点重试（继承云端转写与翻译缓存）",
+                "attach": "已重新接管运行中的 Nonoka 任务",
+                "completed": "检测到上次 Nonoka 任务已完成，直接复用已生成字幕（跳过重复转写）",
+            }
+            prefix = f"{chunk_label} " if chunk_label else ""
+            self.events.publish(
+                "task.log",
+                {
+                    "video_id": video_id,
+                    "stage": "ai",
+                    "event": {
+                        "type": "log",
+                        "payload": {"message": f"{prefix}{mode_labels.get(resumed_mode, resumed_mode)}（task_id={task_id[:8]}）"},
+                    },
+                },
+            )
+
+        p_lo, p_hi = progress_range
+        last_unit_pct = 0.0
+        last_overall_pct = p_lo
+        last_prog_sig: tuple[str, float, str] | None = None
+        last_prog_emit = 0.0
+        last_event_msg = ""
+        cancelled_by_user = False
+
+        while reused_completed_doc is None:
+            if self._stop_event.is_set():
+                raise RuntimeError("Worker stopped while AI task was running")
+            with self._lock:
+                if video_id in self._cancel_requested:
+                    cancelled_by_user = True
+            if cancelled_by_user:
+                if task_id:
+                    try:
+                        adapter.cancel_task(task_id)
+                    except (NotImplementedError, Exception):  # noqa: BLE001
+                        pass
+                break
+            snap = adapter.get_task_status(task_id)
+            state = str(snap.get("state") or "")
+            stage_name = str(snap.get("stage") or "")
+            unit_pct, prog_msg = parse_task_progress(snap.get("progress"), last_unit_pct)
+            last_unit_pct = unit_pct
+            overall_pct = round(p_lo + (p_hi - p_lo) * (unit_pct / 100.0), 1)
+            last_overall_pct = overall_pct
+            display_line = f"{chunk_label} · {prog_msg}" if (chunk_label and prog_msg) else (chunk_label or prog_msg)
+            self._set_active(video_id, f"ai:{stage_name or state}", overall_pct, display_line)
+
+            ev_resp = adapter.get_task_events(task_id, after=cursor)
+            next_cursor = ev_resp.get("next_cursor")
+            if isinstance(next_cursor, int):
+                cursor = max(cursor, next_cursor)
+            for ev in ev_resp.get("events") or []:
+                cursor = max(cursor, int(ev.get("cursor") or cursor))
+                ev_payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                if ev.get("type") in {"warning", "failed"} and ev_payload.get("message"):
+                    last_event_msg = str(ev_payload["message"])
+                self.events.publish(
+                    "task.log",
+                    {"video_id": video_id, "stage": "ai", "event": ev},
+                )
+            sig = (stage_name, overall_pct, display_line)
+            now_mono = time.monotonic()
+            if sig != last_prog_sig or (now_mono - last_prog_emit) >= 20.0:
+                last_prog_sig = sig
+                last_prog_emit = now_mono
+                self.events.publish(
+                    "task.progress",
+                    {
+                        "video_id": video_id,
+                        "stage": "ai",
+                        "substage": stage_name,
+                        "progress_pct": overall_pct,
+                        "line": display_line,
+                    },
+                )
+
+            if state == "completed":
+                break
+            if state == "cancelled":
+                with self._lock:
+                    if video_id in self._cancel_requested:
+                        cancelled_by_user = True
+                if cancelled_by_user:
+                    break
+                err_obj = snap.get("error") or {}
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
+            if state in {"failed", "interrupted"}:
+                err_obj = snap.get("error") or {}
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
+            time.sleep(self._ai_poll_interval_sec)
+
+        if cancelled_by_user:
+            return None, task_id, True, last_overall_pct
+
+        doc = reused_completed_doc if reused_completed_doc is not None else adapter.get_document(task_req.video_id)
+        return doc, task_id, False, p_hi
+
     def _run_ai_stage(self, video: VideoRecord) -> bool:
         adapter = self._get_adapter()
         detection = adapter.detect()
@@ -693,6 +900,22 @@ class SerialWorker:
         else:
             nonoka_vid = generate_nonoka_media_id()
 
+        render_raw = self.repo.get_setting("render", {}) or {}
+        ffmpeg_bin = resolve_tool_executable("ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")) or "ffmpeg"
+        ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+        ffprobe_exec = (
+            str(ffprobe_cand)
+            if (ffprobe_cand and ffprobe_cand.is_file())
+            else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+        )
+
+        total_dur = float(video.duration_sec or 0.0)
+        if total_dur <= 0.0:
+            probed_dur, _, _ = probe_media_info(source_mp4, ffprobe_bin=ffprobe_exec)
+            if probed_dur > 0:
+                total_dur = probed_dur
+                self.repo.update_video(video.id, duration_sec=int(round(probed_dur)))
+
         task_id = ""
         try:
             adapter.start_session()
@@ -707,7 +930,7 @@ class SerialWorker:
                 media_path=source_mp4,
                 video_id=nonoka_vid,
                 title=video.title_orig or video.video_id,
-                duration_sec=float(video.duration_sec or 0),
+                duration_sec=total_dur,
                 fingerprint=fp,
                 target=str(ai_cfg.get("target") or "final-srt"),
                 language=str(ai_cfg.get("language") or "ja"),
@@ -731,86 +954,92 @@ class SerialWorker:
 
             engine_backend = self._engine_backend()
             task_sig = compute_ai_task_signature(engine_backend, task_req)
-            reused_completed_doc: dict[str, Any] | None = None
-            cursor = 0
-            resumed_mode = ""
-
-            # Try to inherit a prior Nonoka task in-place (preserving cloud ASR CallCache & LLM checkpoints)
-            prev_task_id = (video.nonoka_task_id or "").strip()
-            if not prev_task_id and engine_backend == "nonoka" and video.nonoka_video_id:
-                try:
-                    listed = adapter.list_tasks(limit=50)
-                    for item in listed.get("tasks") or []:
-                        if str(item.get("media_id") or "") == video.nonoka_video_id:
-                            cand_snap = item.get("snapshot") if isinstance(item.get("snapshot"), dict) else {}
-                            cand_id = str(cand_snap.get("task_id") or "").strip()
-                            if cand_id:
-                                prev_task_id = cand_id
-                                break
-                except Exception:  # noqa: BLE001
-                    prev_task_id = ""
-
-            can_inherit = bool(
-                engine_backend == "nonoka"
-                and prev_task_id
-                and (not video.nonoka_task_sig or video.nonoka_task_sig == task_sig)
+            chunk_policy = resolve_chunk_policy(
+                ai_cfg,
+                engine_backend=engine_backend,
+                transcription_engine=task_req.transcription_engine,
             )
-            if can_inherit:
-                try:
-                    prev_snap = adapter.get_task_status(prev_task_id)
-                    prev_state = str(prev_snap.get("state") or "")
-                    prev_cursor = int(prev_snap.get("last_cursor") or 0)
-                    if prev_state == "completed":
-                        try:
-                            reused_completed_doc = adapter.get_document(nonoka_vid)
-                            task_id = prev_task_id
-                            resumed_mode = "completed"
-                        except Exception:  # noqa: BLE001
-                            reused_completed_doc = None
-                    elif prev_state == "interrupted":
-                        snap_res = adapter.resume_task(prev_task_id)
-                        task_id = str(snap_res.get("task_id") or prev_task_id)
-                        cursor = prev_cursor
-                        resumed_mode = "resume"
-                    elif prev_state in {"failed", "cancelled"}:
-                        snap_res = adapter.retry_task(prev_task_id)
-                        task_id = str(snap_res.get("task_id") or prev_task_id)
-                        cursor = prev_cursor
-                        resumed_mode = "retry"
-                    elif prev_state in {"queued", "running"}:
-                        task_id = prev_task_id
-                        cursor = prev_cursor
-                        resumed_mode = "attach"
-                except (NotImplementedError, Exception):  # noqa: BLE001 - safe fallback to fresh task
-                    task_id = ""
-                    cursor = 0
-                    resumed_mode = ""
-
-            if not task_id:
-                snapshot = adapter.start_task(task_req)
-                task_id = str(snapshot.get("task_id") or "")
-                cursor = 0
-
-            # Persist `nonoka_video_id` & `nonoka_task_id` immediately so any future crash/retry inherits cache!
-            self.repo.update_video(
-                video.id,
-                nonoka_video_id=nonoka_vid,
-                nonoka_task_id=task_id,
-                nonoka_task_sig=task_sig,
+            spans = plan_chunk_spans(
+                total_dur,
+                int(chunk_policy["chunk_minutes"]),
+                media_path=source_mp4,
+                ffmpeg_bin=ffmpeg_bin,
+                use_silence_snap=True,
             )
-            if task_id:
-                self.repo.set_task_run_nonoka_id(run.id, task_id)
-                with self._lock:
-                    self._active_ai_adapter = adapter
-                    self._active_ai_task_id = task_id
 
-            if resumed_mode:
-                mode_labels = {
-                    "resume": "检测到上次中断的 Nonoka 任务，已原地断点续跑（继承云端转写与翻译缓存）",
-                    "retry": "检测到上次失败的 Nonoka 任务，已原地断点重试（继承云端转写与翻译缓存）",
-                    "attach": "已重新接管运行中的 Nonoka 任务",
-                    "completed": "检测到上次 Nonoka 任务已完成，直接复用已生成字幕（跳过重复转写）",
-                }
+            cancelled_by_user = False
+            last_pct = 0.0
+            doc: dict[str, Any] | None = None
+
+            if len(spans) <= 1:
+                # Standard single-pass AI execution with full Nonoka task inheritance
+                can_inherit = bool(
+                    engine_backend == "nonoka"
+                    and (not video.nonoka_task_sig or video.nonoka_task_sig == task_sig)
+                )
+                prev_tid = (video.nonoka_task_id or "").strip() if can_inherit else ""
+
+                def _persist_single_tid(new_tid: str) -> None:
+                    nonlocal task_id
+                    task_id = new_tid
+                    self.repo.update_video(
+                        video.id,
+                        nonoka_video_id=nonoka_vid,
+                        nonoka_task_id=new_tid,
+                        nonoka_task_sig=task_sig,
+                    )
+
+                doc, task_id, cancelled_by_user, last_pct = self._execute_ai_unit(
+                    adapter=adapter,
+                    video_id=video.id,
+                    run_id=run.id,
+                    engine_backend=engine_backend,
+                    task_req=task_req,
+                    prev_task_id=prev_tid,
+                    allow_list_lookup=can_inherit and bool(video.nonoka_video_id),
+                    on_task_id=_persist_single_tid,
+                )
+            else:
+                # Cross-engine adaptive chunked AI execution with per-chunk checkpoint cache
+                n_chunks = len(spans)
+                chunks_root = work_dir / "ai_chunks"
+                manifest_path = chunks_root / "manifest.json"
+                manifest_sig = hashlib.sha256(
+                    f"{task_sig}|{chunk_policy['chunk_minutes']}|{task_req.correction_media}|{round(total_dur, 1)}".encode("utf-8")
+                ).hexdigest()[:16]
+
+                manifest = load_chunk_manifest(manifest_path)
+                if (
+                    manifest is None
+                    or manifest.get("sig") != manifest_sig
+                    or not isinstance(manifest.get("chunks"), list)
+                    or len(manifest["chunks"]) != n_chunks
+                ):
+                    manifest = {
+                        "sig": manifest_sig,
+                        "engine_key": chunk_policy["engine_key"],
+                        "chunk_minutes": chunk_policy["chunk_minutes"],
+                        "total_duration_sec": round(total_dur, 3),
+                        "chunks": [
+                            {
+                                "index": idx,
+                                "media_id": make_chunk_media_id(nonoka_vid, idx, manifest_sig),
+                                "start_sec": round(a, 3),
+                                "end_sec": round(b, 3),
+                                "nonoka_task_id": "",
+                                "status": "pending",
+                                "doc_file": f"chunk_{idx:03d}/document.json",
+                            }
+                            for idx, (a, b) in enumerate(spans)
+                        ],
+                    }
+                    save_chunk_manifest(manifest_path, manifest)
+
+                self.repo.update_video(
+                    video.id,
+                    nonoka_video_id=nonoka_vid,
+                    nonoka_task_sig=task_sig,
+                )
                 self.events.publish(
                     "task.log",
                     {
@@ -818,82 +1047,152 @@ class SerialWorker:
                         "stage": "ai",
                         "event": {
                             "type": "log",
-                            "payload": {"message": f"{mode_labels.get(resumed_mode, resumed_mode)}（task_id={task_id[:8]}）"},
+                            "payload": {
+                                "message": (
+                                    f"已启用自动分段听译（引擎={chunk_policy['engine_key']}，单段上限={chunk_policy['chunk_minutes']}分钟）："
+                                    f"共 {n_chunks} 段（总时长 {total_dur / 60.0:.1f} 分钟），每段独立缓存断点。"
+                                )
+                            },
                         },
                     },
                 )
 
-            last_pct = 0.0
-            last_prog_sig: tuple[str, float, str] | None = None
-            last_prog_emit = 0.0
-            last_event_msg = ""
-
-            cancelled_by_user = False
-            while reused_completed_doc is None:
-                if self._stop_event.is_set():
-                    raise RuntimeError("Worker stopped while AI task was running")
-                with self._lock:
-                    if video.id in self._cancel_requested:
-                        cancelled_by_user = True
-                if cancelled_by_user:
-                    if task_id:
-                        try:
-                            adapter.cancel_task(task_id)
-                        except (NotImplementedError, Exception):  # noqa: BLE001
-                            pass
-                    break
-                snap = adapter.get_task_status(task_id)
-                state = str(snap.get("state") or "")
-                stage_name = str(snap.get("stage") or "")
-                pct, prog_msg = parse_task_progress(snap.get("progress"), last_pct)
-                last_pct = pct
-                self._set_active(video.id, f"ai:{stage_name or state}", pct, prog_msg)
-
-                ev_resp = adapter.get_task_events(task_id, after=cursor)
-                next_cursor = ev_resp.get("next_cursor")
-                if isinstance(next_cursor, int):
-                    cursor = max(cursor, next_cursor)
-                for ev in ev_resp.get("events") or []:
-                    cursor = max(cursor, int(ev.get("cursor") or cursor))
-                    ev_payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-                    if ev.get("type") in {"warning", "failed"} and ev_payload.get("message"):
-                        last_event_msg = str(ev_payload["message"])
-                    self.events.publish(
-                        "task.log",
-                        {"video_id": video.id, "stage": "ai", "event": ev},
-                    )
-                sig = (stage_name, round(pct, 1), prog_msg)
-                now_mono = time.monotonic()
-                if sig != last_prog_sig or (now_mono - last_prog_emit) >= 20.0:
-                    last_prog_sig = sig
-                    last_prog_emit = now_mono
-                    self.events.publish(
-                        "task.progress",
-                        {
-                            "video_id": video.id,
-                            "stage": "ai",
-                            "substage": stage_name,
-                            "progress_pct": pct,
-                            "line": prog_msg,
-                        },
-                    )
-
-                if state == "completed":
-                    break
-                if state == "cancelled":
+                stitched_inputs: list[tuple[float, float, dict[str, Any]]] = []
+                for idx, entry in enumerate(manifest["chunks"]):
                     with self._lock:
                         if video.id in self._cancel_requested:
                             cancelled_by_user = True
                     if cancelled_by_user:
                         break
-                    err_obj = snap.get("error") or {}
-                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                    raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
-                if state in {"failed", "interrupted"}:
-                    err_obj = snap.get("error") or {}
-                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                    raise RuntimeError(f"Nonoka task {state}: {err_msg or last_event_msg or 'unknown error'}")
-                time.sleep(self._ai_poll_interval_sec)
+
+                    chunk_label = f"分片 {idx + 1}/{n_chunks}"
+                    p_lo = round((idx / n_chunks) * 100.0, 1)
+                    p_hi = round(((idx + 1) / n_chunks) * 100.0, 1)
+                    doc_file = chunks_root / str(entry["doc_file"])
+
+                    if entry.get("status") == "completed" and doc_file.is_file():
+                        try:
+                            cached_chunk_doc = json.loads(doc_file.read_text(encoding="utf-8"))
+                            stitched_inputs.append(
+                                (float(entry["start_sec"]), float(entry["end_sec"]), cached_chunk_doc)
+                            )
+                            last_pct = p_hi
+                            self._set_active(video.id, "ai:cached", p_hi, f"{chunk_label} 已命中缓存（跳过）")
+                            self.events.publish(
+                                "task.log",
+                                {
+                                    "video_id": video.id,
+                                    "stage": "ai",
+                                    "event": {
+                                        "type": "log",
+                                        "payload": {"message": f"{chunk_label} 已存在完成缓存，自动跳过（不重复消耗额度）"},
+                                    },
+                                },
+                            )
+                            self.events.publish(
+                                "task.progress",
+                                {
+                                    "video_id": video.id,
+                                    "stage": "ai",
+                                    "substage": "cached",
+                                    "progress_pct": p_hi,
+                                    "line": f"{chunk_label} 已命中缓存",
+                                },
+                            )
+                            continue
+                        except (OSError, json.JSONDecodeError):
+                            entry["status"] = "pending"
+
+                    chunk_dir = chunks_root / f"chunk_{idx:03d}"
+                    self._set_active(video.id, "ai:slicing", p_lo, f"正在切分 {chunk_label}...")
+                    chunk_media, actual_dur = extract_ai_chunk(
+                        source_mp4,
+                        chunk_dir,
+                        start_sec=float(entry["start_sec"]),
+                        end_sec=float(entry["end_sec"]),
+                        correction_media=task_req.correction_media,
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffprobe_bin=ffprobe_exec,
+                    )
+                    chunk_fp = ""
+                    try:
+                        chunk_fp = compute_nonoka_fingerprint(chunk_media)
+                    except OSError:
+                        chunk_fp = ""
+
+                    chunk_req = task_req.model_copy(
+                        update={
+                            "media_path": chunk_media,
+                            "video_id": str(entry["media_id"]),
+                            "title": f"{video.title_orig or video.video_id} [{chunk_label}]",
+                            "duration_sec": actual_dur,
+                            "fingerprint": chunk_fp,
+                        }
+                    )
+
+                    def _persist_chunk_tid(new_tid: str, _entry: dict[str, Any] = entry) -> None:
+                        nonlocal task_id
+                        task_id = new_tid
+                        _entry["nonoka_task_id"] = new_tid
+                        save_chunk_manifest(manifest_path, manifest)
+
+                    chunk_doc, chunk_tid, chunk_cancelled, last_pct = self._execute_ai_unit(
+                        adapter=adapter,
+                        video_id=video.id,
+                        run_id=run.id,
+                        engine_backend=engine_backend,
+                        task_req=chunk_req,
+                        prev_task_id=str(entry.get("nonoka_task_id") or ""),
+                        allow_list_lookup=False,
+                        on_task_id=_persist_chunk_tid,
+                        progress_range=(p_lo, p_hi),
+                        chunk_label=chunk_label,
+                    )
+                    if chunk_tid:
+                        task_id = chunk_tid
+                    if chunk_cancelled:
+                        cancelled_by_user = True
+                        break
+                    if chunk_doc is None:
+                        raise RuntimeError(f"{chunk_label} 未返回有效字幕文档")
+
+                    doc_file.parent.mkdir(parents=True, exist_ok=True)
+                    doc_file.write_text(json.dumps(chunk_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                    entry["status"] = "completed"
+                    save_chunk_manifest(manifest_path, manifest)
+                    # Remove temporary extracted chunk media once its EditDocument is safely cached
+                    try:
+                        chunk_media.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    stitched_inputs.append((float(entry["start_sec"]), float(entry["end_sec"]), chunk_doc))
+
+                if not cancelled_by_user:
+                    doc = stitch_chunk_documents(
+                        stitched_inputs,
+                        video_id=nonoka_vid,
+                        title=video.title_orig or video.video_id,
+                        preserve_chunk_main_tracks=True,
+                    )
+                    if engine_backend == "nonoka" and detection.data_dir and is_valid_nonoka_media_id(nonoka_vid):
+                        try:
+                            write_nonoka_document(
+                                nonoka_data_dir=Path(detection.data_dir),
+                                media_id=nonoka_vid,
+                                document=doc,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - local cache still drives Stage 3
+                            self.events.publish(
+                                "task.log",
+                                {
+                                    "video_id": video.id,
+                                    "stage": "ai",
+                                    "event": {
+                                        "type": "warning",
+                                        "payload": {"message": f"合并文档写回 Nonoka 目录失败（不影响本地压制）：{exc}"},
+                                    },
+                                },
+                            )
 
             if cancelled_by_user:
                 self.repo.update_video(
@@ -902,6 +1201,7 @@ class SerialWorker:
                     nonoka_task_id=task_id,
                     nonoka_task_sig=task_sig,
                     status=VideoStatus.SKIPPED,
+                    next_retry_at="",
                     error_msg="已由用户取消",
                 )
                 self.repo.finish_task_run(
@@ -914,8 +1214,9 @@ class SerialWorker:
                 self.events.publish("task.cancelled", {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id})
                 return True
 
-            # Fetch projected document & cache locally so subsequent stages work even if Nonoka closes.
-            doc = reused_completed_doc if reused_completed_doc is not None else adapter.get_document(nonoka_vid)
+            if doc is None:
+                raise RuntimeError("AI 听译未返回有效字幕文档")
+
             (work_dir / "nonoka_document.json").write_text(
                 json.dumps(doc, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -931,7 +1232,10 @@ class SerialWorker:
                 error_msg="",
             )
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0, nonoka_task_id=task_id)
-            self.events.publish("task.completed", {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id})
+            self.events.publish(
+                "task.completed",
+                {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id, "chunks": len(spans)},
+            )
             return True
         except Exception as exc:  # noqa: BLE001
             self._handle_stage_failure(video, run.id, "ai", exc, nonoka_task_id=task_id or None)
@@ -960,7 +1264,9 @@ class SerialWorker:
                 try:
                     adapter.start_session()
                     session_started = True
-                    doc = adapter.get_document(video.nonoka_video_id)
+                    cand_doc = adapter.get_document(video.nonoka_video_id)
+                    if cand_doc and (cand_doc.get("subtitles") or cand_doc.get("tracks")):
+                        doc = cand_doc
                 except Exception:  # noqa: BLE001
                     doc = None
 
@@ -1006,6 +1312,12 @@ class SerialWorker:
                     embedding_extractor=self._embedding_extractor,
                     ffmpeg_bin=vp_ffmpeg,
                 )
+
+            doc, track_speaker_colors = consolidate_chunk_tracks(
+                doc,
+                track_speaker_colors=track_speaker_colors,
+                host_vtuber_name=vtuber.name if vtuber else "",
+            )
 
             colored = colorize_document(
                 doc,

@@ -288,7 +288,15 @@ export interface SystemStatus {
   timeouts?: TimeoutSettings;
   retry?: RetrySettings;
   auto_upload_all?: boolean;
+  ai_engine_profiles?: Record<string, AiEngineProfile>;
   data_dir: string;
+}
+
+export interface AiEngineProfile {
+  label: string;
+  recommended_chunk_minutes: number;
+  paid_cloud: boolean;
+  risk_note: string;
 }
 
 export interface TimeoutSettings {

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,51 @@ def register_in_nonoka_library(
     tmp_path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(index_path)
     return new_entry
+
+
+def write_nonoka_document(
+    *,
+    nonoka_data_dir: Path,
+    media_id: str,
+    document: dict[str, Any],
+) -> Path:
+    """Write a stitched EditDocument into `<nonoka_data_dir>/documents/<media_id>/document.json`.
+
+    Matches Nonoka `DocumentStore`'s atomic layout so `document.read`/`save` and desktop editing
+    work seamlessly for chunk-stitched videos as well as single-pass runs.
+    """
+    if not is_valid_nonoka_media_id(media_id):
+        raise ValueError(f"Invalid Nonoka media id: {media_id!r}")
+    doc_dir = nonoka_data_dir / "documents" / media_id
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    doc_path = doc_dir / "document.json"
+    orig_path = doc_dir / "original.json"
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    payload = dict(document)
+    payload["video_id"] = media_id
+    payload.setdefault("schema", 1)
+    payload["updated_at"] = now_iso
+
+    if doc_path.is_file():
+        try:
+            existing = json.loads(doc_path.read_text(encoding="utf-8"))
+            payload["rev"] = int(existing.get("rev", 0)) + 1
+            payload["created_at"] = str(existing.get("created_at") or now_iso)
+        except (OSError, json.JSONDecodeError, ValueError):
+            payload["rev"] = int(payload.get("rev", 0))
+            payload.setdefault("created_at", now_iso)
+    else:
+        payload["rev"] = 0
+        payload["created_at"] = now_iso
+        tmp_orig = orig_path.with_suffix(".json.tmp")
+        tmp_orig.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_orig.replace(orig_path)
+
+    tmp_doc = doc_path.with_suffix(".json.tmp")
+    tmp_doc.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_doc.replace(doc_path)
+    return doc_path
 
 
 def find_nonoka_desktop_exe(configured_exe: str = "", nonoka_data_dir: str = "") -> Path | None:

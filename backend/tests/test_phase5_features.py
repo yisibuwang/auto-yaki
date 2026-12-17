@@ -2066,6 +2066,204 @@ def test_auto_upload_notifications_backoff_retry_diagnostics_zip_and_timeouts(
         assert len(parsed_summary["recent_videos"]) >= 2
 
 
+def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guardrails(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from app.adapters.base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
+    from app.pipeline.ai_chunker import (
+        consolidate_chunk_tracks,
+        plan_chunk_spans,
+        resolve_chunk_policy,
+        stitch_chunk_documents,
+    )
+    from app.pipeline.upload_orchestrator import is_long_cloud_task_timeout, is_retryable_error
+    from app.worker import runner as runner_mod
+
+    # 1) All 7 engines expose explicit safe chunk ceilings under `auto` mode
+    expected = {
+        ("nonoka", "moss-pro"): 20,
+        ("nonoka", "mai2"): 25,
+        ("nonoka", "scribe"): 30,
+        ("nonoka", "moss-local"): 30,
+        ("nonoka", "gemini-transcribe"): 45,
+        ("nonoka", "finesub"): 60,
+        ("finesub", ""): 60,
+    }
+    for (backend, eng), mins in expected.items():
+        pol = resolve_chunk_policy({"chunk_mode": "auto"}, engine_backend=backend, transcription_engine=eng)
+        assert pol["chunk_minutes"] == mins
+
+    assert resolve_chunk_policy({"chunk_mode": "off"}, engine_backend="nonoka", transcription_engine="moss-pro")["chunk_minutes"] == 0
+    assert resolve_chunk_policy({"chunk_mode": "custom", "chunk_minutes": 15}, engine_backend="nonoka", transcription_engine="moss-pro")["chunk_minutes"] == 15
+
+    # 2) Balanced span planning avoids tiny tail chunks
+    assert len(plan_chunk_spans(22 * 60, 20, use_silence_snap=False)) == 1
+    spans_60 = plan_chunk_spans(60 * 60, 20, use_silence_snap=False)
+    assert len(spans_60) == 3
+    assert spans_60[0] == (0.0, 1200.0) and spans_60[2] == (2400.0, 3600.0)
+
+    # 3) Cross-engine permanent-refusal & long-duration MOSS 14001 guardrails
+    for fatal_err in (
+        "QuotaExhausted: balance is empty",
+        "HTTP 402: free hours exhausted",
+        "Mai2Error: HTTP 413 Payload Too Large",
+        "ScribeRefused: HTTP 403 forbidden",
+        "MossProRefused: HTTP 401 unauthorized",
+        "JointAsrError: CUDA out of memory",
+        "MOSS Pro answered twice in wrong script; use another transcription engine",
+        'MossProError: FAILED {"created_at": 1797513878, "updated_at": 1797514731, "error": {"error_code": 14001}}',
+    ):
+        assert is_retryable_error("ai", fatal_err) is False, f"Should NOT auto-retry: {fatal_err}"
+
+    assert is_long_cloud_task_timeout('{"created_at": 1000, "updated_at": 1850, "error_code": 14001}') is True
+    assert is_long_cloud_task_timeout('{"created_at": 1000, "updated_at": 1045, "error_code": 14001}') is False
+    assert is_retryable_error("ai", '{"created_at": 1000, "updated_at": 1045, "error_code": 14001}') is True
+    assert is_retryable_error("ai", "HTTP 503 Service Unavailable") is True
+
+    # 4) Stitching + cross-chunk voiceprint track consolidation
+    doc0 = {
+        "schema": 1,
+        "rev": 0,
+        "subtitles": [{"t0": 10.0, "t1": 15.0, "ja": "でびる1", "zh": "德比1"}],
+        "tracks": [{"id": "s1", "name": "S1", "segs": [{"t0": 20.0, "t1": 25.0, "ja": "るん1", "zh": "伦1"}]}],
+    }
+    doc1 = {
+        "schema": 1,
+        "rev": 0,
+        "subtitles": [{"t0": 5.0, "t1": 9.0, "ja": "るん2", "zh": "伦2"}],
+        "tracks": [{"id": "s1", "name": "S1", "segs": [{"t0": 12.0, "t1": 18.0, "ja": "でびる2", "zh": "德比2"}]}],
+    }
+    stitched = stitch_chunk_documents(
+        [(0.0, 1200.0, doc0), (1200.0, 2400.0, doc1)],
+        video_id="loc_abcdef123456",
+        title="Collab",
+        preserve_chunk_main_tracks=True,
+    )
+    # Without voiceprints: _chunk_main tracks promote back into primary subtitles (never gray)
+    no_vp_doc, _ = consolidate_chunk_tracks(stitched, track_speaker_colors={}, host_vtuber_name="德比")
+    assert [s["t0"] for s in no_vp_doc["subtitles"]] == [10.0, 1205.0]
+
+    # With voiceprints: Debiru (c0_main + c1_s1) merges into subtitles; Lunlun (c0_s1 + c1_main) merges into 1 track
+    vp_doc, vp_colors = consolidate_chunk_tracks(
+        stitched,
+        track_speaker_colors={
+            "c0_main": ("德比", "#9333EA"),
+            "c0_s1": ("伦伦", "#479BFF"),
+            "c1_main": ("伦伦", "#479BFF"),
+            "c1_s1": ("德比", "#9333EA"),
+        },
+        host_vtuber_name="德比",
+    )
+    assert [s["t0"] for s in vp_doc["subtitles"]] == [10.0, 1212.0]
+    assert len(vp_doc["tracks"]) == 1
+    assert [s["t0"] for s in vp_doc["tracks"][0]["segs"]] == [20.0, 1205.0]
+    assert list(vp_colors.values()) == [("伦伦", "#479BFF")]
+
+    # 5) End-to-end chunked SerialWorker._run_ai_stage with per-chunk cache resume (skips completed chunks!)
+    nonoka_dir = tmp_path / "nonoka_data"
+    nonoka_dir.mkdir(parents=True, exist_ok=True)
+    call_media_ids: list[str] = []
+
+    class _FakeChunkAdapter(SubtitleEngineAdapter):
+        def detect(self) -> EngineDetectionResult:
+            return EngineDetectionResult(status=NonokaStatus.READY, message="ok", data_dir=str(nonoka_dir))
+
+        def start_session(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        def stop_session(self) -> None:
+            return None
+
+        def start_task(self, request: SubtitleTaskRequest) -> dict[str, Any]:
+            call_media_ids.append(request.video_id)
+            return {"task_id": f"tid_{len(call_media_ids)}"}
+
+        def get_task_status(self, task_id: str) -> dict[str, Any]:
+            # First attempt of chunk 2 (`tid_3`) stays failed; retry creates `tid_4` which completes
+            if task_id == "tid_3":
+                return {"state": "failed", "stage": "transcribe", "error": {"message": "HTTP 503 transient"}}
+            return {"state": "completed", "stage": "done", "progress": 1.0}
+
+        def get_task_events(self, task_id: str, *, after: int = 0) -> dict[str, Any]:
+            return {"events": [], "next_cursor": after}
+
+        def get_document(self, video_id: str) -> dict[str, Any]:
+            return {
+                "schema": 1,
+                "rev": 0,
+                "video_id": video_id,
+                "subtitles": [{"t0": 10.0, "t1": 15.0, "ja": f"line-{video_id}", "zh": f"中-{video_id}"}],
+                "tracks": [],
+            }
+
+        def save_document(self, video_id: str, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+        def llm_complete(self, **kwargs: Any) -> dict[str, Any]:
+            return {"content": "{}"}
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    repo = app.state.repo
+    worker = app.state.worker
+    worker._adapter_factory = lambda: _FakeChunkAdapter()
+    worker._ai_poll_interval_sec = 0.01
+
+    repo.set_setting("ai", {"transcription_engine": "moss-pro", "chunk_mode": "auto"})
+
+    def _fake_extract(source_media: Path, dest_dir: Path, *, start_sec: float, end_sec: float, **kwargs: Any):
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out = dest_dir / "chunk.flac"
+        out.write_bytes(b"fake-flac")
+        return out, end_sec - start_sec
+
+    monkeypatch.setattr(runner_mod, "extract_ai_chunk", _fake_extract)
+    monkeypatch.setattr(
+        runner_mod,
+        "plan_chunk_spans",
+        lambda total, mins, **_kw: plan_chunk_spans(total, mins, use_silence_snap=False),
+    )
+
+    wd = cfg.videos_dir / "youtube_chunk_resume"
+    wd.mkdir(parents=True, exist_ok=True)
+    (wd / "source.mp4").write_bytes(b"fake-mp4")
+    rec, _ = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="chunk_resume",
+        source_url="https://www.youtube.com/watch?v=chunk_resume",
+        vtuber_id=None,
+        title_orig="60 Min Collab",
+        duration_sec=3600,
+        status=VideoStatus.QUEUED_AI,
+    )
+    repo.update_video(rec.id, work_dir=str(wd))
+
+    # First run: chunks 0 & 1 complete and cache to disk; chunk 2 fails on 503
+    worker._run_ai_stage(repo.get_video(rec.id))  # type: ignore[arg-type]
+    assert len(call_media_ids) == 3
+    v_mid = repo.get_video(rec.id)
+    assert v_mid is not None and v_mid.status == VideoStatus.FAILED
+
+    # Second run (resume): chunks 0 & 1 MUST be skipped from cache -> only chunk 2 calls start_task!
+    repo.update_video(rec.id, status=VideoStatus.QUEUED_AI)
+    worker._run_ai_stage(repo.get_video(rec.id))  # type: ignore[arg-type]
+    assert len(call_media_ids) == 4  # only 1 new call for chunk 2!
+    v_ok = repo.get_video(rec.id)
+    assert v_ok is not None and v_ok.status == VideoStatus.COLORING_ASS
+
+    merged_doc = json.loads((wd / "nonoka_document.json").read_text(encoding="utf-8"))
+    assert [s["t0"] for s in merged_doc["subtitles"]] == [10.0, 1210.0, 2410.0]
+    # Stitched full document also written to Nonoka DocumentStore for direct desktop editing
+    assert (nonoka_dir / "documents" / v_ok.nonoka_video_id / "document.json").is_file()
+
+    # `fresh=true` retry clears `ai_chunks` cleanly
+    assert (wd / "ai_chunks").is_dir()
+    assert client.post(f"/api/videos/{rec.id}/retry?fresh=true").status_code == 200
+    assert not (wd / "ai_chunks").exists()
+
+
+
 
 
 
