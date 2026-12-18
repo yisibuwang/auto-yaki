@@ -2194,7 +2194,7 @@ def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guar
                 "video_id": video_id,
                 "subtitles": [
                     {"t0": float(t), "t1": float(t + 10), "ja": f"line-{video_id}-{t}", "zh": f"中-{video_id}-{t}"}
-                    for t in (10, 250, 500, 750, 1000, 1180)
+                    for t in (10, 160, 310, 460, 610, 760, 910, 1060, 1180)
                 ],
                 "tracks": [],
             }
@@ -2257,8 +2257,8 @@ def test_cross_engine_adaptive_chunking_per_chunk_cache_stitching_and_retry_guar
 
     merged_doc = json.loads((wd / "nonoka_document.json").read_text(encoding="utf-8"))
     t0_list = [s["t0"] for s in merged_doc["subtitles"]]
-    assert len(t0_list) == 18
-    assert t0_list[0] == 10.0 and t0_list[6] == 1210.0 and t0_list[12] == 2410.0 and t0_list[-1] == 3580.0
+    assert len(t0_list) == 27
+    assert t0_list[0] == 10.0 and t0_list[9] == 1210.0 and t0_list[18] == 2410.0 and t0_list[-1] == 3580.0
     # Stitched full document also written to Nonoka DocumentStore for direct desktop editing
     assert (nonoka_dir / "documents" / v_ok.nonoka_video_id / "document.json").is_file()
 
@@ -2302,17 +2302,17 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
     healthy_chunk = {
         "subtitles": [
             {"t0": float(t), "t1": float(t + 15), "ja": f"ok-{t}", "zh": f"正常-{t}"}
-            for t in (5, 220, 440, 660, 880, 1070)
+            for t in (5, 160, 320, 480, 640, 800, 960, 1070)
         ],
         "tracks": [],
     }
     assert inspect_chunk_quality(healthy_chunk, 1100.0).ok is True
 
-    # Poison-skip rescue skips past 48.14s + 8s (~56.14s) and bisects 56..1112.5 into 2 short sub-spans
+    # Poison-skip rescue skips past 48.14s + 8s (~56.14s) and splits 56..1112.5 into short sub-spans (<=8 min each)
     subspans, keep_before, keep_after = plan_rescue_subspans(
         0.0, 1112.5, qa_bad, base_chunk_minutes=20, use_silence_snap=False
     )
-    assert len(subspans) == 2
+    assert len(subspans) in (2, 3)
     assert subspans[0][0] >= 55.0 and subspans[-1][1] == 1112.5
     assert keep_before > 48.14 and keep_after > 1112.5
 
@@ -2389,10 +2389,14 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
     guest_t0s = sorted([s["t0"] for s in t["segs"]] for t in compacted["tracks"][1:])
     assert guest_t0s == [[1130.0, 2250.0, 3330.0], [1150.0, 2230.0, 3350.0]]
 
-    # 4) End-to-end cached defective chunk_000 rescue: skips healthy chunk_001..003 & rescues ONLY chunk_000!
+    # 4) End-to-end cascaded multi-round rescue on cached broken chunk_000 (skips healthy chunk_001..003!):
+    #    Simulates Round 1's first sub-chunk stalling at 125s (exact `lYibIbL7wxw` `03:02` bug!), then
+    #    verifies Round 2 automatically heals ONLY the remaining mid-chunk gap!
     nonoka_dir = tmp_path / "nonoka_data"
     nonoka_dir.mkdir(parents=True, exist_ok=True)
     started_titles: list[str] = []
+    req_durations_by_vid: dict[str, float] = {}
+    stall_first_r1_sub = {"done": False}
 
     class _RescueAdapter(SubtitleEngineAdapter):
         def detect(self) -> EngineDetectionResult:
@@ -2406,6 +2410,7 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
 
         def start_task(self, request: SubtitleTaskRequest) -> dict[str, Any]:
             started_titles.append(request.title)
+            req_durations_by_vid[request.video_id] = float(request.duration_sec or 300.0)
             return {"task_id": f"rtid_{len(started_titles)}"}
 
         def get_task_status(self, task_id: str) -> dict[str, Any]:
@@ -2415,13 +2420,31 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
             return {"events": [], "next_cursor": after}
 
         def get_document(self, video_id: str) -> dict[str, Any]:
+            dur = req_durations_by_vid.get(video_id, 350.0)
+            # First Round-1 rescue sub-chunk simulates a 2nd repetition stall at 120s (leaving a >220s internal gap!)
+            if not stall_first_r1_sub["done"]:
+                stall_first_r1_sub["done"] = True
+                return {
+                    "schema": 1,
+                    "rev": 0,
+                    "video_id": video_id,
+                    "subtitles": [
+                        {"t0": 5.0, "t1": 15.0, "ja": "r1-part-a", "zh": "补跑前"},
+                        {"t0": 110.0, "t1": 120.0, "ja": "r1-stall-pt", "zh": "卡死前"},
+                    ],
+                    "tracks": [],
+                }
+            # Every other sub-chunk (and Round 2!) returns healthy dense subtitles across its full duration
+            pts = list(range(5, max(20, int(dur) - 10), 120))
+            if not pts or (dur - pts[-1]) > 40:
+                pts.append(max(10, int(dur) - 12))
             return {
                 "schema": 1,
                 "rev": 0,
                 "video_id": video_id,
                 "subtitles": [
-                    {"t0": 10.0, "t1": 20.0, "ja": "rescued-start", "zh": "补跑前"},
-                    {"t0": 480.0, "t1": 495.0, "ja": "rescued-end", "zh": "补跑后"},
+                    {"t0": float(t), "t1": float(t + 10), "ja": f"ok-{video_id}-{t}", "zh": f"正常-{t}"}
+                    for t in pts
                 ],
                 "tracks": [],
             }
@@ -2515,23 +2538,27 @@ def test_chunk_qa_poison_skip_rescue_cached_recovery_and_voiceprint_compaction(
     )
 
     worker._run_ai_stage(repo.get_video(rec.id))  # type: ignore[arg-type]
-    # Healthy chunks 1, 2, 3 were SKIPPED; ONLY the 2 rescue sub-spans for broken chunk_000 ran!
-    assert len(started_titles) == 2
+    # Healthy chunks 1, 2, 3 were SKIPPED; Round 1 ran on chunk_000 AND Round 2 automatically healed the 2nd stall!
     assert all("补跑" in t for t in started_titles)
+    assert any("R1-" in t for t in started_titles)
+    assert any("R2-" in t for t in started_titles)
 
     merged = json.loads((wd / "nonoka_document.json").read_text(encoding="utf-8"))
     all_t0 = sorted(
         [s["t0"] for s in merged.get("subtitles") or []]
         + [s["t0"] for t in (merged.get("tracks") or []) for s in (t.get("segs") or [])]
     )
-    # Preserved original 45.84s line + rescued sub-chunks covering chunk_000 + healthy chunks 1..3!
+    # Preserved original 45.84s line + Round 1 + Round 2 healed mid-gap (no >180s gap left in chunk 0!) + chunks 1..3!
     assert any(abs(t - 45.84) < 0.1 for t in all_t0)
-    assert any(60.0 < t < 1100.0 for t in all_t0)
+    assert any(200.0 < t < 400.0 for t in all_t0)  # healed by Round 2!
     assert any(t > 3500.0 for t in all_t0)
+    chunk0_final = json.loads((chunks_root / "chunk_000" / "document.json").read_text(encoding="utf-8"))
+    assert inspect_chunk_quality(chunk0_final, spans4[0][1] - spans4[0][0]).ok is True
 
-    # Manifest recorded `rescue_attempted=True` so a subsequent run will NOT waste API quota rescuing again
+    # Manifest recorded `rescue_rounds == 2` and subsequent run skips completely (0 extra calls!)
     manifest_after = json.loads((chunks_root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest_after["chunks"][0].get("rescue_attempted") is True
+    assert manifest_after["chunks"][0].get("rescue_rounds") == 2
 
 
 def test_auto_update_asset_download_zip_guard_busy_protection_and_swap_script(

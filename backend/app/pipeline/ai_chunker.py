@@ -34,6 +34,7 @@ _MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?[0-9.]+)\s*dB")
 _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?[0-9.]+)\s*dB")
 _CHUNK_PREFIX_RE = re.compile(r"^((?:c\d+_)+)")
 _CHUNK_MAIN_RE = re.compile(r"^(?:c\d+_)+main$")
+MAX_RESCUE_ROUNDS = 4
 
 ENGINE_LIMIT_PROFILES: dict[str, dict[str, Any]] = {
     "moss-pro": {
@@ -545,15 +546,31 @@ def _collect_speech_intervals(doc: Mapping[str, Any]) -> list[tuple[float, float
     return intervals
 
 
+def _is_gap_ignored(g0: float, g1: float, ignore_gaps: Sequence[Sequence[float]]) -> bool:
+    span = g1 - g0
+    if span <= 1e-3 or not ignore_gaps:
+        return False
+    for ig in ignore_gaps:
+        if len(ig) < 2:
+            continue
+        ig0, ig1 = float(ig[0]), float(ig[1])
+        ov = max(0.0, min(g1, ig1) - max(g0, ig0))
+        if ov / span >= 0.70:
+            return True
+    return False
+
+
 def inspect_chunk_quality(
     doc: Mapping[str, Any],
     chunk_dur_sec: float,
     *,
     stall_warnings: Sequence[str] = (),
+    ignore_gaps: Sequence[Sequence[float]] = (),
 ) -> ChunkQualityReport:
     """Detect silent truncation / repetition-loop stalls (e.g. `moss-pro-stalled`) in a chunk result.
 
     Works identically on live responses AND previously cached `chunk_XXX/document.json` files.
+    Gaps previously verified as silent or unrecoverable (`ignore_gaps`) are skipped cleanly.
     """
     dur = max(0.0, float(chunk_dur_sec or 0.0))
     intervals = _collect_speech_intervals(doc)
@@ -564,7 +581,7 @@ def inspect_chunk_quality(
         return ChunkQualityReport(ok=True, seg_count=seg_count, had_stall_warning=had_stall)
 
     if seg_count == 0:
-        if had_stall or dur >= 120.0:
+        if (had_stall or dur >= 120.0) and not _is_gap_ignored(0.0, dur, ignore_gaps):
             return ChunkQualityReport(
                 ok=False,
                 reason="分片未产出任何有效字幕",
@@ -597,12 +614,12 @@ def inspect_chunk_quality(
     for idx in range(len(merged) - 1):
         g0 = merged[idx][1]
         g1 = merged[idx + 1][0]
-        if (g1 - g0) > max_int_gap:
+        if (g1 - g0) > max_int_gap and not _is_gap_ignored(g0, g1, ignore_gaps):
             max_int_gap = g1 - g0
             max_int_span = (g0, g1)
 
     # 1) Explicit engine stall/output-cap warning (e.g. `moss-pro-stalled`)
-    if had_stall and tail_gap >= 60.0:
+    if had_stall and tail_gap >= 60.0 and not _is_gap_ignored(last_t1, dur, ignore_gaps):
         return ChunkQualityReport(
             ok=False,
             reason=f"引擎触发输出截断/复读卡死告警，仅覆盖至 {last_t1:.0f}s / {dur:.0f}s（缺失 {tail_gap:.0f}s）",
@@ -616,7 +633,7 @@ def inspect_chunk_quality(
         )
 
     # 2) Severe tail blackout (catches unlogged truncation and previously cached broken chunks)
-    if dur >= 240.0 and tail_gap >= max(180.0, dur * 0.35):
+    if dur >= 240.0 and tail_gap >= 180.0 and not _is_gap_ignored(last_t1, dur, ignore_gaps):
         return ChunkQualityReport(
             ok=False,
             reason=f"分片尾部字幕大段缺失（仅覆盖至 {last_t1:.0f}s / {dur:.0f}s，尾部缺口 {tail_gap:.0f}s）",
@@ -629,8 +646,8 @@ def inspect_chunk_quality(
             had_stall_warning=had_stall,
         )
 
-    # 3) Large internal blackout
-    if dur >= 300.0 and max_int_gap >= max(240.0, dur * 0.35):
+    # 3) Large internal blackout (>=3 min continuous missing subtitles inside chunk)
+    if dur >= 240.0 and max_int_gap >= 180.0:
         return ChunkQualityReport(
             ok=False,
             reason=f"分片中段字幕大段缺失（{max_int_span[0]:.0f}s–{max_int_span[1]:.0f}s 缺口 {max_int_gap:.0f}s）",
@@ -644,7 +661,7 @@ def inspect_chunk_quality(
         )
 
     # 4) Severe head blackout
-    if dur >= 300.0 and head_gap >= max(240.0, dur * 0.40):
+    if dur >= 300.0 and head_gap >= 210.0 and not _is_gap_ignored(0.0, first_t0, ignore_gaps):
         return ChunkQualityReport(
             ok=False,
             reason=f"分片前段字幕大段缺失（0s–{first_t0:.0f}s 缺口 {head_gap:.0f}s）",
@@ -745,8 +762,8 @@ def plan_rescue_subspans(
     if chunk_dur < 30.0 or qa.ok:
         return [], chunk_dur, chunk_dur
 
-    # Strictly shorter ceiling (6-10 min) so repetition/timeout loops cannot recur across long spans
-    rescue_minutes = max(6, min(10, (int(base_chunk_minutes) or 20) // 2))
+    # Strictly shorter ceiling (5-8 min) so repetition/timeout loops cannot recur across long spans
+    rescue_minutes = max(5, min(8, (int(base_chunk_minutes) or 20) // 2))
     poison_skip_sec = 8.0
 
     if qa.gap_type == "tail":
@@ -770,8 +787,19 @@ def plan_rescue_subspans(
         keep_before_rel = -1.0
         keep_after_rel = max(0.0, qa.gap_end - 1.0)
     elif qa.gap_type == "internal":
-        r_start = round(min(chunk_start_sec + qa.gap_end - 15.0, chunk_start_sec + qa.gap_start + 6.0), 3)
-        r_end = round(min(chunk_end_sec, chunk_start_sec + qa.gap_end), 3)
+        nominal_abs = chunk_start_sec + qa.gap_start + 7.0
+        gap_abs_end = min(chunk_end_sec, chunk_start_sec + qa.gap_end)
+        if use_silence_snap and media_path is not None and media_path.is_file():
+            snapped = detect_silence_midpoint(
+                media_path,
+                center_sec=nominal_abs,
+                search_radius_sec=4.0,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if snapped is not None and snapped >= (chunk_start_sec + qa.gap_start + 3.5) and snapped < (gap_abs_end - 20.0):
+                nominal_abs = snapped
+        r_start = round(min(gap_abs_end - 15.0, max(chunk_start_sec, nominal_abs)), 3)
+        r_end = round(gap_abs_end, 3)
         keep_before_rel = qa.gap_start + 1.0
         keep_after_rel = max(0.0, qa.gap_end - 1.0)
     else:  # "empty"

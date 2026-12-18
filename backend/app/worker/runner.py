@@ -29,6 +29,7 @@ from ..config import AppConfig
 from ..db.models import VideoRecord, VideoStatus, VtuberRecord
 from ..db.repository import Repository, utc_now_iso
 from ..pipeline.ai_chunker import (
+    MAX_RESCUE_ROUNDS,
     check_span_has_audio_activity,
     consolidate_chunk_tracks,
     extract_ai_chunk,
@@ -898,22 +899,224 @@ class SerialWorker:
         manifest_path: Path | None = None,
         manifest: dict[str, Any] | None = None,
         manifest_entry: dict[str, Any] | None = None,
+        doc_file: Path | None = None,
         on_task_id: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], str, bool, float, bool]:
-        """Inspect a completed chunk (or single-pass doc) and auto-rescue missing gaps via poison-skip bisection.
+        """Iteratively inspect and heal missing gaps inside a chunk (up to `MAX_RESCUE_ROUNDS` rounds).
+
+        Handles cascaded repetition-loop stalls (e.g. a 2nd stall inside a rescue sub-chunk) without
+        re-running already recovered ranges, while protecting API quota via FFmpeg audio-activity
+        checks and per-gap exhaustion tracking.
 
         Returns `(best_doc, last_task_id, cancelled, last_pct, did_rescue)`.
         """
         chunk_dur = max(0.0, float(chunk_end) - float(chunk_start))
-        qa = inspect_chunk_quality(chunk_doc, chunk_dur, stall_warnings=stall_warnings)
-        if qa.ok:
-            return chunk_doc, "", False, progress_range[1], False
-        if manifest_entry is not None and manifest_entry.get("rescue_attempted"):
-            return chunk_doc, "", False, progress_range[1], False
+        p_lo, p_hi = progress_range
+        cur_doc = chunk_doc
+        cur_warnings = list(stall_warnings)
+        last_tid = ""
+        last_pct = p_lo
+        any_rescued = False
 
-        gap_abs_start = chunk_start + qa.gap_start
-        gap_abs_end = chunk_start + qa.gap_end
-        if not check_span_has_audio_activity(source_mp4, gap_abs_start, gap_abs_end, ffmpeg_bin=ffmpeg_bin):
+        if isinstance(manifest_entry, dict):
+            round_idx = int(
+                manifest_entry.get("rescue_rounds")
+                if manifest_entry.get("rescue_rounds") is not None
+                else (1 if manifest_entry.get("rescue_attempted") else 0)
+            )
+            exhausted_gaps: list[list[float]] = [
+                [float(g[0]), float(g[1])]
+                for g in (manifest_entry.get("exhausted_gaps") or [])
+                if isinstance(g, (list, tuple)) and len(g) >= 2
+            ]
+            rescue_tasks = manifest_entry.setdefault("rescue_tasks", {})
+        else:
+            round_idx = 0
+            exhausted_gaps = []
+            rescue_tasks = {}
+
+        def _persist_rescue_meta() -> None:
+            if isinstance(manifest_entry, dict) and manifest_path is not None and manifest is not None:
+                manifest_entry["rescue_attempted"] = True
+                manifest_entry["rescue_rounds"] = round_idx
+                manifest_entry["exhausted_gaps"] = exhausted_gaps
+                save_chunk_manifest(manifest_path, manifest)
+
+        while round_idx < MAX_RESCUE_ROUNDS:
+            qa = inspect_chunk_quality(
+                cur_doc,
+                chunk_dur,
+                stall_warnings=cur_warnings,
+                ignore_gaps=exhausted_gaps,
+            )
+            if qa.ok:
+                break
+
+            gap_abs_start = chunk_start + qa.gap_start
+            gap_abs_end = chunk_start + qa.gap_end
+            if not check_span_has_audio_activity(source_mp4, gap_abs_start, gap_abs_end, ffmpeg_bin=ffmpeg_bin):
+                self.events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "ai",
+                        "event": {
+                            "type": "log",
+                            "payload": {
+                                "message": f"{chunk_label} 缺口区间（{gap_abs_start / 60:.1f}–{gap_abs_end / 60:.1f} 分）检测为静音，无需补跑。"
+                            },
+                        },
+                    },
+                )
+                exhausted_gaps.append([round(qa.gap_start, 3), round(qa.gap_end, 3)])
+                _persist_rescue_meta()
+                cur_warnings = []
+                continue
+
+            subspans, keep_before_rel, keep_after_rel = plan_rescue_subspans(
+                chunk_start,
+                chunk_end,
+                qa,
+                base_chunk_minutes=base_chunk_minutes,
+                media_path=source_mp4,
+                ffmpeg_bin=ffmpeg_bin,
+                use_silence_snap=True,
+            )
+            if not subspans:
+                exhausted_gaps.append([round(qa.gap_start, 3), round(qa.gap_end, 3)])
+                _persist_rescue_meta()
+                break
+
+            round_num = round_idx + 1
+            span_desc = f"{subspans[0][0] / 60:.1f}–{subspans[-1][1] / 60:.1f} 分钟"
+            self.events.publish(
+                "task.log",
+                {
+                    "video_id": video.id,
+                    "stage": "ai",
+                    "event": {
+                        "type": "warning",
+                        "payload": {
+                            "message": (
+                                f"{chunk_label} 第 {round_num} 轮质检拦截：{qa.reason}。"
+                                f"已保留有效段落并自动跳过卡死毒点，拆分为 {len(subspans)} 个短片补跑 {span_desc}..."
+                            )
+                        },
+                    },
+                },
+            )
+
+            rescued_parts: list[tuple[float, float, dict[str, Any]]] = []
+            n_sub = len(subspans)
+            for r_idx, (rs, re_) in enumerate(subspans):
+                with self._lock:
+                    if video.id in self._cancel_requested:
+                        return cur_doc, last_tid, True, last_pct, any_rescued
+
+                sub_label = f"{chunk_label}·补跑 R{round_num}-{r_idx + 1}/{n_sub}"
+                sp_lo = round(p_lo + (p_hi - p_lo) * (r_idx / n_sub), 1)
+                sp_hi = round(p_lo + (p_hi - p_lo) * ((r_idx + 1) / n_sub), 1)
+                sub_key = f"r{round_idx}_{r_idx}"
+                sub_cache_path = chunk_dir / f"rescue_r{round_idx}_{r_idx:02d}.json"
+                if sub_cache_path.is_file():
+                    try:
+                        cached_sub = json.loads(sub_cache_path.read_text(encoding="utf-8"))
+                        if inspect_chunk_quality(cached_sub, re_ - rs).seg_count > 0:
+                            rescued_parts.append((rs, re_, cached_sub))
+                            last_pct = sp_hi
+                            continue
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+                sub_dir = chunk_dir / f"rescue_r{round_idx}_{r_idx:02d}"
+                self._set_active(video.id, "ai:slicing", sp_lo, f"正在切分 {sub_label}...")
+                sub_media, sub_dur = extract_ai_chunk(
+                    source_mp4,
+                    sub_dir,
+                    start_sec=rs,
+                    end_sec=re_,
+                    correction_media=base_task_req.correction_media,
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffprobe_bin=ffprobe_exec,
+                )
+                sub_fp = ""
+                try:
+                    sub_fp = compute_nonoka_fingerprint(sub_media)
+                except OSError:
+                    sub_fp = ""
+                sub_media_id = make_chunk_media_id(
+                    base_task_req.video_id,
+                    1000 + round_idx * 100 + r_idx,
+                    f"{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
+                )
+                sub_req = base_task_req.model_copy(
+                    update={
+                        "media_path": sub_media,
+                        "video_id": sub_media_id,
+                        "title": f"{video.title_orig or video.video_id} [{sub_label}]",
+                        "duration_sec": sub_dur,
+                        "fingerprint": sub_fp,
+                    }
+                )
+
+                def _persist_sub_tid(new_tid: str, _sk: str = sub_key) -> None:
+                    nonlocal last_tid
+                    last_tid = new_tid
+                    rescue_tasks[_sk] = new_tid
+                    if manifest_path is not None and manifest is not None:
+                        save_chunk_manifest(manifest_path, manifest)
+                    if on_task_id is not None:
+                        on_task_id(new_tid)
+
+                sub_doc, sub_tid, sub_cancelled, last_pct, _sub_warns = self._execute_ai_unit(
+                    adapter=adapter,
+                    video_id=video.id,
+                    run_id=run_id,
+                    engine_backend=engine_backend,
+                    task_req=sub_req,
+                    prev_task_id=str(rescue_tasks.get(sub_key) or ""),
+                    allow_list_lookup=False,
+                    on_task_id=_persist_sub_tid,
+                    progress_range=(sp_lo, sp_hi),
+                    chunk_label=sub_label,
+                )
+                if sub_tid:
+                    last_tid = sub_tid
+                if sub_cancelled:
+                    return cur_doc, last_tid, True, last_pct, any_rescued
+                if sub_doc is not None:
+                    sub_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    sub_cache_path.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                    rescued_parts.append((rs, re_, sub_doc))
+                try:
+                    sub_media.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            merged_doc = merge_rescued_chunk_document(
+                cur_doc,
+                rescued_parts,
+                chunk_start_sec=chunk_start,
+                chunk_end_sec=chunk_end,
+                keep_before_rel=keep_before_rel,
+                keep_after_rel=keep_after_rel,
+                video_id=base_task_req.video_id,
+                title=video.title_orig or video.video_id,
+            )
+            new_qa = inspect_chunk_quality(merged_doc, chunk_dur, ignore_gaps=exhausted_gaps)
+            round_idx += 1
+            if new_qa.seg_count > qa.seg_count:
+                cur_doc = merged_doc
+                any_rescued = True
+                if doc_file is not None:
+                    doc_file.parent.mkdir(parents=True, exist_ok=True)
+                    doc_file.write_text(json.dumps(cur_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                # 0 new lines recovered in this gap (e.g. pure BGM/instrumental) -> never loop on it again
+                exhausted_gaps.append([round(qa.gap_start, 3), round(qa.gap_end, 3)])
+
+            _persist_rescue_meta()
+            cur_warnings = []
             self.events.publish(
                 "task.log",
                 {
@@ -922,175 +1125,16 @@ class SerialWorker:
                     "event": {
                         "type": "log",
                         "payload": {
-                            "message": f"{chunk_label} 缺口区间（{gap_abs_start / 60:.1f}–{gap_abs_end / 60:.1f} 分）检测为静音，无需补跑。"
+                            "message": (
+                                f"{chunk_label} 第 {round_num} 轮补跑完成：字幕条数 {qa.seg_count} → {new_qa.seg_count}，"
+                                f"覆盖至 {new_qa.last_t1 / 60:.1f} / {chunk_dur / 60:.1f} 分钟。"
+                            )
                         },
                     },
                 },
             )
-            if manifest_entry is not None and manifest_path is not None and manifest is not None:
-                manifest_entry["rescue_attempted"] = True
-                save_chunk_manifest(manifest_path, manifest)
-            return chunk_doc, "", False, progress_range[1], False
 
-        subspans, keep_before_rel, keep_after_rel = plan_rescue_subspans(
-            chunk_start,
-            chunk_end,
-            qa,
-            base_chunk_minutes=base_chunk_minutes,
-            media_path=source_mp4,
-            ffmpeg_bin=ffmpeg_bin,
-            use_silence_snap=True,
-        )
-        if not subspans:
-            return chunk_doc, "", False, progress_range[1], False
-
-        span_desc = f"{subspans[0][0] / 60:.1f}–{subspans[-1][1] / 60:.1f} 分钟"
-        self.events.publish(
-            "task.log",
-            {
-                "video_id": video.id,
-                "stage": "ai",
-                "event": {
-                    "type": "warning",
-                    "payload": {
-                        "message": (
-                            f"{chunk_label} 质检拦截：{qa.reason}。"
-                            f"已保留有效前段并自动跳过卡死毒点，拆分为 {len(subspans)} 个短片补跑 {span_desc}..."
-                        )
-                    },
-                },
-            },
-        )
-
-        p_lo, p_hi = progress_range
-        rescued_parts: list[tuple[float, float, dict[str, Any]]] = []
-        last_tid = ""
-        last_pct = p_lo
-        n_sub = len(subspans)
-        rescue_tasks = (
-            manifest_entry.setdefault("rescue_tasks", {})
-            if isinstance(manifest_entry, dict)
-            else {}
-        )
-
-        for r_idx, (rs, re_) in enumerate(subspans):
-            with self._lock:
-                if video.id in self._cancel_requested:
-                    return chunk_doc, last_tid, True, last_pct, False
-
-            sub_label = f"{chunk_label}·补跑 {r_idx + 1}/{n_sub}"
-            sp_lo = round(p_lo + (p_hi - p_lo) * (r_idx / n_sub), 1)
-            sp_hi = round(p_lo + (p_hi - p_lo) * ((r_idx + 1) / n_sub), 1)
-            sub_key = f"r{r_idx}"
-            sub_cache_path = chunk_dir / f"rescue_{r_idx:02d}.json"
-            if sub_cache_path.is_file():
-                try:
-                    cached_sub = json.loads(sub_cache_path.read_text(encoding="utf-8"))
-                    if inspect_chunk_quality(cached_sub, re_ - rs).seg_count > 0:
-                        rescued_parts.append((rs, re_, cached_sub))
-                        last_pct = sp_hi
-                        continue
-                except (OSError, json.JSONDecodeError):
-                    pass
-
-            sub_dir = chunk_dir / f"rescue_{r_idx:02d}"
-            self._set_active(video.id, "ai:slicing", sp_lo, f"正在切分 {sub_label}...")
-            sub_media, sub_dur = extract_ai_chunk(
-                source_mp4,
-                sub_dir,
-                start_sec=rs,
-                end_sec=re_,
-                correction_media=base_task_req.correction_media,
-                ffmpeg_bin=ffmpeg_bin,
-                ffprobe_bin=ffprobe_exec,
-            )
-            sub_fp = ""
-            try:
-                sub_fp = compute_nonoka_fingerprint(sub_media)
-            except OSError:
-                sub_fp = ""
-            sub_media_id = make_chunk_media_id(
-                base_task_req.video_id,
-                1000 + r_idx,
-                f"{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
-            )
-            sub_req = base_task_req.model_copy(
-                update={
-                    "media_path": sub_media,
-                    "video_id": sub_media_id,
-                    "title": f"{video.title_orig or video.video_id} [{sub_label}]",
-                    "duration_sec": sub_dur,
-                    "fingerprint": sub_fp,
-                }
-            )
-
-            def _persist_sub_tid(new_tid: str, _sk: str = sub_key) -> None:
-                nonlocal last_tid
-                last_tid = new_tid
-                rescue_tasks[_sk] = new_tid
-                if manifest_path is not None and manifest is not None:
-                    save_chunk_manifest(manifest_path, manifest)
-                if on_task_id is not None:
-                    on_task_id(new_tid)
-
-            sub_doc, sub_tid, sub_cancelled, last_pct, _sub_warns = self._execute_ai_unit(
-                adapter=adapter,
-                video_id=video.id,
-                run_id=run_id,
-                engine_backend=engine_backend,
-                task_req=sub_req,
-                prev_task_id=str(rescue_tasks.get(sub_key) or ""),
-                allow_list_lookup=False,
-                on_task_id=_persist_sub_tid,
-                progress_range=(sp_lo, sp_hi),
-                chunk_label=sub_label,
-            )
-            if sub_tid:
-                last_tid = sub_tid
-            if sub_cancelled:
-                return chunk_doc, last_tid, True, last_pct, False
-            if sub_doc is not None:
-                sub_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                sub_cache_path.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-                rescued_parts.append((rs, re_, sub_doc))
-            try:
-                sub_media.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        merged_doc = merge_rescued_chunk_document(
-            chunk_doc,
-            rescued_parts,
-            chunk_start_sec=chunk_start,
-            chunk_end_sec=chunk_end,
-            keep_before_rel=keep_before_rel,
-            keep_after_rel=keep_after_rel,
-            video_id=base_task_req.video_id,
-            title=video.title_orig or video.video_id,
-        )
-        new_qa = inspect_chunk_quality(merged_doc, chunk_dur)
-        best_doc = merged_doc if new_qa.seg_count > qa.seg_count else chunk_doc
-        if manifest_entry is not None and manifest_path is not None and manifest is not None:
-            manifest_entry["rescue_attempted"] = True
-            save_chunk_manifest(manifest_path, manifest)
-
-        self.events.publish(
-            "task.log",
-            {
-                "video_id": video.id,
-                "stage": "ai",
-                "event": {
-                    "type": "log",
-                    "payload": {
-                        "message": (
-                            f"{chunk_label} 自动补跑完成：字幕条数 {qa.seg_count} → {new_qa.seg_count}，"
-                            f"覆盖至 {new_qa.last_t1 / 60:.1f} / {chunk_dur / 60:.1f} 分钟。"
-                        )
-                    },
-                },
-            },
-        )
-        return best_doc, last_tid, False, p_hi, (best_doc is merged_doc)
+        return cur_doc, last_tid, False, p_hi, any_rescued
 
     def _run_ai_stage(self, video: VideoRecord) -> bool:
         adapter = self._get_adapter()
@@ -1341,8 +1385,22 @@ class SerialWorker:
                     if entry.get("status") == "completed" and doc_file.is_file():
                         try:
                             cached_chunk_doc = json.loads(doc_file.read_text(encoding="utf-8"))
-                            cached_qa = inspect_chunk_quality(cached_chunk_doc, c_end - c_start)
-                            if not cached_qa.ok and not entry.get("rescue_attempted"):
+                            existing_rounds = int(
+                                entry.get("rescue_rounds")
+                                if entry.get("rescue_rounds") is not None
+                                else (1 if entry.get("rescue_attempted") else 0)
+                            )
+                            existing_ignored = [
+                                [float(g[0]), float(g[1])]
+                                for g in (entry.get("exhausted_gaps") or [])
+                                if isinstance(g, (list, tuple)) and len(g) >= 2
+                            ]
+                            cached_qa = inspect_chunk_quality(
+                                cached_chunk_doc,
+                                c_end - c_start,
+                                ignore_gaps=existing_ignored,
+                            )
+                            if not cached_qa.ok and existing_rounds < MAX_RESCUE_ROUNDS:
                                 repaired_doc, r_tid, r_cancelled, last_pct, did_rescue = self._rescue_chunk_if_needed(
                                     adapter=adapter,
                                     video=video,
@@ -1363,6 +1421,7 @@ class SerialWorker:
                                     manifest_path=manifest_path,
                                     manifest=manifest,
                                     manifest_entry=entry,
+                                    doc_file=doc_file,
                                 )
                                 if r_tid:
                                     task_id = r_tid
@@ -1479,6 +1538,7 @@ class SerialWorker:
                         manifest_path=manifest_path,
                         manifest=manifest,
                         manifest_entry=entry,
+                        doc_file=doc_file,
                     )
                     if r_tid:
                         task_id = r_tid
