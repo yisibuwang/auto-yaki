@@ -153,7 +153,7 @@ def find_nonoka_wespeaker_runtime(detection: EngineDetectionResult) -> tuple[Pat
 
 
 _EXTRACT_HELPER_CODE = r"""
-import json, sys, wave
+import json, math, sys, wave
 from pathlib import Path
 
 model_path = Path(sys.argv[1])
@@ -163,7 +163,13 @@ sys.path.insert(0, str(engines_dir / "finesub-transcribe" / "src"))
 
 import numpy as np
 import torch
-from finesub.speech.diarization.diarizen_embed import embed
+from finesub.speech.diarization.diarizen_features import compute_fbank
+from finesub.speech.diarization.diarizen_runtime import jit_fusion_disabled, loaded_model, tf32_disabled
+
+WIN_SAMPLES = 16 * 16000
+HOP_SAMPLES = 8 * 16000
+MIN_SAMPLES = 8000
+MIN_TAIL_SAMPLES = 4 * 16000
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 # Match CUDA/CPU TorchScript checkpoint when Nonoka provides both siblings (`wespeaker-cuda.ts` & `wespeaker-cpu.ts`)
@@ -176,19 +182,51 @@ if model_path.suffix.lower() == ".ts":
         if alt.is_file():
             model_path = alt
 
+
+def _embed_samples(model, samples, dev):
+    if len(samples) < MIN_SAMPLES:
+        return None
+    windows = []
+    if len(samples) <= WIN_SAMPLES:
+        windows.append(samples)
+    else:
+        for st in range(0, len(samples), HOP_SAMPLES):
+            piece = samples[st : st + WIN_SAMPLES]
+            if st > 0 and len(piece) < MIN_TAIL_SAMPLES:
+                continue
+            windows.append(piece)
+            if st + WIN_SAMPLES >= len(samples):
+                break
+    vecs = []
+    for piece in windows:
+        if len(piece) < MIN_SAMPLES:
+            continue
+        t = torch.from_numpy(piece).unsqueeze(0).unsqueeze(0).to(dev)
+        fbank = compute_fbank(t)
+        weights = torch.ones((1, fbank.shape[1]), dtype=torch.float32, device=dev)
+        v = model(fbank, weights).cpu().numpy()[0]
+        if not np.isnan(v).any():
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-12:
+                vecs.append((v / nrm).tolist())
+    if not vecs:
+        return None
+    dim = len(vecs[0])
+    mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+    nrm = math.sqrt(sum(x * x for x in mean))
+    return [x / nrm for x in mean] if nrm > 1e-12 else mean
+
+
 with wave.open(str(wav_path), "rb") as wf:
     nframes = wf.getnframes()
     raw = wf.readframes(nframes)
     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
-waveform = torch.from_numpy(samples).unsqueeze(0)
-# Single active speaker mask across whole clip
-seg = np.ones((1, max(10, int(len(samples) / 256)), 1), dtype=np.float32)
-vecs = embed(model_path, waveform, seg, device=device, exclude_overlap=False, only_active=False)
-vec = vecs[0, 0]
-if np.isnan(vec).any():
-    raise RuntimeError("NaN embedding produced for sample")
-print(json.dumps(vec.tolist()))
+with (loaded_model(model_path, device) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
+    vec = _embed_samples(model, samples, device)
+if vec is None:
+    raise RuntimeError("No valid embedding produced for sample (too short or NaN)")
+print(json.dumps(vec))
 """
 
 
@@ -278,7 +316,13 @@ sys.path.insert(0, str(engines_dir / "finesub-transcribe" / "src"))
 
 import numpy as np
 import torch
-from finesub.speech.diarization.diarizen_embed import embed
+from finesub.speech.diarization.diarizen_features import compute_fbank
+from finesub.speech.diarization.diarizen_runtime import jit_fusion_disabled, loaded_model, tf32_disabled
+
+WIN_SAMPLES = 16 * 16000
+HOP_SAMPLES = 8 * 16000
+MIN_SAMPLES = 8000
+MIN_TAIL_SAMPLES = 4 * 16000
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 if model_path.suffix.lower() == ".ts":
@@ -290,31 +334,61 @@ if model_path.suffix.lower() == ".ts":
         if alt.is_file():
             model_path = alt
 
+
+def _embed_samples(model, samples, dev):
+    if len(samples) < MIN_SAMPLES:
+        return None
+    windows = []
+    if len(samples) <= WIN_SAMPLES:
+        windows.append(samples)
+    else:
+        for st in range(0, len(samples), HOP_SAMPLES):
+            piece = samples[st : st + WIN_SAMPLES]
+            if st > 0 and len(piece) < MIN_TAIL_SAMPLES:
+                continue
+            windows.append(piece)
+            if st + WIN_SAMPLES >= len(samples):
+                break
+    vecs = []
+    for piece in windows:
+        if len(piece) < MIN_SAMPLES:
+            continue
+        t = torch.from_numpy(piece).unsqueeze(0).unsqueeze(0).to(dev)
+        fbank = compute_fbank(t)
+        weights = torch.ones((1, fbank.shape[1]), dtype=torch.float32, device=dev)
+        v = model(fbank, weights).cpu().numpy()[0]
+        if not np.isnan(v).any():
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-12:
+                vecs.append((v / nrm).tolist())
+    if not vecs:
+        return None
+    dim = len(vecs[0])
+    mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+    nrm = math.sqrt(sum(x * x for x in mean))
+    return [x / nrm for x in mean] if nrm > 1e-12 else mean
+
+
 groups = json.loads(manifest_path.read_text(encoding="utf-8"))
 out = {}
-for tid, wav_list in groups.items():
-    vecs = []
-    for wp in wav_list:
-        try:
-            with wave.open(str(wp), "rb") as wf:
-                raw = wf.readframes(wf.getnframes())
-                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            if len(samples) < 8000:
+with (loaded_model(model_path, device) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
+    for tid, wav_list in groups.items():
+        vecs = []
+        for wp in wav_list:
+            try:
+                with wave.open(str(wp), "rb") as wf:
+                    raw = wf.readframes(wf.getnframes())
+                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                v = _embed_samples(model, samples, device)
+                if v is not None:
+                    vecs.append(v)
+            except Exception:
                 continue
-            waveform = torch.from_numpy(samples).unsqueeze(0)
-            seg = np.ones((1, max(10, int(len(samples) / 256)), 1), dtype=np.float32)
-            v = embed(model_path, waveform, seg, device=device, exclude_overlap=False, only_active=False)[0, 0]
-            if not np.isnan(v).any():
-                norm = float(np.linalg.norm(v))
-                if norm > 1e-12:
-                    vecs.append((v / norm).tolist())
-        except Exception:
-            continue
-    if vecs:
-        dim = len(vecs[0])
-        mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
-        nrm = math.sqrt(sum(x * x for x in mean))
-        out[tid] = [x / nrm for x in mean] if nrm > 1e-12 else mean
+        if vecs:
+            dim = len(vecs[0])
+            mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+            nrm = math.sqrt(sum(x * x for x in mean))
+            out[tid] = [x / nrm for x in mean] if nrm > 1e-12 else mean
 
 print(json.dumps(out))
 """
@@ -633,7 +707,7 @@ def resolve_collab_track_identities(
                     other_ivs.extend(olist)
             other_ivs.sort(key=lambda iv: iv[0])
 
-            clips = pick_representative_segments_for_track(segs, other_intervals=other_ivs, max_clips=4)
+            clips = pick_representative_segments_for_track(segs, other_intervals=other_ivs, max_clips=6)
             if not clips:
                 continue
             track_samples[tid] = [

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { SubtitleLaneStyle, SubtitlePreset, SubtitleStyleConfig } from "../api/types";
+import { useDialog } from "./ConfirmDialog";
 import { Icon } from "./Icon";
 
 export const DEFAULT_ZH_LANE: SubtitleLaneStyle = {
@@ -197,6 +198,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
   const [activeLane, setActiveLane] = useState<"zh" | "ja">("zh");
   const [fonts, setFonts] = useState<string[]>([]);
   const [presets, setPresets] = useState<SubtitlePreset[]>([]);
+  const dialog = useDialog();
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     value.active_preset_id ? String(value.active_preset_id) : ""
   );
@@ -293,7 +295,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
   };
 
   const handleSaveAsNewPreset = async () => {
-    const name = window.prompt("请输入新字幕样式模板名称：", "我的专属字幕样式");
+    const name = await dialog.prompt({
+      title: "另存为字幕样式模板",
+      message: "请输入新字幕样式模板名称：",
+      defaultValue: "我的专属字幕样式",
+      placeholder: "例如：杂谈双语描边",
+      confirmLabel: "保存模板",
+      icon: "subtitles",
+    });
     if (!name || !name.trim()) return;
     setSavingPreset(true);
     try {
@@ -329,7 +338,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
       onToast("至少需保留一套默认字幕样式模板");
       return;
     }
-    if (!window.confirm(`确定删除字幕样式模板「${found?.name || id}」吗？`)) return;
+    const ok = await dialog.confirm({
+      title: "删除字幕样式模板",
+      message: `确定删除字幕样式模板「${found?.name || id}」吗？`,
+      confirmLabel: "删除模板",
+      tone: "danger",
+      icon: "delete",
+    });
+    if (!ok) return;
     await api.deleteSubtitlePreset(id);
     setSelectedPresetId("");
     const remaining = await loadPresets(null);

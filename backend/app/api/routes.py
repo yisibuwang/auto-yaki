@@ -20,14 +20,17 @@ from PIL import Image
 from pydantic import BaseModel
 
 from ..adapters.finesub_adapter import FinesubDetector
-from ..adapters.nonoka_detector import NonokaDetector
+from ..adapters.nonoka_detector import NonokaDetector, is_nonoka_desktop_running
 from ..adapters.nonoka_library import (
     find_nonoka_desktop_exe,
     generate_nonoka_media_id,
     is_valid_nonoka_media_id,
     launch_nonoka_desktop,
+    open_path_in_explorer,
     probe_media_info,
     register_in_nonoka_library,
+    terminate_nonoka_desktop,
+    write_nonoka_document,
 )
 from ..adapters.nonoka_sidecar import NonokaSessionManager, NonokaSidecarError
 from ..config import AppConfig
@@ -58,6 +61,11 @@ from ..pipeline.monitor import (
     parse_youtube_video_id,
     probe_single_video_url,
     resolve_youtube_channel,
+)
+from ..pipeline.nonoka_sync import (
+    inspect_nonoka_sync_status,
+    read_nonoka_disk_document,
+    write_recolor_request,
 )
 from ..pipeline.notifier import NotificationConfig, Notifier
 from ..pipeline.renderer import estimate_output_size
@@ -201,6 +209,10 @@ class EnqueueVideoUrlPayload(BaseModel):
     force_requeue: bool = False
 
 
+class OpenNonokaPayload(BaseModel):
+    restart_if_running: bool = False
+
+
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
     if not path.is_file():
         return {"configured": False, "line_count": 0, "path": str(path), "updated_at": "", "mid": 0}
@@ -251,6 +263,7 @@ def create_router(
             data_dir_override=nonoka_cfg.get("data_dir") or None,
             source_dir_override=nonoka_cfg.get("source_dir") or None,
             python_override=nonoka_cfg.get("python_path") or None,
+            desktop_exe_override=nonoka_cfg.get("desktop_exe") or None,
         )
 
     def _video_work_dir(video: Any) -> Path:
@@ -299,6 +312,9 @@ def create_router(
 
         cleanup_raw = repo.get_setting("cleanup_policy")
         cleanup_policy = CleanupPolicy(**cleanup_raw) if isinstance(cleanup_raw, dict) else CleanupPolicy()
+        onboarding_raw = repo.get_setting("onboarding", {}) or {}
+        dep_check_dismissed = bool(onboarding_raw.get("dep_check_dismissed", False)) if isinstance(onboarding_raw, dict) else False
+        desktop_running = is_nonoka_desktop_running(str(desktop_exe or "")) or bool(nonoka_det.desktop_running)
 
         return {
             "app_version": APP_VERSION,
@@ -308,6 +324,8 @@ def create_router(
             "nonoka_detection": nonoka_det.model_dump(),
             "finesub_detection": finesub_det.model_dump(),
             "nonoka_desktop_exe": str(desktop_exe) if desktop_exe else "",
+            "nonoka_desktop_running": desktop_running,
+            "onboarding": {"dep_check_dismissed": dep_check_dismissed},
             "can_run_ai": active_det.can_run_ai,
             "worker": worker.snapshot(),
             "tools": {
@@ -754,8 +772,11 @@ def create_router(
         return {"deleted": True}
 
     @router.post("/api/videos/{video_row_id}/open-in-nonoka")
-    def open_video_in_nonoka(video_row_id: int) -> dict[str, Any]:
-        """Ensure the video is synced into Nonoka's Home Library and launch Nonoka Sub X desktop."""
+    def open_video_in_nonoka(
+        video_row_id: int,
+        payload: OpenNonokaPayload | None = None,
+    ) -> dict[str, Any]:
+        """Ensure the video is synced into Nonoka's Home Library and launch (optionally restart) Nonoka Sub X."""
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
@@ -771,7 +792,32 @@ def create_router(
         if not source_mp4.is_file():
             raise HTTPException(status_code=404, detail="原视频文件不存在（可能已被清理）")
 
+        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
+        exe_path = find_nonoka_desktop_exe(str(nonoka_cfg.get("desktop_exe") or ""), det.data_dir)
+        exe_str = str(exe_path) if exe_path else str(nonoka_cfg.get("desktop_exe") or "")
+        was_running = is_nonoka_desktop_running(exe_str)
+        want_restart = bool(payload and payload.restart_if_running)
+        restarted = False
+
+        if was_running and want_restart:
+            terminate_nonoka_desktop(exe_str, timeout_sec=5.0)
+            restarted = True
+
         media_id = video.nonoka_video_id if is_valid_nonoka_media_id(video.nonoka_video_id) else generate_nonoka_media_id()
+        # Ensure Nonoka has the document on disk before launching
+        cached_doc_path = work_dir / "nonoka_document.json"
+        if cached_doc_path.is_file() and read_nonoka_disk_document(det.data_dir, media_id) is None:
+            try:
+                cached_doc = json.loads(cached_doc_path.read_text(encoding="utf-8"))
+                if isinstance(cached_doc, dict):
+                    write_nonoka_document(
+                        nonoka_data_dir=Path(det.data_dir),
+                        media_id=media_id,
+                        document=cached_doc,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
         thumb_src = work_dir / "source.jpg"
         render_cfg = repo.get_setting("render", {}) or {}
         ffmpeg_bin = resolve_tool_executable("ffmpeg", config.tools_dir, str(render_cfg.get("ffmpeg_bin") or ""))
@@ -789,24 +835,80 @@ def create_router(
         if entry["id"] != video.nonoka_video_id:
             repo.update_video(video.id, nonoka_video_id=entry["id"])
 
-        nonoka_cfg = repo.get_setting("nonoka", {}) or {}
-        exe_path = find_nonoka_desktop_exe(str(nonoka_cfg.get("desktop_exe") or ""), det.data_dir)
         launched = False
         if exe_path is not None:
             launch_nonoka_desktop(exe_path)
             launched = True
 
+        if restarted and launched:
+            msg = "已安全重启 Nonoka Sub X 并刷新首页媒体库"
+        elif was_running and not want_restart and launched:
+            msg = "已写入媒体库并唤起 Nonoka Sub X（如首页未显示新视频，可选择重启刷新或直接打开原片）"
+        elif launched:
+            msg = "已同步至 Nonoka 首页媒体库并拉起 Nonoka Sub X"
+        else:
+            msg = "已写入 Nonoka 首页媒体库；未自动定位到 Nonoka 桌面程序，请在「环境配置」填写 Nonoka Sub X.exe 路径后即可一键拉起。"
+
         return {
             "registered": True,
             "nonoka_media_id": entry["id"],
             "launched": launched,
+            "was_running": was_running,
+            "restarted": restarted,
             "desktop_exe": str(exe_path) if exe_path else "",
-            "message": (
-                "已同步至 Nonoka 首页媒体库并拉起 Nonoka Sub X"
-                if launched
-                else "已写入 Nonoka 首页媒体库；未自动定位到 Nonoka 桌面程序，请在「环境设置」填写 Nonoka Sub X.exe 路径后即可一键拉起。"
-            ),
+            "message": msg,
         }
+
+    @router.post("/api/videos/{video_row_id}/open-folder")
+    def open_video_folder(video_row_id: int) -> dict[str, Any]:
+        """Open the video's local workspace folder safely (restricted strictly to config.videos_dir)."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        work_dir = _video_work_dir(video)
+        resolved_root = config.videos_dir.resolve()
+        resolved_work = work_dir.resolve()
+        if resolved_work != resolved_root and resolved_root not in resolved_work.parents:
+            raise HTTPException(status_code=403, detail="禁止访问工作目录以外的路径")
+        if not resolved_work.is_dir():
+            raise HTTPException(status_code=404, detail="本地视频目录不存在（可能已被清理）")
+        target: Path = resolved_work
+        for candidate in ("output.mp4", "source.mp4"):
+            cand_p = resolved_work / candidate
+            if cand_p.is_file():
+                target = cand_p
+                break
+        if target == resolved_work:
+            for p in resolved_work.glob("source.*"):
+                if p.suffix.lower() in _VIDEO_EXTENSIONS:
+                    target = p
+                    break
+        try:
+            open_path_in_explorer(target)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"打开文件夹失败：{exc}") from exc
+        return {"opened": True, "path": str(target)}
+
+    @router.get("/api/videos/{video_row_id}/nonoka-sync-status")
+    def get_video_nonoka_sync_status(video_row_id: int) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        det = _build_detector().detect()
+        engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+        if engine_backend != "nonoka" or not det.data_dir or not video.nonoka_video_id:
+            return inspect_nonoka_sync_status(
+                nonoka_data_dir=None,
+                media_id="",
+                work_dir=_video_work_dir(video),
+                source_duration_sec=float(video.duration_sec or 0.0),
+            )
+        return inspect_nonoka_sync_status(
+            nonoka_data_dir=det.data_dir,
+            media_id=video.nonoka_video_id,
+            work_dir=_video_work_dir(video),
+            source_duration_sec=float(video.duration_sec or 0.0),
+        )
 
     # ------------------------------------------------------------------
     # VTubers CRUD & Channel Avatars
@@ -1034,11 +1136,20 @@ def create_router(
             name: (work_dir / name).is_file()
             for name in ("cover_marked.jpg", "source.jpg", "output.mp4", "final.ass", "final.srt")
         }
+        engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+        det = _build_detector().detect() if (engine_backend == "nonoka" and video.nonoka_video_id) else None
+        nonoka_sync = inspect_nonoka_sync_status(
+            nonoka_data_dir=det.data_dir if (det and det.data_dir) else None,
+            media_id=video.nonoka_video_id or "",
+            work_dir=work_dir,
+            source_duration_sec=float(video.duration_sec or 0.0),
+        )
         return {
             "video": video.model_dump(),
             "vtuber": vtuber.model_dump() if vtuber else None,
             "samples": samples,
             "files": files,
+            "nonoka_sync": nonoka_sync,
         }
 
     @router.get("/api/videos/{video_row_id}/media/{filename}")
@@ -1091,8 +1202,15 @@ def create_router(
         return updated.model_dump()
 
     @router.post("/api/videos/{video_row_id}/recolor")
-    def recolor_video(video_row_id: int) -> dict[str, Any]:
+    def recolor_video(
+        video_row_id: int,
+        mode: str = Query("auto", pattern="^(auto|sync_nonoka|force_recolor)$"),
+    ) -> dict[str, Any]:
         """Re-apply colors/Nonoka edits and re-render MP4 without re-running ASR."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        write_recolor_request(_video_work_dir(video), mode)
         updated = repo.update_video(
             video_row_id,
             status=VideoStatus.COLORING_ASS,
@@ -1149,6 +1267,18 @@ def create_router(
             if video.duration_sec and video.duration_sec > 0:
                 duration_sec = float(video.duration_sec)
             work_dir = _video_work_dir(video)
+            engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+            if engine_backend == "nonoka" and video.nonoka_video_id:
+                det = _build_detector().detect()
+                if det.data_dir:
+                    sync = inspect_nonoka_sync_status(
+                        nonoka_data_dir=det.data_dir,
+                        media_id=video.nonoka_video_id,
+                        work_dir=work_dir,
+                        source_duration_sec=duration_sec,
+                    )
+                    if sync.get("effective_duration_sec", 0) > 0:
+                        duration_sec = float(sync["effective_duration_sec"])
             src = work_dir / "source.mp4"
             if src.is_file():
                 try:

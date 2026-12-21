@@ -52,7 +52,21 @@ from ..pipeline.ass_colorizer import (
 )
 from ..pipeline.downloader import DownloadCancelledError, DownloadConfig, YouTubeDownloader
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
-from ..pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer
+from ..pipeline.nonoka_sync import (
+    compute_document_hash,
+    compute_pieces_hash,
+    consume_recolor_request,
+    load_render_plan,
+    load_render_sync_state,
+    pieces_duration,
+    pieces_to_dicts,
+    read_nonoka_disk_document,
+    read_nonoka_video_edit_pieces,
+    remap_document_for_pieces,
+    save_render_plan,
+    save_render_sync_state,
+)
+from ..pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer, probe_has_audio
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.upload_orchestrator import (
     UploadPreconditionError,
@@ -378,6 +392,7 @@ class SerialWorker:
             data_dir_override=nonoka_cfg.get("data_dir") or None,
             source_dir_override=nonoka_cfg.get("source_dir") or None,
             python_override=nonoka_cfg.get("python_path") or None,
+            desktop_exe_override=nonoka_cfg.get("desktop_exe") or None,
         )
 
     def _engine_backend(self) -> str:
@@ -1648,19 +1663,77 @@ class SerialWorker:
         adapter = self._get_adapter()
         session_started = False
         try:
-            doc: dict[str, Any] | None = None
-            # Prefer fresh document from Nonoka (in case user refined subtitles in Nonoka GUI!)
-            if video.nonoka_video_id and adapter.detect().can_run_ai:
+            recolor_mode = consume_recolor_request(work_dir)
+            det = adapter.detect()
+            sync_state = load_render_sync_state(work_dir) or {}
+            prev_auto_hash = str(sync_state.get("auto_written_doc_hash") or "")
+            prev_rendered_hash = str(sync_state.get("doc_hash") or "")
+            cached_doc_path = work_dir / "nonoka_document.json"
+
+            # Read live Nonoka document (prefer RPC if running safely, else direct read-only disk file)
+            live_nonoka_doc: dict[str, Any] | None = None
+            if video.nonoka_video_id and det.can_run_ai:
                 try:
                     adapter.start_session()
                     session_started = True
                     cand_doc = adapter.get_document(video.nonoka_video_id)
                     if cand_doc and (cand_doc.get("subtitles") or cand_doc.get("tracks")):
-                        doc = cand_doc
+                        live_nonoka_doc = cand_doc
                 except Exception:  # noqa: BLE001
-                    doc = None
+                    live_nonoka_doc = None
+            if live_nonoka_doc is None and video.nonoka_video_id and det.data_dir:
+                disk_doc = read_nonoka_disk_document(det.data_dir, video.nonoka_video_id)
+                if disk_doc and (disk_doc.get("subtitles") or disk_doc.get("tracks")):
+                    live_nonoka_doc = disk_doc
 
-            cached_doc_path = work_dir / "nonoka_document.json"
+            live_doc_hash = compute_document_hash(live_nonoka_doc) if live_nonoka_doc is not None else ""
+            baseline_hash = prev_auto_hash or prev_rendered_hash
+            user_edited_nonoka = bool(
+                live_nonoka_doc is not None
+                and baseline_hash
+                and live_doc_hash
+                and live_doc_hash != baseline_hash
+            )
+            preserve_nonoka_doc = bool(
+                live_nonoka_doc is not None
+                and (recolor_mode == "sync_nonoka" or (recolor_mode == "auto" and user_edited_nonoka))
+            )
+
+            # Helper: reconstruct raw chunk-stitched doc so recolor can rerun voiceprint clustering cleanly
+            def _load_stitched_chunks_doc() -> dict[str, Any] | None:
+                chunks_dir = work_dir / "ai_chunks"
+                manifest = load_chunk_manifest(chunks_dir / "manifest.json")
+                if not manifest or not manifest.get("chunks"):
+                    return None
+                parts: list[tuple[float, float, dict[str, Any]]] = []
+                for entry in manifest["chunks"]:
+                    if entry.get("status") != "completed":
+                        return None
+                    c_idx = int(entry["index"])
+                    c_file = chunks_dir / f"chunk_{c_idx:03d}" / "document.json"
+                    if not c_file.is_file():
+                        return None
+                    try:
+                        c_doc = json.loads(c_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        return None
+                    parts.append((float(entry["start_sec"]), float(entry["end_sec"]), c_doc))
+                if not parts:
+                    return None
+                return stitch_chunk_documents(
+                    parts,
+                    video_id=video.nonoka_video_id or generate_nonoka_media_id(),
+                    title=video.title_orig or video.video_id,
+                    preserve_chunk_main_tracks=True,
+                )
+
+            doc: dict[str, Any] | None = None
+            if preserve_nonoka_doc:
+                doc = live_nonoka_doc
+            elif recolor_mode in {"auto", "force_recolor"}:
+                doc = _load_stitched_chunks_doc()
+                if doc is None and live_nonoka_doc is not None:
+                    doc = live_nonoka_doc
             if doc is None and cached_doc_path.is_file():
                 doc = json.loads(cached_doc_path.read_text(encoding="utf-8"))
             if doc is None:
@@ -1669,82 +1742,105 @@ class SerialWorker:
             style_raw = self.repo.get_setting("subtitle_style", {}) or {}
             profile = StyleProfile.model_validate(style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
 
-            # Optional Phase 4 multi-VTB voiceprint matching + cross-chunk track clustering
-            track_speaker_colors: dict[str, tuple[str, str]] = {}
-            track_embeddings: dict[str, list[float]] = {}
-            vp_rows = self.repo.load_voiceprint_rows()
-            has_chunk_tracks = any(
-                bool(t.get("_chunk_main")) or bool(re.match(r"^c\d+_", str(t.get("id") or "")))
-                for t in (doc.get("tracks") or [])
-            )
-            if (vp_rows or has_chunk_tracks) and doc.get("tracks"):
-                source_mp4 = work_dir / "source.mp4"
-                if not source_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-                    source_mp4 = cands[0] if cands else source_mp4
-                bank = [
-                    VoiceprintEntry(
-                        vtuber_id=row["vtuber_id"],
-                        vtuber_name=row["vtuber_name"],
-                        primary_color=row["primary_color"],
-                        embedding=unpack_embedding(row["embedding_blob"]),
+            if preserve_nonoka_doc:
+                # Preserve user's exact Nonoka subtitle edits, speaker tracks & styles verbatim
+                colored = doc
+                auto_written_doc_hash = prev_auto_hash
+                auto_written_doc_rev = sync_state.get("auto_written_doc_rev")
+                self.events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "colorize",
+                        "event": {
+                            "type": "log",
+                            "payload": {"message": "已保留你在 Nonoka Sub X 中编辑的字幕与样式，正在同步压制。"},
+                        },
+                    },
+                )
+            else:
+                # Optional Phase 4 multi-VTB voiceprint matching + cross-chunk track clustering
+                track_speaker_colors: dict[str, tuple[str, str]] = {}
+                track_embeddings: dict[str, list[float]] = {}
+                vp_rows = self.repo.load_voiceprint_rows()
+                has_chunk_tracks = any(
+                    bool(t.get("_chunk_main")) or bool(re.match(r"^c\d+_", str(t.get("id") or "")))
+                    for t in (doc.get("tracks") or [])
+                )
+                if (vp_rows or has_chunk_tracks) and doc.get("tracks"):
+                    source_mp4 = work_dir / "source.mp4"
+                    if not source_mp4.is_file():
+                        cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
+                        source_mp4 = cands[0] if cands else source_mp4
+                    bank = [
+                        VoiceprintEntry(
+                            vtuber_id=row["vtuber_id"],
+                            vtuber_name=row["vtuber_name"],
+                            primary_color=row["primary_color"],
+                            embedding=unpack_embedding(row["embedding_blob"]),
+                        )
+                        for row in vp_rows
+                    ]
+                    info = load_info_json(work_dir / "source.info.json")
+                    hint_text = f"{video.title_orig} {info.get('title', '')} {info.get('description', '')}"
+                    render_raw = self.repo.get_setting("render", {}) or {}
+                    vp_ffmpeg = resolve_tool_executable(
+                        "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+                    ) or "ffmpeg"
+                    track_speaker_colors, track_embeddings = resolve_collab_track_identities(
+                        document=doc,
+                        media_path=source_mp4,
+                        voiceprint_bank=bank,
+                        detection=det,
+                        mentioned_text=hint_text,
+                        adapter=adapter if session_started else None,
+                        embedding_extractor=self._embedding_extractor,
+                        ffmpeg_bin=vp_ffmpeg,
                     )
-                    for row in vp_rows
-                ]
-                info = load_info_json(work_dir / "source.info.json")
-                hint_text = f"{video.title_orig} {info.get('title', '')} {info.get('description', '')}"
-                render_raw = self.repo.get_setting("render", {}) or {}
-                vp_ffmpeg = resolve_tool_executable(
-                    "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
-                ) or "ffmpeg"
-                track_speaker_colors, track_embeddings = resolve_collab_track_identities(
-                    document=doc,
-                    media_path=source_mp4,
-                    voiceprint_bank=bank,
-                    detection=adapter.detect(),
-                    mentioned_text=hint_text,
-                    adapter=adapter if session_started else None,
-                    embedding_extractor=self._embedding_extractor,
-                    ffmpeg_bin=vp_ffmpeg,
+
+                doc, track_speaker_colors = consolidate_chunk_tracks(
+                    doc,
+                    track_speaker_colors=track_speaker_colors,
+                    host_vtuber_name=vtuber.name if vtuber else "",
+                    track_embeddings=track_embeddings or None,
                 )
 
-            doc, track_speaker_colors = consolidate_chunk_tracks(
-                doc,
-                track_speaker_colors=track_speaker_colors,
-                host_vtuber_name=vtuber.name if vtuber else "",
-                track_embeddings=track_embeddings or None,
-            )
+                colored = colorize_document(
+                    doc,
+                    main_speaker_name=vtuber.name if vtuber else "主说话人",
+                    primary_color=vtuber.primary_color if vtuber else "#FF7EB6",
+                    secondary_color=vtuber.secondary_color if vtuber else "#6B7280",
+                    track_speaker_colors=track_speaker_colors or None,
+                    profile=profile,
+                    show_source_lane=None if profile.ja is not None else bool(style_raw.get("show_source_lane", True)),
+                )
 
-            colored = colorize_document(
-                doc,
-                main_speaker_name=vtuber.name if vtuber else "主说话人",
-                primary_color=vtuber.primary_color if vtuber else "#FF7EB6",
-                secondary_color=vtuber.secondary_color if vtuber else "#6B7280",
-                track_speaker_colors=track_speaker_colors or None,
-                profile=profile,
-                show_source_lane=None if profile.ja is not None else bool(style_raw.get("show_source_lane", True)),
-            )
+                # Write colorized document back to Nonoka & register in Nonoka's Home Library (`library.json`)
+                saved_via_rpc = False
+                if session_started and video.nonoka_video_id:
+                    try:
+                        colored = adapter.save_document(video.nonoka_video_id, colored)
+                        saved_via_rpc = True
+                    except Exception:  # noqa: BLE001 - fall back to atomic disk write below
+                        saved_via_rpc = False
 
-            # Write colorized document back to Nonoka & register in Nonoka's Home Library (`library.json`)
-            det = adapter.detect()
-            saved_via_rpc = False
-            if session_started and video.nonoka_video_id:
-                try:
-                    colored = adapter.save_document(video.nonoka_video_id, colored)
-                    saved_via_rpc = True
-                except Exception:  # noqa: BLE001 - fall back to atomic disk write below
-                    saved_via_rpc = False
+                if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
+                    if not saved_via_rpc and det.data_dir:
+                        try:
+                            write_nonoka_document(
+                                nonoka_data_dir=Path(det.data_dir),
+                                media_id=video.nonoka_video_id,
+                                document=colored,
+                            )
+                            disk_after = read_nonoka_disk_document(det.data_dir, video.nonoka_video_id)
+                            if disk_after is not None:
+                                colored = disk_after
+                        except Exception:  # noqa: BLE001
+                            pass
+                auto_written_doc_hash = compute_document_hash(colored)
+                auto_written_doc_rev = int(colored["rev"]) if colored.get("rev") is not None else None
 
             if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
-                if not saved_via_rpc and det.data_dir:
-                    try:
-                        write_nonoka_document(
-                            nonoka_data_dir=Path(det.data_dir),
-                            media_id=video.nonoka_video_id,
-                            document=colored,
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
                 source_mp4 = work_dir / "source.mp4"
                 if not source_mp4.is_file():
                     cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
@@ -1774,17 +1870,59 @@ class SerialWorker:
                     except Exception:  # noqa: BLE001 - non-fatal library sync
                         pass
 
+            # Keep local cache in original source-media coordinates (matching Nonoka)
             work_dir.mkdir(parents=True, exist_ok=True)
             cached_doc_path.write_text(json.dumps(colored, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            ass_text = render_document_to_ass(colored, title=video.title_orig or video.video_id, profile=profile)
+            # Read non-destructive video cuts from Nonoka library.json (NEVER written back to document.json!)
+            source_dur = float(video.duration_sec or 0.0)
+            video_edit_pieces: list[tuple[float, float]] = []
+            if self._engine_backend() == "nonoka" and video.nonoka_video_id and det.data_dir:
+                video_edit_pieces = read_nonoka_video_edit_pieces(
+                    det.data_dir,
+                    video.nonoka_video_id,
+                    duration_sec=source_dur,
+                )
+
+            export_doc = remap_document_for_pieces(colored, video_edit_pieces) if video_edit_pieces else colored
+            eff_dur = pieces_duration(video_edit_pieces) if video_edit_pieces else source_dur
+
+            if video_edit_pieces:
+                self.events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "colorize",
+                        "event": {
+                            "type": "log",
+                            "payload": {
+                                "message": f"检测到 Nonoka 视频剪辑：{len(video_edit_pieces)} 段，剪辑后时长 {eff_dur / 60:.1f} 分钟，已同步重映射字幕导出时间轴。"
+                            },
+                        },
+                    },
+                )
+
+            ass_text = render_document_to_ass(export_doc, title=video.title_orig or video.video_id, profile=profile)
             (work_dir / "final.ass").write_text(ass_text, encoding="utf-8-sig")
 
-            srt_text = render_document_to_srt(colored, bilingual=True)
+            srt_text = render_document_to_srt(export_doc, bilingual=True)
             (work_dir / "final.srt").write_text(srt_text, encoding="utf-8")
 
-            samples = sample_subtitle_lines(colored, max_samples=8)
+            samples = sample_subtitle_lines(export_doc, max_samples=8)
             (work_dir / "samples.json").write_text(json.dumps(samples, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            plan = {
+                "doc_rev": int(colored["rev"]) if colored.get("rev") is not None else None,
+                "doc_hash": compute_document_hash(colored),
+                "auto_written_doc_hash": auto_written_doc_hash,
+                "auto_written_doc_rev": auto_written_doc_rev,
+                "video_edit_pieces": pieces_to_dicts(video_edit_pieces),
+                "video_edit_hash": compute_pieces_hash(video_edit_pieces),
+                "effective_duration_sec": round(eff_dur, 3),
+                "source_duration_sec": round(source_dur, 3),
+                "preserved_nonoka_edits": preserve_nonoka_doc,
+            }
+            save_render_plan(work_dir, plan)
 
             # Long-video routing: if policy is `subtitle_only` and video exceeds threshold, skip burning MP4
             subtitle_only = bool(
@@ -1793,12 +1931,26 @@ class SerialWorker:
                 and video.duration_sec > vtuber.max_auto_duration_sec
                 and vtuber.long_video_policy == "subtitle_only"
             )
+            if subtitle_only:
+                save_render_sync_state(
+                    work_dir,
+                    {
+                        **plan,
+                        "rendered_at": utc_now_iso(),
+                        "output_mtime": 0.0,
+                    },
+                )
             next_status = VideoStatus.POST_PROCESSING if subtitle_only else VideoStatus.RENDERING
             self.repo.update_video(video.id, status=next_status, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
                 "task.completed",
-                {"video_id": video.id, "stage": "colorize", "subtitle_only": subtitle_only},
+                {
+                    "video_id": video.id,
+                    "stage": "colorize",
+                    "subtitle_only": subtitle_only,
+                    "cut_pieces": len(video_edit_pieces),
+                },
             )
             return True
         except Exception as exc:  # noqa: BLE001
@@ -1837,14 +1989,51 @@ class SerialWorker:
                     {"video_id": video.id, "stage": "render", "progress_pct": pct, "line": line},
                 )
 
+            plan = load_render_plan(work_dir) or {}
+            raw_pieces = plan.get("video_edit_pieces") or []
+            render_pieces = [
+                (float(p["t0"]), float(p["t1"]))
+                for p in raw_pieces
+                if isinstance(p, dict) and float(p.get("t1", 0)) > float(p.get("t0", 0))
+            ]
+            eff_dur = float(plan.get("effective_duration_sec") or video.duration_sec or 0)
+
             render_kwargs: dict[str, Any] = {
-                "duration_sec": float(video.duration_sec or 0),
+                "duration_sec": eff_dur,
                 "on_progress": _progress,
             }
-            if "cancel_event" in inspect.signature(renderer.render).parameters:
+            sig_params = inspect.signature(renderer.render).parameters
+            if "cancel_event" in sig_params:
                 render_kwargs["cancel_event"] = stage_cancel
+            if render_pieces and "pieces" in sig_params:
+                render_raw = self.repo.get_setting("render", {}) or {}
+                ffmpeg_bin = resolve_tool_executable(
+                    "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+                )
+                ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+                ffprobe_exec = (
+                    str(ffprobe_cand)
+                    if (ffprobe_cand and ffprobe_cand.is_file())
+                    else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+                )
+                render_kwargs["pieces"] = render_pieces
+                if "has_audio" in sig_params:
+                    render_kwargs["has_audio"] = probe_has_audio(source_mp4, ffprobe_exec)
 
             res = renderer.render(source_mp4, ass_path, output_mp4, **render_kwargs)
+            try:
+                out_mtime = output_mp4.stat().st_mtime if output_mp4.is_file() else 0.0
+            except OSError:
+                out_mtime = 0.0
+            if plan:
+                save_render_sync_state(
+                    work_dir,
+                    {
+                        **plan,
+                        "rendered_at": utc_now_iso(),
+                        "output_mtime": out_mtime,
+                    },
+                )
             self.repo.update_video(video.id, status=VideoStatus.POST_PROCESSING, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             self.events.publish(
@@ -1854,6 +2043,7 @@ class SerialWorker:
                     "stage": "render",
                     "encoder": res.encoder_used,
                     "size_bytes": res.size_bytes,
+                    "cut_pieces": len(render_pieces),
                 },
             )
             return True

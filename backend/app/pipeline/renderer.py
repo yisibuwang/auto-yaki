@@ -2,18 +2,130 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
 from ..system.process import hidden_subprocess_kwargs
+from .nonoka_sync import JOIN_FADE_SEC, pieces_duration
 
 _TIME_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})")
+
+
+def _fmt_num(val: float) -> str:
+    return f"{float(val):.3f}".rstrip("0").rstrip(".") or "0"
+
+
+def _piece_expr(variable: str, ends: Sequence[str], values: Sequence[str]) -> str:
+    """Balanced binary-tree FFmpeg expression selecting the piece containing `variable`."""
+    if len(values) == 1:
+        return values[0]
+    half = len(values) // 2
+    return (
+        f"if(lt({variable},{ends[half - 1]}),"
+        f"{_piece_expr(variable, ends[:half], values[:half])},"
+        f"{_piece_expr(variable, ends[half:], values[half:])})"
+    )
+
+
+def probe_has_audio(input_video: Path, ffprobe_bin: str = "ffprobe") -> bool:
+    """Return True if `input_video` contains at least one audio stream (defaults True if ffprobe unavailable)."""
+    resolved = shutil.which(ffprobe_bin) or (ffprobe_bin if Path(ffprobe_bin).is_file() else "")
+    if not resolved or not input_video.is_file():
+        return True
+    try:
+        completed = subprocess.run(
+            [
+                resolved,
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "json",
+                str(input_video),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return True
+        data = json.loads(completed.stdout)
+        return bool(data.get("streams"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def build_pieces_filter_graph(
+    pieces: Sequence[tuple[float, float]],
+    *,
+    ass_filter: str,
+    scale_height: int = 0,
+    has_audio: bool = True,
+) -> str:
+    """Build an FFmpeg `-filter_complex` graph cutting/joining `pieces` and burning `ass_filter`.
+
+    Aligns with Nonoka Sub X `internal/library/video_edit.go` `piecesFilterGraph`:
+    - Video frames shift directly via `select` + `setpts` to avoid concat rounding drift.
+    - Audio segments trim, reset PTS, pad holes via `apad`, and apply 10ms anti-click fades.
+    """
+    keep: list[str] = []
+    shift: list[str] = []
+    ends: list[str] = []
+    total = 0.0
+    for t0, t1 in pieces:
+        start = max(0.0, float(t0))
+        end = max(start, float(t1))
+        s_str = _fmt_num(start)
+        e_str = _fmt_num(end)
+        keep.append(f"gte(t,{s_str})*lt(t,{e_str})")
+        shift.append(f"T-{_fmt_num(start - total)}")
+        ends.append(e_str)
+        total += end - start
+
+    v_parts = [f"[0:v]select='{_piece_expr('t', ends, keep)}',setpts='({_piece_expr('T', ends, shift)})/TB'"]
+    if scale_height > 0:
+        v_parts.append(f"scale=-2:{scale_height}")
+    v_parts.append(ass_filter)
+    graph = ",".join(v_parts) + "[vo]"
+
+    if not has_audio:
+        return graph
+
+    a_chains: list[str] = []
+    a_labels: list[str] = []
+    for idx, (t0, t1) in enumerate(pieces):
+        start = max(0.0, float(t0))
+        end = max(start, float(t1))
+        length = max(0.05, end - start)
+        fade = min(JOIN_FADE_SEC, length / 4.0)
+        out_label = "[ac]" if len(pieces) == 1 else f"[a{idx}]"
+        a_chains.append(
+            f"[0:a]atrim=start={_fmt_num(start)}:end={_fmt_num(end)},"
+            f"asetpts=PTS-STARTPTS,"
+            f"apad=whole_dur={_fmt_num(length)},"
+            f"afade=t=in:d={_fmt_num(fade)},"
+            f"afade=t=out:st={_fmt_num(max(0.0, length - fade))}:d={_fmt_num(fade)}"
+            f"{out_label}"
+        )
+        a_labels.append(out_label)
+
+    if len(pieces) > 1:
+        a_chains.append(f"{''.join(a_labels)}concat=n={len(pieces)}:v=0:a=1[ac]")
+    return graph + ";" + ";".join(a_chains)
 
 
 class RenderCancelledError(RuntimeError):
@@ -167,22 +279,35 @@ class VideoRenderer:
         output_video: Path,
         *,
         use_nvenc: bool,
+        pieces: Sequence[tuple[float, float]] | None = None,
+        has_audio: bool = True,
     ) -> list[str]:
         ass_filter = f"ass='{escape_ffmpeg_filter_path(ass_path)}'"
-        vf = (
-            f"scale=-2:{self.config.scale_height},{ass_filter}"
-            if self.config.scale_height > 0
-            else ass_filter
-        )
+        active_pieces = [(float(a), float(b)) for a, b in (pieces or ()) if float(b) > float(a) + 0.01]
         cmd = [
             self.config.ffmpeg_bin,
             "-y",
             "-hide_banner",
             "-i",
             str(input_video),
-            "-vf",
-            vf,
         ]
+        if active_pieces:
+            graph = build_pieces_filter_graph(
+                active_pieces,
+                ass_filter=ass_filter,
+                scale_height=self.config.scale_height,
+                has_audio=has_audio,
+            )
+            cmd.extend(["-filter_complex", graph, "-map", "[vo]"])
+            if has_audio:
+                cmd.extend(["-map", "[ac]"])
+        else:
+            vf = (
+                f"scale=-2:{self.config.scale_height},{ass_filter}"
+                if self.config.scale_height > 0
+                else ass_filter
+            )
+            cmd.extend(["-vf", vf])
         if use_nvenc:
             cmd.extend(
                 [
@@ -220,17 +345,11 @@ class VideoRenderer:
         if self.config.max_bitrate_kbps and self.config.max_bitrate_kbps > 0:
             cap = max(300, int(self.config.max_bitrate_kbps))
             cmd.extend(["-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"])
-        cmd.extend(
-            [
-                "-c:a",
-                "aac",
-                "-b:a",
-                self.config.audio_bitrate,
-                "-movflags",
-                "+faststart",
-                str(output_video),
-            ]
-        )
+        if not active_pieces or has_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", self.config.audio_bitrate])
+        else:
+            cmd.append("-an")
+        cmd.extend(["-movflags", "+faststart", str(output_video)])
         return cmd
 
     def _run_once(
@@ -330,12 +449,17 @@ class VideoRenderer:
         duration_sec: float = 0.0,
         on_progress: Callable[[float, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pieces: Sequence[tuple[float, float]] | None = None,
+        has_audio: bool = True,
     ) -> RenderResult:
         if not input_video.is_file():
             raise FileNotFoundError(f"Input video not found: {input_video}")
         if not ass_path.is_file():
             raise FileNotFoundError(f"ASS subtitle file not found: {ass_path}")
         output_video.parent.mkdir(parents=True, exist_ok=True)
+
+        active_pieces = [(float(a), float(b)) for a, b in (pieces or ()) if float(b) > float(a) + 0.01]
+        effective_dur = pieces_duration(active_pieces) if active_pieces else duration_sec
 
         attempts = [True, False] if self.config.prefer_nvenc else [False]
         last_err = ""
@@ -345,11 +469,18 @@ class VideoRenderer:
             encoder_label = "h264_nvenc" if use_nvenc else "libx264"
             tmp_out = output_video.with_suffix(".tmp.mp4")
             tmp_out.unlink(missing_ok=True)
-            cmd = self.build_command(input_video, ass_path, tmp_out, use_nvenc=use_nvenc)
+            cmd = self.build_command(
+                input_video,
+                ass_path,
+                tmp_out,
+                use_nvenc=use_nvenc,
+                pieces=active_pieces or None,
+                has_audio=has_audio,
+            )
             try:
                 rc, tail = self._run_once(
                     cmd,
-                    duration_sec=duration_sec,
+                    duration_sec=effective_dur,
                     on_progress=on_progress,
                     cancel_event=cancel_event,
                 )

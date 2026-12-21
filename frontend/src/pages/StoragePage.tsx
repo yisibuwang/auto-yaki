@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { CleanupMode, CleanupPolicy, StorageSummary } from "../api/types";
+import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
 import { VideoStatusPill } from "../components/StatusPill";
 import { formatBytes } from "../theme/color";
@@ -18,6 +19,7 @@ const MODES: Array<{ id: CleanupMode; label: string }> = [
 ];
 
 export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
+  const dialog = useDialog();
   const [summary, setSummary] = useState<StorageSummary | null>(null);
   const [policy, setPolicy] = useState<CleanupPolicy>({
     mode: "keep_forever",
@@ -68,9 +70,15 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
 
   const cleanSelected = async () => {
     if (selectedIds.length === 0) return;
-    if (!window.confirm(`确认清理选中的 ${selectedIds.length} 条视频大体积缓存吗？（字幕与元数据会永久保留）`)) {
-      return;
-    }
+    const ok = await dialog.confirm({
+      title: "清理选中视频缓存",
+      message: `确认清理选中的 ${selectedIds.length} 条视频大体积缓存吗？`,
+      details: ["原片与压制成品会被清理以释放空间，字幕与元数据将永久保留"],
+      confirmLabel: "确认清理",
+      tone: "danger",
+      icon: "delete",
+    });
+    if (!ok) return;
     setBusy(true);
     try {
       const rep = await api.runCleanup(selectedIds);

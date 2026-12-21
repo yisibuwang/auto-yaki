@@ -296,6 +296,10 @@ export interface SystemStatus {
   nonoka_detection?: NonokaDetection;
   finesub_detection?: NonokaDetection;
   nonoka_desktop_exe?: string;
+  nonoka_desktop_running?: boolean;
+  onboarding?: {
+    dep_check_dismissed: boolean;
+  };
   can_run_ai: boolean;
   worker: WorkerSnapshot;
   tools: {
@@ -406,6 +410,20 @@ export interface VideoRecord {
   updated_at: string;
 }
 
+export interface NonokaSyncStatus {
+  available: boolean;
+  has_changes: boolean;
+  subtitle_changed: boolean;
+  video_edit_changed: boolean;
+  doc_rev: number | null;
+  rendered_doc_rev: number | null;
+  video_edit_pieces: Array<{ t0: number; t1: number }>;
+  video_edit_summary: string;
+  effective_duration_sec: number;
+  rendered_duration_sec: number;
+  message: string;
+}
+
 export interface ReviewBundle {
   video: VideoRecord;
   vtuber: Vtuber | null;
@@ -417,6 +435,7 @@ export interface ReviewBundle {
     "final.ass": boolean;
     "final.srt": boolean;
   };
+  nonoka_sync?: NonokaSyncStatus;
 }
 
 export interface StorageSummary {

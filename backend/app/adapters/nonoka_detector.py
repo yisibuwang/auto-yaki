@@ -33,6 +33,26 @@ _NONOKA_DESKTOP_PROCESS_NAMES = {
     "nonoka-sub-x.exe",
     "nonoka.exe",
 }
+_NONOKA_DESKTOP_PREFIXES = (
+    "nonoka-sub-x",
+    "nonoka-x",
+    "nonoka sub x",
+)
+
+
+def is_nonoka_desktop_process_name(name: str, extra_exe_name: str = "") -> bool:
+    """Match exact names, user-configured exe name, and versioned portable Nonoka Sub X binaries."""
+    low = (name or "").strip().lower()
+    if not low or not low.endswith(".exe"):
+        return False
+    if any(bad in low for bad in ("autoyaki", "auto-yaki", "python")):
+        return False
+    if low in _NONOKA_DESKTOP_PROCESS_NAMES:
+        return True
+    extra = Path(extra_exe_name).name.strip().lower() if extra_exe_name else ""
+    if extra and extra.endswith(".exe") and low == extra:
+        return True
+    return any(low.startswith(pfx) for pfx in _NONOKA_DESKTOP_PREFIXES)
 
 
 def default_nonoka_data_dir() -> Path | None:
@@ -154,16 +174,22 @@ def probe_python_interpreter(python_path: Path, timeout_sec: float = 10.0) -> bo
     return ok
 
 
-def is_nonoka_desktop_running() -> bool:
-    """Check if the Nonoka Sub X GUI desktop executable is currently active."""
+def list_nonoka_desktop_processes(desktop_exe: str = "") -> list[psutil.Process]:
+    """Return active Nonoka Sub X GUI desktop processes."""
+    matches: list[psutil.Process] = []
     try:
-        for proc in psutil.process_iter(["name"]):
-            name = (proc.info.get("name") or "").strip().lower()
-            if name in _NONOKA_DESKTOP_PROCESS_NAMES:
-                return True
+        for proc in psutil.process_iter(["pid", "name"]):
+            name = str(proc.info.get("name") or "")
+            if is_nonoka_desktop_process_name(name, extra_exe_name=desktop_exe):
+                matches.append(proc)
     except (psutil.Error, OSError):
-        return False
-    return False
+        return matches
+    return matches
+
+
+def is_nonoka_desktop_running(desktop_exe: str = "") -> bool:
+    """Check if the Nonoka Sub X GUI desktop executable is currently active."""
+    return bool(list_nonoka_desktop_processes(desktop_exe=desktop_exe))
 
 
 class NonokaDetector:
@@ -175,12 +201,14 @@ class NonokaDetector:
         data_dir_override: str | Path | None = None,
         source_dir_override: str | Path | None = None,
         python_override: str | Path | None = None,
+        desktop_exe_override: str | None = None,
         skip_process_check: bool = False,
         skip_python_probe: bool = False,
     ) -> None:
         self.data_dir_override = Path(data_dir_override).expanduser() if data_dir_override else None
         self.source_dir_override = Path(source_dir_override).expanduser() if source_dir_override else None
         self.python_override = str(python_override) if python_override else ""
+        self.desktop_exe_override = str(desktop_exe_override or "")
         self.skip_process_check = skip_process_check
         self.skip_python_probe = skip_python_probe
 
@@ -251,7 +279,11 @@ class NonokaDetector:
                 engines_dir=engines_dir_str,
             )
 
-        desktop_running = False if self.skip_process_check else is_nonoka_desktop_running()
+        desktop_running = (
+            False
+            if self.skip_process_check
+            else is_nonoka_desktop_running(desktop_exe=self.desktop_exe_override)
+        )
         details: dict[str, Any] = {
             "has_storage_json": _safe_is_file(data_dir / "storage.json"),
             "has_runtime_layers": _safe_is_dir(install_dir / "layers"),

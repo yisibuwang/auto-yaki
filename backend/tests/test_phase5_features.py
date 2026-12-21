@@ -455,10 +455,11 @@ def test_developer_mode_gate_and_local_video_import_workflow(tmp_path: Path) -> 
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
 
-    # 1) Default status reports V1.0 and developer_mode=False
+    # 1) Default status reports V1.1 and developer_mode=False
     st0 = client.get("/api/system/status").json()
-    assert st0["app_version"] == "V1.0"
+    assert st0["app_version"] == "V1.1"
     assert st0["developer_mode"] is False
+    assert st0["onboarding"] == {"dep_check_dismissed": False}
 
     local_mp4 = tmp_path / "sample_test_clip.mp4"
     local_mp4.write_bytes(b"fake-local-mp4-data")
@@ -661,7 +662,7 @@ def test_github_update_checker_and_downloader_cookies_ffmpeg_location(
     client = TestClient(app)
     api_resp = client.get("/api/system/check-update")
     assert api_resp.status_code == 200
-    assert api_resp.json()["current_version"] == "V1.0"
+    assert api_resp.json()["current_version"] == "V1.1"
 
     # 3) Verify downloader bugfix: standalone cookies & managed ffmpeg_bin pass flags even without PO token
     fake_cookies = tmp_path / "youtube_cookies.txt"
@@ -1413,6 +1414,7 @@ def test_voiceprint_ts_discovery_ocr_preservation_and_llm_json_extract(tmp_path:
 def test_nonoka_correction_parity_multi_knowledge_cancel_and_delete(tmp_path: Path) -> None:
     import threading
     import time
+    import time
     from app.adapters.base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
     from app.adapters.finesub_adapter import FinesubDetector, FinesubExternalAdapter
     from app.adapters.nonoka_sidecar import build_nonoka_task_payload
@@ -1582,6 +1584,7 @@ def test_async_bilibili_upload_progress_render_estimate_and_subtitle_preset_sync
 ) -> None:
     import threading
     import time
+    import time
     from app.pipeline.ass_colorizer import StyleProfile
     from app.pipeline.renderer import RenderConfig, VideoRenderer, estimate_output_size
     from app.pipeline.uploader import BiliupUploader, UploadResult, parse_biliup_progress
@@ -1727,6 +1730,7 @@ def test_vtuber_channel_avatar_cache_ssrf_guard_and_active_cleanup_protection(
 ) -> None:
     import io
     import threading
+    import time
     from app.api import routes as routes_mod
     from app.pipeline import avatar as avatar_mod
     from app.pipeline.cleaner import DiskCleaner
@@ -2771,6 +2775,375 @@ def test_auto_update_asset_download_zip_guard_busy_protection_and_swap_script(
         "enabled": False,
         "auto_apply_when_idle": False,
     }
+
+
+def test_v11_wespeaker_unpadded_helper_contract():
+    from app.pipeline import voiceprint as vp
+
+    for helper in (vp._EXTRACT_HELPER_CODE, vp._BATCH_EXTRACT_HELPER_CODE):
+        assert "diarizen_embed" not in helper
+        assert "compute_fbank" in helper
+        assert "loaded_model" in helper
+        assert "WIN_SAMPLES = 16 * 16000" in helper
+        assert "HOP_SAMPLES = 8 * 16000" in helper
+        # Verify unpadded short clip call: compute_fbank called directly with weights matching fbank frames
+        assert "weights = torch.ones((1, fbank.shape[1])" in helper
+    # Batch helper loads the TorchScript model once outside the track loop
+    assert vp._BATCH_EXTRACT_HELPER_CODE.index("with (loaded_model(") < vp._BATCH_EXTRACT_HELPER_CODE.index(
+        "for tid, wav_list in groups.items():"
+    )
+
+
+def test_v11_nonoka_sync_pieces_and_status(tmp_path: Path):
+    from app.pipeline.nonoka_sync import (
+        compute_document_hash,
+        compute_pieces_hash,
+        inspect_nonoka_sync_status,
+        join_pieces,
+        normalize_pieces,
+        pieces_to_dicts,
+        remap_document_for_pieces,
+        save_render_sync_state,
+        src_to_out,
+    )
+
+    # Normalization, contiguous split joining, and full-span collapse
+    norm = normalize_pieces(
+        [{"t0": 10.0, "t1": 20.0}, {"t0": 20.02, "t1": 30.0}, {"t0": 50.0, "t1": 50.01}, {"t0": 40.0, "t1": 48.0}],
+        duration_sec=60.0,
+    )
+    assert norm == [(10.0, 20.0), (20.0, 30.0), (40.0, 48.0)]
+    joined = join_pieces(norm, duration_sec=60.0)
+    assert joined == [(10.0, 30.0), (40.0, 48.0)]
+    assert join_pieces([(0.0, 60.0)], duration_sec=60.0) == []
+
+    # Time remapping
+    assert round(src_to_out(joined, 5.0), 3) == 0.0
+    assert round(src_to_out(joined, 15.0), 3) == 5.0
+    assert round(src_to_out(joined, 35.0), 3) == 20.0
+    assert round(src_to_out(joined, 44.0), 3) == 24.0
+    assert round(src_to_out(joined, 99.0), 3) == 28.0
+
+    src_doc = {
+        "schema": 1,
+        "rev": 1,
+        "subtitles": [
+            {"t0": 2.0, "t1": 4.0, "ja": "deleted", "zh": "被删掉"},
+            {"t0": 12.0, "t1": 16.0, "ja": "keep1", "zh": "保留一"},
+            {"t0": 32.0, "t1": 36.0, "ja": "gap", "zh": "空隙"},
+            {"t0": 41.0, "t1": 45.0, "ja": "keep2", "zh": "保留二"},
+        ],
+        "tracks": [],
+        "track_meta": {"name": "Main"},
+        "styles": "",
+        "effects": [],
+    }
+    remapped = remap_document_for_pieces(src_doc, joined)
+    assert [s["zh"] for s in remapped["subtitles"]] == ["保留一", "保留二"]
+    assert remapped["subtitles"][0]["t0"] == 2.0 and remapped["subtitles"][0]["t1"] == 6.0
+    assert remapped["subtitles"][1]["t0"] == 21.0 and remapped["subtitles"][1]["t1"] == 25.0
+    # Source document untouched!
+    assert len(src_doc["subtitles"]) == 4
+
+    # inspect_nonoka_sync_status: clean -> subtitle edit -> video cut
+    ndata = tmp_path / "nonoka_data"
+    media_id = "loc_aabbccddeeff"
+    doc_dir = ndata / "documents" / media_id
+    doc_dir.mkdir(parents=True)
+    doc_file = doc_dir / "document.json"
+    doc_file.write_text(json.dumps(src_doc, ensure_ascii=False), encoding="utf-8")
+    lib_file = ndata / "library.json"
+    lib_file.write_text(
+        json.dumps([{"id": media_id, "duration": 60.0, "sourcePath": "source.mp4"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    wdir = tmp_path / "work"
+    wdir.mkdir()
+    save_render_sync_state(
+        wdir,
+        {
+            "doc_rev": 1,
+            "doc_hash": compute_document_hash(src_doc),
+            "video_edit_pieces": [],
+            "video_edit_hash": compute_pieces_hash([]),
+            "effective_duration_sec": 60.0,
+        },
+    )
+
+    clean = inspect_nonoka_sync_status(nonoka_data_dir=ndata, media_id=media_id, work_dir=wdir, source_duration_sec=60.0)
+    assert clean["available"] is True and clean["has_changes"] is False
+
+    # Edit subtitle text
+    edited_doc = {**src_doc, "rev": 2, "subtitles": [{**src_doc["subtitles"][1], "zh": "已精修"}]}
+    doc_file.write_text(json.dumps(edited_doc, ensure_ascii=False), encoding="utf-8")
+    # Also cut video in library.json
+    lib_file.write_text(
+        json.dumps(
+            [{"id": media_id, "duration": 60.0, "videoEdit": {"pieces": pieces_to_dicts(joined)}}],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    dirty = inspect_nonoka_sync_status(nonoka_data_dir=ndata, media_id=media_id, work_dir=wdir, source_duration_sec=60.0)
+    assert dirty["has_changes"] is True
+    assert dirty["subtitle_changed"] is True
+    assert dirty["video_edit_changed"] is True
+    assert dirty["effective_duration_sec"] == 28.0
+    assert "2 段" in dirty["video_edit_summary"]
+
+
+def test_v11_renderer_pieces_filter_graph_and_optional_real_ffmpeg(tmp_path: Path):
+    import shutil
+    import subprocess
+    from app.adapters.nonoka_library import probe_media_info
+    from app.pipeline.renderer import RenderConfig, VideoRenderer, build_pieces_filter_graph
+
+    ass_file = tmp_path / "含中文字幕.ass"
+    ass_file.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.20,0:00:01.80,Default,,0,0,0,,Cut Test\n",
+        encoding="utf-8-sig",
+    )
+    renderer = VideoRenderer(RenderConfig(prefer_nvenc=False, preset="ultrafast"))
+    cmd = renderer.build_command(
+        tmp_path / "in.mp4",
+        ass_file,
+        tmp_path / "out.mp4",
+        use_nvenc=False,
+        pieces=[(0.5, 1.5), (2.5, 3.5)],
+        has_audio=True,
+    )
+    assert "-filter_complex" in cmd
+    assert "[vo]" in cmd and "[ac]" in cmd
+    graph = build_pieces_filter_graph([(0.5, 1.5), (2.5, 3.5)], ass_filter="ass='x'", has_audio=True)
+    assert "concat=n=2:v=0:a=1[ac]" in graph
+    assert "afade=t=in" in graph and "apad=whole_dur=1" in graph
+
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        src_mp4 = tmp_path / "synth_4s.mp4"
+        rc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=4:r=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(src_mp4),
+            ],
+            check=False,
+        ).returncode
+        if rc == 0 and src_mp4.is_file():
+            out_mp4 = tmp_path / "cut_out.mp4"
+            res = renderer.render(src_mp4, ass_file, out_mp4, duration_sec=4.0, pieces=[(0.5, 1.5), (2.5, 3.5)], has_audio=True)
+            assert res.output_path.is_file() and res.size_bytes > 1000
+            out_dur, _w, _h = probe_media_info(out_mp4, ffprobe_bin="ffprobe")
+            assert 1.7 <= out_dur <= 2.3
+
+
+def test_v11_nonoka_process_match_library_preserve_and_open_restart(tmp_path: Path, monkeypatch):
+    from app.adapters.nonoka_detector import is_nonoka_desktop_process_name
+    from app.adapters.nonoka_library import register_in_nonoka_library
+    from app.api import routes as routes_mod
+
+    assert is_nonoka_desktop_process_name("Nonoka-Sub-X-0.9.3-windows-amd64.exe") is True
+    assert is_nonoka_desktop_process_name("nonoka-x.exe") is True
+    assert is_nonoka_desktop_process_name("custom-editor.exe", extra_exe_name=r"E:\tools\custom-editor.exe") is True
+    assert is_nonoka_desktop_process_name("AutoYaki.exe") is False
+    assert is_nonoka_desktop_process_name("python.exe") is False
+
+    # register_in_nonoka_library must preserve existing user `videoEdit`
+    ndata = tmp_path / "nonoka_data"
+    ndata.mkdir()
+    src_mp4 = tmp_path / "source.mp4"
+    src_mp4.write_bytes(b"video-bytes-for-fp")
+    media_id = "loc_112233445566"
+    first = register_in_nonoka_library(nonoka_data_dir=ndata, media_path=src_mp4, media_id=media_id, title="Old")
+    lib_path = ndata / "library.json"
+    entries = json.loads(lib_path.read_text(encoding="utf-8"))
+    entries[0]["videoEdit"] = {"pieces": [{"t0": 1.0, "t1": 5.0}]}
+    lib_path.write_text(json.dumps(entries), encoding="utf-8")
+    second = register_in_nonoka_library(nonoka_data_dir=ndata, media_path=src_mp4, media_id=media_id, title="New")
+    assert second["id"] == first["id"]
+    assert second["title"] == "New"
+    assert second["videoEdit"] == {"pieces": [{"t0": 1.0, "t1": 5.0}]}
+
+    # Test open-in-nonoka restart ordering: terminate -> write library -> launch
+    cfg = AppConfig(data_dir=tmp_path / "app_data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    fake_exe = tmp_path / "Nonoka-Sub-X-0.9.3-windows-amd64.exe"
+    fake_exe.write_bytes(b"exe")
+    repo.set_setting("nonoka", {"data_dir": str(ndata), "desktop_exe": str(fake_exe)})
+    vdir = cfg.videos_dir / "youtube_open_test"
+    vdir.mkdir(parents=True)
+    (vdir / "source.mp4").write_bytes(b"video-bytes-for-fp")
+    (vdir / "nonoka_document.json").write_text(json.dumps({"subtitles": [], "tracks": []}), encoding="utf-8")
+    v, _created = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="open_test",
+        vtuber_id=None,
+        title_orig="Open Test",
+        source_url="https://youtu.be/open_test",
+        status=VideoStatus.PENDING_REVIEW,
+    )
+    repo.update_video(v.id, work_dir=str(vdir), nonoka_video_id=media_id)
+
+    call_order: list[str] = []
+    monkeypatch.setattr(routes_mod, "is_nonoka_desktop_running", lambda _exe="": True)
+    monkeypatch.setattr(routes_mod, "terminate_nonoka_desktop", lambda _exe="", timeout_sec=5.0: (call_order.append("terminate"), True)[1])
+    monkeypatch.setattr(routes_mod, "register_in_nonoka_library", lambda **_kw: (call_order.append("register"), {"id": media_id})[1])
+    monkeypatch.setattr(routes_mod, "launch_nonoka_desktop", lambda _p: call_order.append("launch"))
+
+    client = TestClient(app)
+    resp = client.post(f"/api/videos/{v.id}/open-in-nonoka", json={"restart_if_running": True})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["restarted"] is True and body["was_running"] is True and body["launched"] is True
+    assert call_order == ["terminate", "register", "launch"]
+
+
+def test_v11_recolor_modes_and_startup_poll(tmp_path: Path, monkeypatch):
+    from app.db.models import VtuberCreate
+    from app.pipeline.nonoka_sync import compute_document_hash, compute_pieces_hash, load_render_sync_state, save_render_sync_state
+    from app.worker.runner import EventHub, SerialWorker
+    from app.worker.scheduler import PollScheduler
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.repo
+    events = EventHub()
+    ndata = tmp_path / "nonoka_data"
+    media_id = "loc_deadbeef0001"
+    (ndata / "documents" / media_id).mkdir(parents=True)
+    repo.set_setting("nonoka", {"data_dir": str(ndata)})
+    vtb = repo.create_vtuber(
+        VtuberCreate(
+            name="TestHost",
+            channel_id="UC_V11_HOST",
+            channel_url="https://youtube.com/channel/UC_V11_HOST",
+            primary_color="#3388FF",
+        )
+    )
+    wdir = cfg.videos_dir / "youtube_recolor_v11"
+    wdir.mkdir(parents=True)
+    (wdir / "source.mp4").write_bytes(b"mp4")
+    raw_doc = {
+        "schema": 1,
+        "rev": 1,
+        "subtitles": [{"t0": 1.0, "t1": 3.0, "ja": "hi", "zh": "旧字幕"}, {"t0": 12.0, "t1": 15.0, "ja": "yo", "zh": "保留句"}],
+        "tracks": [],
+        "track_meta": {"name": "TestHost", "zh": {"hidden": False, "style": "Main_CN"}, "ja": {"hidden": False, "style": "Main_JP"}},
+        "styles": "",
+        "effects": [],
+    }
+    (ndata / "documents" / media_id / "document.json").write_text(json.dumps(raw_doc, ensure_ascii=False), encoding="utf-8")
+    (ndata / "library.json").write_text(
+        json.dumps([{"id": media_id, "duration": 30.0, "videoEdit": {"pieces": [{"t0": 10.0, "t1": 20.0}]}}]),
+        encoding="utf-8",
+    )
+    v, _created = repo.upsert_discovered_video(
+        platform="youtube",
+        video_id="recolor_v11",
+        vtuber_id=vtb.id,
+        title_orig="Recolor V11",
+        source_url="https://youtu.be/recolor_v11",
+        duration_sec=30.0,
+        status=VideoStatus.COLORING_ASS,
+    )
+    repo.update_video(v.id, work_dir=str(wdir), nonoka_video_id=media_id)
+
+    # Simulate previous render before user edited Nonoka doc
+    save_render_sync_state(
+        wdir,
+        {
+            "doc_rev": 0,
+            "doc_hash": "oldhash000000000",
+            "auto_written_doc_hash": "oldhash000000000",
+            "video_edit_pieces": [],
+            "video_edit_hash": compute_pieces_hash([]),
+            "effective_duration_sec": 30.0,
+        },
+    )
+
+    class _FakeDet:
+        def detect(self):
+            from app.adapters.base import EngineDetectionResult
+            from app.db.models import NonokaStatus
+
+            return EngineDetectionResult(status=NonokaStatus.NOT_INSTALLED, message="disk-only", data_dir=str(ndata))
+
+    class _FakeAdapter:
+        def detect(self):
+            return _FakeDet().detect()
+
+        def stop_session(self):
+            pass
+
+    class _FakeRenderer:
+        def __init__(self):
+            self.last_pieces = None
+
+        def render(self, _in, _ass, out_mp4, *, duration_sec=0.0, on_progress=None, cancel_event=None, pieces=None, has_audio=True):
+            self.last_pieces = pieces
+            out_mp4.write_bytes(b"rendered-cut")
+            from app.pipeline.renderer import RenderResult
+
+            return RenderResult(output_path=out_mp4, encoder_used="libx264", size_bytes=12)
+
+    fake_renderer = _FakeRenderer()
+    worker = SerialWorker(cfg, repo, events)
+    worker._get_adapter = lambda: _FakeAdapter()  # type: ignore[method-assign]
+    worker._get_renderer = lambda: fake_renderer  # type: ignore[method-assign]
+
+    # Run Stage 3 (auto detects user edit in Nonoka -> preserves it!) + Stage 4 (cuts video!)
+    client = TestClient(app)
+    r_rec = client.post(f"/api/videos/{v.id}/recolor?mode=sync_nonoka")
+    assert r_rec.status_code == 200
+    assert worker._run_colorize(repo.get_video(v.id)) is True
+    # Nonoka document MUST stay in original source coordinates (t0=12.0, NOT remapped to 2.0!)
+    disk_after = json.loads((ndata / "documents" / media_id / "document.json").read_text(encoding="utf-8"))
+    assert disk_after["subtitles"][1]["t0"] == 12.0
+    # Exported ASS MUST be remapped to cut coordinates (0:00:02.00)
+    ass_text = (wdir / "final.ass").read_text(encoding="utf-8-sig")
+    assert "保留句" in ass_text and "被删掉" not in ass_text
+    assert "0:00:02.00" in ass_text
+
+    assert worker._run_render(repo.get_video(v.id)) is True
+    assert fake_renderer.last_pieces == [(10.0, 20.0)]
+    st_after = load_render_sync_state(wdir)
+    assert st_after is not None and st_after["doc_hash"] == compute_document_hash(raw_doc)
+    assert st_after["effective_duration_sec"] == 10.0
+
+    # Startup auto-poll fires once when at least one VTuber is enabled
+    import threading
+    import time
+    scheduler = PollScheduler(cfg, repo, events)
+    polled_sources: list[str] = []
+    monkeypatch.setattr(
+        scheduler,
+        "trigger_poll_now",
+        lambda skip_if_busy=False, source="manual": (polled_sources.append(source), {})[1],
+    )
+    stop_ev = threading.Event()
+    scheduler.trigger_startup_poll_async(delay_sec=0.02, stop_event=stop_ev)
+    deadline = time.monotonic() + 2.0
+    while not polled_sources and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert polled_sources == ["startup"]
+
+    # Re-entry guard: when lock held, skip_if_busy=True returns {}
+    assert scheduler._poll_lock.acquire(blocking=False)
+    try:
+        # Call original implementation via unbound lookup
+        res_busy = PollScheduler.trigger_poll_now(scheduler, skip_if_busy=True, source="startup")
+        assert res_busy == {}
+    finally:
+        scheduler._poll_lock.release()
+
 
 
 

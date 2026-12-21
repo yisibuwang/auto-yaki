@@ -4,7 +4,7 @@
 
 <p align="center"><em>Windows 本地 VTB 熟肉自动化工作台：追更下载、AI 听译、应援色字幕压制、B 站审片投稿一站式完成</em></p>
 
-当前版本 **V1.0**（Windows 64 位便携版）。
+当前版本 **V1.1**（Windows 64 位便携版）。
 
 订阅频道自动追更，或直接粘贴一条视频链接开始烤肉。任务按顺序逐个处理，挂在后台即可。
 
@@ -26,7 +26,7 @@
 
 ## 快速上手
 
-1. 从 [Releases](https://github.com/yisibuwang/auto-yaki/releases/latest) 下载 `AutoYaki-V1.0-win64.zip`，解压后双击 **`AutoYaki.exe`**。
+1. 从 [Releases](https://github.com/yisibuwang/auto-yaki/releases/latest) 下载 `AutoYaki-V1.1-win64.zip`，解压后双击 **`AutoYaki.exe`**。
 2. 在 **「环境配置」** 选择 AI 引擎，并一键下载 `yt-dlp`、`FFmpeg`（要投稿 B 站的话再下载 `biliup-rs`）。
 3. 如需投稿，在 **「B 站投稿」** 扫码登录。
 4. 在 **「VTB 档案」** 添加频道，或在 **「任务队列」** 粘贴视频链接，开始烤肉。
@@ -63,8 +63,8 @@ backend\.venv\Scripts\python.exe -m pytest backend/tests -v
 # 本地测试打包（保留 dist/AutoYaki/data/ 里的本机测试数据）
 pwsh -NoProfile -ExecutionPolicy Bypass -File desktop\build_win.ps1
 
-# 对外纯净发版（自动剔除 data/ 并导出零私人数据的 release/AutoYaki-V1.0-win64.zip）
-pwsh -NoProfile -ExecutionPolicy Bypass -File desktop\build_win.ps1 -Release -Version V1.0
+# 对外纯净发版（自动剔除 data/ 并导出零私人数据的 release/AutoYaki-V1.1-win64.zip）
+pwsh -NoProfile -ExecutionPolicy Bypass -File desktop\build_win.ps1 -Release -Version V1.1
 ```
 
 > 平时本地测试如果希望和默认目录彻底隔离，可设置环境变量 `AUTO_YAKI_DATA_DIR` 指向仓库外的独立文件夹。
@@ -74,7 +74,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File desktop\build_win.ps1 -Release -Ve
 ## 目录
 
 ```text
-backend/        Python 后端核心（FastAPI 守护服务、SQLite 状态机、串行流水线与外部引擎适配器）
+backend/        Python 后端核心（FastAPI 守护服务、SQLite 状态机、任务队列流水线与外部引擎适配器）
 frontend/       React + Vite + Material Design 3 桌面界面
 desktop/        Windows 桌面启动器（WebView2 + 系统托盘 + 单实例锁）、图标资源与打包脚本
 docs/           新手使用指南（USER_GUIDE.md）

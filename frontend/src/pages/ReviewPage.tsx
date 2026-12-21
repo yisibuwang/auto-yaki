@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type {
   BilibiliPartition,
+  NonokaSyncStatus,
   PublishMode,
   PublishTemplate,
   ReviewBundle,
   SystemStatus,
   VideoRecord,
 } from "../api/types";
+import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
 
 interface Props {
@@ -35,7 +37,10 @@ export const ReviewPage: React.FC<Props> = ({
   const activeId = selectedVideoId ?? candidates[0]?.id ?? null;
   const liveVideo = activeId != null ? videos.find((v) => v.id === activeId) : undefined;
 
+  const dialog = useDialog();
   const [bundle, setBundle] = useState<ReviewBundle | null>(null);
+  const [nonokaSync, setNonokaSync] = useState<NonokaSyncStatus | null>(null);
+  const [checkingSync, setCheckingSync] = useState(false);
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
   const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
   const [titleZh, setTitleZh] = useState("");
@@ -57,17 +62,33 @@ export const ReviewPage: React.FC<Props> = ({
       .catch(() => {});
   }, []);
 
+  const refreshNonokaSync = useCallback(async (videoId: number) => {
+    setCheckingSync(true);
+    try {
+      const sync = await api.getNonokaSyncStatus(videoId);
+      setNonokaSync(sync);
+      return sync;
+    } catch {
+      return null;
+    } finally {
+      setCheckingSync(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (activeId == null) {
       setBundle(null);
+      setNonokaSync(null);
       return;
     }
     let cancelled = false;
+    setNonokaSync(null);
     api
       .getReviewBundle(activeId)
       .then((data) => {
         if (cancelled) return;
         setBundle(data);
+        setNonokaSync(data.nonoka_sync ?? null);
         setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
         setDescZh(data.video.desc_zh || "");
         const boundTpl =
@@ -89,6 +110,16 @@ export const ReviewPage: React.FC<Props> = ({
       cancelled = true;
     };
   }, [activeId, templates]);
+
+  // Re-check Nonoka edits whenever user returns focus to Auto-Yaki
+  useEffect(() => {
+    if (activeId == null) return;
+    const onFocus = () => {
+      refreshNonokaSync(activeId);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [activeId, refreshNonokaSync]);
 
   const applyTemplate = (tplId: number) => {
     const tpl = templates.find((t) => t.id === tplId);
@@ -145,12 +176,45 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
+  const handleOpenFolder = async () => {
+    if (!bundle) return;
+    try {
+      await api.openVideoFolder(bundle.video.id);
+    } catch (err) {
+      onToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleOpenInNonoka = async () => {
     if (!bundle) return;
     setBusy(true);
     try {
-      const res = await api.openVideoInNonoka(bundle.video.id);
+      const latestStatus = await api.getSystemStatus().catch(() => system);
+      let restartIfRunning = false;
+      if (latestStatus?.nonoka_desktop_running) {
+        const choice = await dialog.choose({
+          title: "检测到 Nonoka Sub X 正在运行",
+          message: "Nonoka 启动后只在内存中读取一次首页列表；如果直接唤起窗口，可能暂时看不到新添加的视频。",
+          details: ["推荐「重启并刷新打开」：安全重启后首页会自动出现该视频并保留你的其他记录。"],
+          tone: "warning",
+          icon: "refresh",
+          actions: [
+            { id: "cancel", label: "取消", variant: "text" },
+            { id: "folder", label: "打开原片文件夹", variant: "outlined" },
+            { id: "focus", label: "仅唤起窗口", variant: "tonal" },
+            { id: "restart", label: "重启并刷新打开", variant: "filled" },
+          ],
+        });
+        if (!choice || choice === "cancel") return;
+        if (choice === "folder") {
+          await api.openVideoFolder(bundle.video.id);
+          return;
+        }
+        restartIfRunning = choice === "restart";
+      }
+      const res = await api.openVideoInNonoka(bundle.video.id, restartIfRunning);
       onToast(res.message);
+      await onRefresh();
     } catch (err) {
       onToast(`跳转 Nonoka 失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -158,12 +222,56 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
+  const handleRecolor = async (mode: "auto" | "sync_nonoka" | "force_recolor" = "auto") => {
+    if (!bundle) return;
+    setBusy(true);
+    try {
+      await api.recolorVideo(bundle.video.id, mode);
+      onToast(
+        mode === "sync_nonoka"
+          ? "已送回同步 Nonoka 字幕/剪辑并重新压制（保留你的精修内容）"
+          : mode === "force_recolor"
+            ? "已送回重新执行声纹分轨上色并压制"
+            : "已送回重配色压制（自动检测并保留 Nonoka 精修字幕与剪辑）"
+      );
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleUpload = async (dryRun: boolean, forceReupload = false) => {
     if (!bundle) return;
-    if (!dryRun && forceReupload) {
-      if (!window.confirm("该视频已投稿成功，确定要再次重复投稿至 B 站吗？")) {
-        return;
+    if (!dryRun && usingNonoka) {
+      const latestSync = await refreshNonokaSync(bundle.video.id);
+      if (latestSync?.has_changes) {
+        const choice = await dialog.choose({
+          title: "检测到 Nonoka 有未同步改动",
+          message: `${latestSync.message || "字幕或视频剪辑已发生变化"}。\n是否先同步这些改动并重新压制成品后再投稿？`,
+          tone: "warning",
+          icon: "warning",
+          actions: [
+            { id: "cancel", label: "取消", variant: "text" },
+            { id: "upload_anyway", label: "忽略改动直接上传", variant: "outlined" },
+            { id: "sync_rerender", label: "同步改动并重压", variant: "filled" },
+          ],
+        });
+        if (!choice || choice === "cancel") return;
+        if (choice === "sync_rerender") {
+          await handleRecolor("sync_nonoka");
+          return;
+        }
       }
+    }
+    if (!dryRun && forceReupload) {
+      const ok = await dialog.confirm({
+        title: "确认重复投稿",
+        message: "该视频已投稿成功，确定要再次重复投稿至 B 站吗？",
+        confirmLabel: "再次投稿",
+        tone: "warning",
+        icon: "warning",
+      });
+      if (!ok) return;
     }
     setBusy(true);
     try {
@@ -203,7 +311,15 @@ export const ReviewPage: React.FC<Props> = ({
 
   const handleCancelUpload = async () => {
     if (!bundle) return;
-    if (!window.confirm("确定中止当前正在进行的 B 站上传吗？")) return;
+    const ok = await dialog.confirm({
+      title: "中止 B 站上传",
+      message: "确定中止当前正在进行的 B 站上传吗？",
+      confirmLabel: "中止上传",
+      cancelLabel: "继续上传",
+      tone: "warning",
+      icon: "warning",
+    });
+    if (!ok) return;
     setBusy(true);
     try {
       await api.cancelVideo(bundle.video.id);
@@ -216,29 +332,19 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
-  const handleRecolor = async () => {
-    if (!bundle) return;
-    setBusy(true);
-    try {
-      await api.recolorVideo(bundle.video.id);
-      onToast("已送回重配色压制（将读取 Nonoka 最新精修字幕）");
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleRepairMissingAi = async () => {
     if (!bundle) return;
-    if (
-      !window.confirm(
-        "确定对该视频执行分片质检并补跑缺失字幕吗？\n\n" +
-          "• 已完整转写的分片将直接跳过（不重复消耗额度）\n" +
-          "• 仅对检测到字幕大段缺失的分片自动跳过卡死毒点并切短补跑，随后自动重配色压制"
-      )
-    ) {
-      return;
-    }
+    const ok = await dialog.confirm({
+      title: "质检并补跑缺失字幕",
+      message: "确定对该视频执行分片质检并补跑缺失字幕吗？",
+      details: [
+        "已完整转写的分片将直接跳过（不重复消耗额度）",
+        "仅对检测到字幕大段缺失的分片自动跳过卡死毒点并切短补跑，随后自动重配色压制",
+      ],
+      confirmLabel: "开始补跑",
+      icon: "refresh",
+    });
+    if (!ok) return;
     setBusy(true);
     try {
       await api.retryVideo(bundle.video.id, "QUEUED_AI", false);
@@ -291,7 +397,7 @@ export const ReviewPage: React.FC<Props> = ({
         <div className="md-card outlined" style={{ textAlign: "center", padding: 48 }}>
           <h3 className="md-card-title">当前没有待审片视频</h3>
           <p className="md-card-subtitle">
-            当串行流水线完成 AI 听译、分色硬压与文案生成后，视频会自动进入此工作台等待确认。
+            当任务队列完成 AI 听译、分色硬压与文案生成后，视频会自动进入此工作台等待确认。
           </p>
         </div>
       ) : (
@@ -299,22 +405,74 @@ export const ReviewPage: React.FC<Props> = ({
           {/* Left: Visual Media & Sample Subtitles */}
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <div className="md-card outlined">
-              <div className="md-row-between" style={{ marginBottom: 10 }}>
+              <div className="md-row-between" style={{ marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
                 <h3 className="md-card-title" style={{ margin: 0 }}>
                   封面与成品预览
                 </h3>
-                {usingNonoka && (
+                <div className="md-row" style={{ gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    className="md-btn tonal sm"
+                    className="md-btn text sm"
                     disabled={busy}
-                    onClick={handleOpenInNonoka}
+                    onClick={handleOpenFolder}
                   >
-                    <Icon name="open" size={15} />
-                    在 Nonoka Sub X 中打开编辑
+                    <Icon name="folder" size={15} />
+                    打开目录
                   </button>
-                )}
+                  {usingNonoka && (
+                    <button
+                      type="button"
+                      className="md-btn tonal sm"
+                      disabled={busy}
+                      onClick={handleOpenInNonoka}
+                    >
+                      <Icon name="open" size={15} />
+                      在 Nonoka Sub X 中打开编辑
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {usingNonoka && nonokaSync?.has_changes && (
+                <div
+                  className="md-banner warning"
+                  style={{
+                    marginBottom: 12,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    flexDirection: "column",
+                    alignItems: "stretch",
+                    gap: 8,
+                  }}
+                >
+                  <div className="md-row" style={{ gap: 8, alignItems: "flex-start" }}>
+                    <Icon name="warning" size={18} />
+                    <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+                      <strong>检测到 Nonoka 有未同步改动：</strong>
+                      {nonokaSync.message || "字幕或视频长度已变化"}
+                    </div>
+                  </div>
+                  <div className="md-row" style={{ justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="md-btn text sm"
+                      disabled={busy || checkingSync}
+                      onClick={() => refreshNonokaSync(bundle.video.id)}
+                    >
+                      <Icon name="refresh" size={14} className={checkingSync ? "md-spin" : undefined} />
+                      刷新检测
+                    </button>
+                    <button
+                      type="button"
+                      className="md-btn filled sm"
+                      disabled={busy || isUploading}
+                      onClick={() => handleRecolor("sync_nonoka")}
+                    >
+                      同步 Nonoka 改动并重压
+                    </button>
+                  </div>
+                </div>
+              )}
               {bundle.files["cover_marked.jpg"] || bundle.files["source.jpg"] ? (
                 <img
                   src={`/api/videos/${bundle.video.id}/media/${
@@ -634,8 +792,13 @@ export const ReviewPage: React.FC<Props> = ({
               >
                 质检补跑缺段
               </button>
-              <button className="md-btn text" disabled={busy || isUploading} onClick={handleRecolor}>
-                精修后重配色压制
+              <button
+                className="md-btn text"
+                disabled={busy || isUploading}
+                onClick={() => handleRecolor(nonokaSync?.has_changes ? "sync_nonoka" : "auto")}
+                title="自动检测 Nonoka 精修字幕/剪辑并重新压制（未修改时可重新执行声纹上色）"
+              >
+                {nonokaSync?.has_changes ? "同步改动并重压" : "精修后重配色压制"}
               </button>
               <button className="md-btn outlined" disabled={busy || isUploading} onClick={handleSaveMeta}>
                 保存修改

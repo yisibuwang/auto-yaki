@@ -8,6 +8,7 @@ import type {
   VoiceprintRecord,
   Vtuber,
 } from "../api/types";
+import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
 import { VtuberAvatar } from "../components/VtuberAvatar";
 import { oshiTonalStyle } from "../theme/color";
@@ -41,6 +42,7 @@ const EMPTY_FORM = {
 };
 
 export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) => {
+  const dialog = useDialog();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -269,7 +271,15 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const removeVtb = async (v: Vtuber) => {
-    if (!window.confirm(`确定删除 ${v.name} 的监控档案吗？（已下载视频记录会保留）`)) return;
+    const ok = await dialog.confirm({
+      title: "删除 VTB 档案",
+      message: `确定删除 ${v.name} 的监控档案吗？`,
+      details: ["已下载的视频记录与字幕文件会继续保留"],
+      confirmLabel: "删除档案",
+      tone: "danger",
+      icon: "delete",
+    });
+    if (!ok) return;
     await api.deleteVtuber(v.id);
     onToast(`已删除 ${v.name}`);
     await onRefresh();

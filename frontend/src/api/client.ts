@@ -8,6 +8,7 @@ import type {
   NonokaCapabilities,
   NonokaKnowledgeEntry,
   NonokaSettingsSnapshot,
+  NonokaSyncStatus,
   PublishMode,
   PublishTemplate,
   RenderEstimateResult,
@@ -129,7 +130,10 @@ export const api = {
       method: "POST",
     });
   },
-  recolorVideo: (id: number) => req<VideoRecord>(`/api/videos/${id}/recolor`, { method: "POST" }),
+  recolorVideo: (id: number, mode: "auto" | "sync_nonoka" | "force_recolor" = "auto") =>
+    req<VideoRecord>(`/api/videos/${id}/recolor?mode=${encodeURIComponent(mode)}`, { method: "POST" }),
+  getNonokaSyncStatus: (id: number) =>
+    req<NonokaSyncStatus>(`/api/videos/${id}/nonoka-sync-status`),
   cancelVideo: (id: number) =>
     req<{ video_id: number; status: string; was_active: boolean }>(`/api/videos/${id}/cancel`, {
       method: "POST",
@@ -177,11 +181,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  openVideoInNonoka: (id: number) =>
-    req<{ registered: boolean; nonoka_media_id: string; launched: boolean; desktop_exe: string; message: string }>(
-      `/api/videos/${id}/open-in-nonoka`,
-      { method: "POST" }
-    ),
+  openVideoInNonoka: (id: number, restartIfRunning = false) =>
+    req<{
+      registered: boolean;
+      nonoka_media_id: string;
+      launched: boolean;
+      was_running?: boolean;
+      restarted?: boolean;
+      desktop_exe: string;
+      message: string;
+    }>(`/api/videos/${id}/open-in-nonoka`, {
+      method: "POST",
+      body: JSON.stringify({ restart_if_running: restartIfRunning }),
+    }),
+  openVideoFolder: (id: number) =>
+    req<{ opened: boolean; path: string }>(`/api/videos/${id}/open-folder`, {
+      method: "POST",
+    }),
 
   resolveYoutubeChannel: (input: string) =>
     req<{ channel_id: string; channel_url: string; name: string; avatar_url?: string }>(

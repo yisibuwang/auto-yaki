@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
+import { useDialog } from "../components/ConfirmDialog";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
 import { VideoStatusPill } from "../components/StatusPill";
@@ -50,6 +51,7 @@ export const QueuePage: React.FC<Props> = ({
   onOpenReview,
   onToast,
 }) => {
+  const dialog = useDialog();
   const [filter, setFilter] = useState("all");
   const [showUrlForm, setShowUrlForm] = useState(false);
   const [urlInput, setUrlInput] = useState("");
@@ -153,15 +155,17 @@ export const QueuePage: React.FC<Props> = ({
   };
 
   const handleRepairAi = async (v: VideoRecord) => {
-    if (
-      !window.confirm(
-        `确定对「${v.title_zh || v.title_orig || v.video_id}」执行 AI 分片质检与补跑吗？\n\n` +
-          `• 已完整转写的分片会直接命中缓存跳过（不重复消耗额度）\n` +
-          `• 若发现某分片字幕大段缺失，将自动跳过卡死毒点并切短补跑，随后重新分色压制`
-      )
-    ) {
-      return;
-    }
+    const ok = await dialog.confirm({
+      title: "质检并补跑缺失字幕",
+      message: `确定对「${v.title_zh || v.title_orig || v.video_id}」执行 AI 分片质检与补跑吗？`,
+      details: [
+        "已完整转写的分片会直接命中缓存跳过（不重复消耗额度）",
+        "若发现某分片字幕大段缺失，将自动跳过卡死毒点并切短补跑，随后重新分色压制",
+      ],
+      confirmLabel: "开始补跑",
+      icon: "refresh",
+    });
+    if (!ok) return;
     try {
       await api.retryVideo(v.id, "QUEUED_AI", false);
       onToast(`已加入分片质检补跑队列（复用健康分片缓存）：${v.video_id}`);
@@ -172,9 +176,16 @@ export const QueuePage: React.FC<Props> = ({
   };
 
   const handleCancel = async (v: VideoRecord) => {
-    if (!window.confirm(`确定取消任务「${v.title_zh || v.title_orig || v.video_id}」吗？\n（已完成的 Nonoka 阶段缓存仍会保留，后续可续跑）`)) {
-      return;
-    }
+    const ok = await dialog.confirm({
+      title: "取消当前任务",
+      message: `确定取消任务「${v.title_zh || v.title_orig || v.video_id}」吗？`,
+      details: ["已完成的 AI 阶段缓存仍会保留，后续可随时断点续跑"],
+      confirmLabel: "取消任务",
+      cancelLabel: "继续执行",
+      tone: "warning",
+      icon: "warning",
+    });
+    if (!ok) return;
     try {
       const res = await api.cancelVideo(v.id);
       onToast(
@@ -190,10 +201,17 @@ export const QueuePage: React.FC<Props> = ({
 
   const handleDelete = async (v: VideoRecord) => {
     const cleanFiles = (v.status === "FAILED" || v.status === "SKIPPED") && !v.keep_forever;
-    const msg = cleanFiles
-      ? `确定删除任务「${v.title_zh || v.title_orig || v.video_id}」并清理其本地缓存文件吗？`
-      : `确定从队列移除记录「${v.title_zh || v.title_orig || v.video_id}」吗？（不会删除已成品目录）`;
-    if (!window.confirm(msg)) return;
+    const ok = await dialog.confirm({
+      title: cleanFiles ? "删除任务并清理缓存" : "移除任务记录",
+      message: cleanFiles
+        ? `确定删除任务「${v.title_zh || v.title_orig || v.video_id}」并清理其本地缓存文件吗？`
+        : `确定从队列移除记录「${v.title_zh || v.title_orig || v.video_id}」吗？`,
+      details: cleanFiles ? ["本地缓存目录将被删除，此操作不可撤销"] : ["不会删除已成品目录"],
+      confirmLabel: cleanFiles ? "删除并清理" : "移除记录",
+      tone: "danger",
+      icon: "delete",
+    });
+    if (!ok) return;
     try {
       const res = await api.deleteVideo(v.id, cleanFiles);
       onToast(res.files_deleted ? `已删除任务并清理缓存：${v.video_id}` : `已移除任务记录：${v.video_id}`);
@@ -207,8 +225,8 @@ export const QueuePage: React.FC<Props> = ({
     <div className="md-page-inner">
       <div className="md-row-between" style={{ flexWrap: "wrap" }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 22 }}>串行任务队列</h2>
-          <p className="md-card-subtitle">严格单任务执行，支持断点重试、改色重压与跳转审片台。</p>
+          <h2 style={{ margin: 0, fontSize: 22 }}>任务队列</h2>
+          <p className="md-card-subtitle">按顺序逐个处理任务，支持断点续跑、改色重压与跳转审片台。</p>
         </div>
         <div className="md-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <button

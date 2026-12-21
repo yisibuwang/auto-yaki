@@ -9,6 +9,7 @@ import type {
   SystemStatus,
   VideoRecord,
 } from "../api/types";
+import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
 import { VideoStatusPill } from "../components/StatusPill";
 
@@ -51,6 +52,7 @@ export const BilibiliPage: React.FC<Props> = ({
   onGoEnvironment,
   onToast,
 }) => {
+  const dialog = useDialog();
   // Bilibili account login (QR code + manual cookies.json)
   const [loginMethod, setLoginMethod] = useState<"qr" | "manual">("qr");
   const [biliCookieStatus, setBiliCookieStatus] = useState<CookieStatusItem | null>(null);
@@ -282,7 +284,14 @@ export const BilibiliPage: React.FC<Props> = ({
   };
 
   const handleDeleteTemplate = async (id: number) => {
-    if (!window.confirm("确定删除该 B 站发布模板吗？")) return;
+    const ok = await dialog.confirm({
+      title: "删除发布模板",
+      message: "确定删除该 B 站发布模板吗？",
+      confirmLabel: "删除模板",
+      tone: "danger",
+      icon: "delete",
+    });
+    if (!ok) return;
     await api.deletePublishTemplate(id);
     if (editingTplId === id) {
       resetTemplateForm();

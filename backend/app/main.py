@@ -75,6 +75,7 @@ def create_app(
         if start_background:
             worker.start()
             scheduler.start()
+            scheduler.trigger_startup_poll_async(delay_sec=2.5, stop_event=avatar_stop)
 
             def _backfill_avatars() -> None:
                 try:
@@ -100,7 +101,7 @@ def create_app(
             worker.stop()
             nonoka_sessions.shutdown()
 
-    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

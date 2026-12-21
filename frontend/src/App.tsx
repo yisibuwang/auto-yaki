@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, connectEventStream } from "./api/client";
 import type {
   AppUpdateState,
@@ -9,6 +9,7 @@ import type {
   Vtuber,
 } from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
+import { OnboardingDepsDialog, buildDependencyChecks } from "./components/OnboardingDepsDialog";
 import { NonokaStatusPill } from "./components/StatusPill";
 import { AboutPage } from "./pages/AboutPage";
 import { BilibiliPage } from "./pages/BilibiliPage";
@@ -67,6 +68,8 @@ export const App: React.FC = () => {
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [toast, setToast] = useState<string>("");
   const [polling, setPolling] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const onboardingCheckedRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -167,6 +170,18 @@ export const App: React.FC = () => {
       if (st.update_state && st.update_state.state !== "idle") {
         setUpdateState(st.update_state);
       }
+      if (!onboardingCheckedRef.current) {
+        onboardingCheckedRef.current = true;
+        if (!st.onboarding?.dep_check_dismissed) {
+          const checks = buildDependencyChecks(st);
+          const hasMissing = checks.some((item) => !item.ready);
+          if (hasMissing) {
+            setOnboardingOpen(true);
+          } else {
+            api.saveSettings({ onboarding: { dep_check_dismissed: true } }).catch(() => {});
+          }
+        }
+      }
       setVtubers(vtbs);
       setVideos(vids);
     } catch (err) {
@@ -214,6 +229,13 @@ export const App: React.FC = () => {
           return { ...prev, worker: nextWorker };
         });
       }
+      if (ev.type === "monitor.polled" && ev.payload?.source === "startup") {
+        const disc = ev.payload?.discovered as Record<string, string[]> | undefined;
+        const total = disc ? Object.values(disc).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0) : 0;
+        if (total > 0) {
+          showToast(`启动自动追更完成：发现 ${total} 条新视频已加入任务队列`);
+        }
+      }
       if (
         [
           "task.started",
@@ -242,10 +264,10 @@ export const App: React.FC = () => {
     if (!system) return;
     if (system.worker.paused) {
       await api.resumeQueue();
-      showToast("已恢复串行队列");
+      showToast("已恢复任务队列");
     } else {
       await api.pauseQueue();
-      showToast("已暂停串行队列");
+      showToast("已暂停任务队列");
     }
     await refreshAll();
   };
@@ -396,7 +418,7 @@ export const App: React.FC = () => {
                         </strong>
                         <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.92 }}>
                           {updateState?.message ||
-                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.0"}）${
+                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.1"}）${
                               updateInfo?.release_name ? `· ${updateInfo.release_name}` : ""
                             }`}
                         </span>
@@ -601,6 +623,21 @@ export const App: React.FC = () => {
           </div>
         </main>
       </div>
+
+      {onboardingOpen && system && (
+        <OnboardingDepsDialog
+          system={system}
+          onGoEnvironment={() => {
+            setOnboardingOpen(false);
+            api.saveSettings({ onboarding: { dep_check_dismissed: true } }).catch(() => {});
+            setTab("environment");
+          }}
+          onDismiss={() => {
+            setOnboardingOpen(false);
+            api.saveSettings({ onboarding: { dep_check_dismissed: true } }).catch(() => {});
+          }}
+        />
+      )}
 
       {toast && <div className="md-snackbar">{toast}</div>}
     </div>

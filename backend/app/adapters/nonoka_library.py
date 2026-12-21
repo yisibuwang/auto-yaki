@@ -161,11 +161,14 @@ def register_in_nonoka_library(
 
     # Replace existing matching id or fingerprint, else prepend at top of Home Library.
     # Always preserve `media_id` so the entry matches the thumbnail & saved EditDocument.
+    result_entry: dict[str, Any] = new_entry
     replaced = False
     for idx, existing in enumerate(entries):
         if existing.get("id") == media_id or (fp and existing.get("fingerprint") == fp):
             new_entry["addedAt"] = int(existing.get("addedAt") or now_ms)
-            entries[idx] = {**existing, **new_entry}
+            merged = {**existing, **new_entry}
+            entries[idx] = merged
+            result_entry = merged
             replaced = True
             break
     if not replaced:
@@ -174,7 +177,7 @@ def register_in_nonoka_library(
     tmp_path = index_path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(index_path)
-    return new_entry
+    return result_entry
 
 
 def write_nonoka_document(
@@ -292,6 +295,47 @@ def find_nonoka_desktop_exe(configured_exe: str = "", nonoka_data_dir: str = "")
         except ImportError:
             pass
     return None
+
+
+def terminate_nonoka_desktop(desktop_exe: str = "", timeout_sec: float = 5.0) -> bool:
+    """Gracefully terminate running Nonoka Sub X desktop processes so library.json reloads on relaunch."""
+    import psutil
+
+    from .nonoka_detector import list_nonoka_desktop_processes
+
+    procs = list_nonoka_desktop_processes(desktop_exe=desktop_exe)
+    if not procs:
+        return False
+    for proc in procs:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    _gone, alive = psutil.wait_procs(procs, timeout=max(0.5, float(timeout_sec)))
+    for proc in alive:
+        try:
+            proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    if alive:
+        psutil.wait_procs(alive, timeout=1.5)
+    return True
+
+
+def open_path_in_explorer(target: Path) -> None:
+    """Open a folder (or reveal a file inside Windows Explorer)."""
+    resolved = target.resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"路径不存在：{resolved}")
+    if sys.platform == "win32":
+        if resolved.is_file():
+            subprocess.Popen(["explorer", f"/select,{resolved}"])
+        else:
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(resolved)] if resolved.is_file() else ["open", str(resolved)])
+    else:
+        subprocess.Popen(["xdg-open", str(resolved.parent if resolved.is_file() else resolved)])
 
 
 def launch_nonoka_desktop(exe_path: Path) -> None:

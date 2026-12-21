@@ -107,7 +107,7 @@ export const DashboardPage: React.FC<Props> = ({
           style={{ ["--stagger" as string]: 1 }}
         >
           <div className="md-row-between">
-            <p className="md-card-subtitle">串行处理队列（单并发）</p>
+            <p className="md-card-subtitle">任务队列</p>
             <button
               className="md-btn text sm"
               style={{ height: 26, padding: "0 8px" }}
@@ -121,7 +121,7 @@ export const DashboardPage: React.FC<Props> = ({
             {processing.length}
           </h2>
           <span className="md-card-subtitle">
-            {system?.worker.paused ? "队列已暂停" : hasActiveTask ? "串行处理中" : "空闲待命中"}
+            {system?.worker.paused ? "队列已暂停" : hasActiveTask ? "正在处理" : "空闲待命中"}
           </span>
         </div>
 
@@ -184,7 +184,7 @@ export const DashboardPage: React.FC<Props> = ({
               <p className="md-card-subtitle" style={{ maxWidth: 560 }}>
                 {vtubers.length === 0
                   ? "添加第一位关注的 VTB 频道与应援色后，系统将定时追更；一旦有新视频进入下载、听译或审片阶段，对应的任务卡片会自动浮现。"
-                  : `已开启 ${vtubers.filter((v) => v.enabled).length} 个频道监控。发现新更新或点击右上角「立即追更」后，串行进度卡与待审片入口会自动出现。`}
+                  : `已开启 ${vtubers.filter((v) => v.enabled).length} 个频道监控。发现新更新或点击右上角「立即追更」后，任务进度卡与待审片入口会自动出现。`}
               </p>
             </div>
           </div>
@@ -220,7 +220,7 @@ export const DashboardPage: React.FC<Props> = ({
         <div className="md-card outlined md-card-reveal">
           <div className="md-row-between" style={{ marginBottom: 14 }}>
             <div>
-              <h3 className="md-card-title">当前串行任务（Concurrency = 1）</h3>
+              <h3 className="md-card-title">当前进行中的任务</h3>
               <p className="md-card-subtitle">
                 {activeVideo
                   ? `${activeVideo.title_zh || activeVideo.title_orig || activeVideo.video_id}`

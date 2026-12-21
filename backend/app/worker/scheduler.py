@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from ..config import AppConfig
@@ -20,6 +22,7 @@ class PollScheduler:
         self.events = events
         self._scheduler = BackgroundScheduler(daemon=True)
         self._started = False
+        self._poll_lock = threading.Lock()
 
     def get_monitor_config(self) -> dict[str, int]:
         raw = self.repo.get_setting("monitor", {}) or {}
@@ -76,27 +79,69 @@ class PollScheduler:
             self._scheduler.shutdown(wait=False)
             self._started = False
 
-    def trigger_poll_now(self) -> dict[str, list[str]]:
-        proxy = resolve_effective_proxy(self.repo)
-        dl_cfg = self.repo.get_setting("download", {}) or {}
-        mon = self.get_monitor_config()
-        yt_dlp_bin = resolve_tool_executable(
-            "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
-        ) or "yt-dlp"
-        in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-        cookies_file = str(dl_cfg.get("cookies_file") or "")
-        if not cookies_file and in_app_cookies.is_file():
-            cookies_file = str(in_app_cookies)
-        monitor = YouTubeMonitor(
-            self.repo,
-            yt_dlp_bin=yt_dlp_bin,
-            proxy=proxy,
-            cookies_file=cookies_file,
-            cooldown_minutes=mon["post_stream_cooldown_minutes"],
-        )
-        summary = monitor.poll_all()
-        self.events.publish("monitor.polled", {"discovered": summary})
-        return summary
+    def trigger_poll_now(
+        self,
+        *,
+        skip_if_busy: bool = False,
+        source: str = "manual",
+    ) -> dict[str, list[str]]:
+        if skip_if_busy:
+            if not self._poll_lock.acquire(blocking=False):
+                return {}
+        else:
+            self._poll_lock.acquire()
+        try:
+            proxy = resolve_effective_proxy(self.repo)
+            dl_cfg = self.repo.get_setting("download", {}) or {}
+            mon = self.get_monitor_config()
+            yt_dlp_bin = resolve_tool_executable(
+                "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
+            ) or "yt-dlp"
+            in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
+            cookies_file = str(dl_cfg.get("cookies_file") or "")
+            if not cookies_file and in_app_cookies.is_file():
+                cookies_file = str(in_app_cookies)
+            monitor = YouTubeMonitor(
+                self.repo,
+                yt_dlp_bin=yt_dlp_bin,
+                proxy=proxy,
+                cookies_file=cookies_file,
+                cooldown_minutes=mon["post_stream_cooldown_minutes"],
+            )
+            summary = monitor.poll_all()
+            self.events.publish("monitor.polled", {"discovered": summary, "source": source})
+            return summary
+        finally:
+            self._poll_lock.release()
+
+    def trigger_startup_poll_async(
+        self,
+        *,
+        delay_sec: float = 2.5,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Run one automatic YouTube channel poll shortly after app startup if any VTuber is enabled."""
+
+        def _worker() -> None:
+            if delay_sec > 0:
+                if stop_event is not None:
+                    if stop_event.wait(delay_sec):
+                        return
+                else:
+                    threading.Event().wait(delay_sec)
+            if stop_event is not None and stop_event.is_set():
+                return
+            try:
+                if not any(v.enabled for v in self.repo.list_vtubers()):
+                    return
+                self.trigger_poll_now(skip_if_busy=True, source="startup")
+            except Exception as exc:  # noqa: BLE001 - never crash startup on transient network error
+                self.events.publish(
+                    "monitor.poll_error",
+                    {"source": "startup", "error": str(exc)},
+                )
+
+        threading.Thread(target=_worker, name="startup-poll", daemon=True).start()
 
     def trigger_cleanup_now(self) -> dict[str, object]:
         cleaner = DiskCleaner(self.repo, self.config.videos_dir)

@@ -33,7 +33,7 @@ import httpx
 from .process import hidden_subprocess_kwargs
 from .proxy import apply_httpx_proxy_kwargs
 
-APP_VERSION = "V1.0"
+APP_VERSION = "V1.1"
 GITHUB_REPO = "yisibuwang/auto-yaki"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
