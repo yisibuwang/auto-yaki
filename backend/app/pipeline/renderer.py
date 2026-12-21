@@ -13,7 +13,7 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from .nonoka_sync import JOIN_FADE_SEC, pieces_duration
 
 _TIME_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})")
@@ -379,10 +379,7 @@ class VideoRenderer:
         def _watch() -> None:
             while proc.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    terminate_process_tree(proc)
                     return
                 now_m = time.monotonic()
                 with watch_lock:
@@ -390,18 +387,12 @@ class VideoRenderer:
                 if stall_sec > 0 and idle > stall_sec:
                     with watch_lock:
                         watch_state["timeout_reason"] = "stall"
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    terminate_process_tree(proc)
                     return
                 if deadline is not None and now_m > deadline:
                     with watch_lock:
                         watch_state["timeout_reason"] = "total"
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    terminate_process_tree(proc)
                     return
                 time.sleep(0.25)
 
@@ -430,7 +421,11 @@ class VideoRenderer:
                 proc.stderr.close()
             except OSError:
                 pass
-            rc = proc.wait(timeout=15)
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc, timeout_sec=1.0)
+                rc = proc.wait(timeout=5)
         if cancel_event is not None and cancel_event.is_set():
             raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
         reason = str(watch_state["timeout_reason"])

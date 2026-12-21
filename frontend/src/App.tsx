@@ -236,12 +236,30 @@ export const App: React.FC = () => {
           showToast(`启动自动追更完成：发现 ${total} 条新视频已加入任务队列`);
         }
       }
+      if (ev.type === "task.paused") {
+        const vid = typeof ev.payload?.video_id === "number" ? ev.payload.video_id : null;
+        setSystem((prev) => {
+          if (!prev) return prev;
+          if (vid != null && prev.worker.active_video_id !== vid) return prev;
+          return {
+            ...prev,
+            worker: {
+              ...prev.worker,
+              active_video_id: null,
+              active_stage: "",
+              active_progress: 0,
+              active_line: "",
+            },
+          };
+        });
+      }
       if (
         [
           "task.started",
           "task.completed",
           "task.failed",
           "task.cancelled",
+          "task.paused",
           "task.retry_scheduled",
           "task.auto_retried",
           "upload.auto_skipped",
@@ -262,14 +280,25 @@ export const App: React.FC = () => {
 
   const handleTogglePause = async () => {
     if (!system) return;
-    if (system.worker.paused) {
-      await api.resumeQueue();
-      showToast("已恢复任务队列");
-    } else {
-      await api.pauseQueue();
-      showToast("已暂停任务队列");
+    try {
+      if (system.worker.paused) {
+        await api.resumeQueue();
+        showToast("已恢复任务队列");
+      } else {
+        const activeStage = (system.worker.active_stage || "").split(":")[0];
+        await api.pauseQueue();
+        if (activeStage === "download") {
+          showToast("已暂停任务队列并停止当前下载（恢复后自动断点续下）");
+        } else if (activeStage) {
+          showToast("已暂停任务队列（当前阶段完成后停止）");
+        } else {
+          showToast("已暂停任务队列");
+        }
+      }
+      await refreshAll();
+    } catch (err) {
+      showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    await refreshAll();
   };
 
   const handlePollNow = async () => {

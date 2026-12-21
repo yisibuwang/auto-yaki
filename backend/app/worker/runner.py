@@ -50,7 +50,12 @@ from ..pipeline.ass_colorizer import (
     render_document_to_srt,
     sample_subtitle_lines,
 )
-from ..pipeline.downloader import DownloadCancelledError, DownloadConfig, YouTubeDownloader
+from ..pipeline.downloader import (
+    DownloadCancelledError,
+    DownloadConfig,
+    DownloadPausedError,
+    YouTubeDownloader,
+)
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
 from ..pipeline.nonoka_sync import (
     compute_document_hash,
@@ -231,6 +236,7 @@ class SerialWorker:
         self._nonoka_sessions = nonoka_sessions or NonokaSessionManager()
         self._stop_event = threading.Event()
         self._paused = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_video_id: int | None = None
         self._active_stage: str = ""
@@ -239,6 +245,8 @@ class SerialWorker:
         self._active_ai_adapter: SubtitleEngineAdapter | None = None
         self._active_ai_task_id: str = ""
         self._active_stage_cancel: threading.Event | None = None
+        self._active_stage_pause: threading.Event | None = None
+        self._active_stage_done: threading.Event | None = None
         self._cancel_requested: set[int] = set()
         self._active_upload: dict[str, Any] | None = None
         self._upload_cancel_events: dict[int, threading.Event] = {}
@@ -253,6 +261,7 @@ class SerialWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         with self._lock:
             if self._active_stage_cancel is not None:
                 self._active_stage_cancel.set()
@@ -263,11 +272,28 @@ class SerialWorker:
             self._thread = None
 
     def pause(self) -> None:
-        self._paused.set()
-        self.events.publish("worker.state", {"paused": True})
+        with self._lock:
+            self._paused.set()
+            stage_pause_evt = self._active_stage_pause
+            stage_done_evt = self._active_stage_done
+            active_vid = self._active_video_id
+            active_stage = self._active_stage
+        if stage_pause_evt is not None:
+            stage_pause_evt.set()
+        self.events.publish(
+            "worker.state",
+            {
+                "paused": True,
+                "pausing_video_id": active_vid if stage_pause_evt is not None else None,
+                "pausing_stage": active_stage if stage_pause_evt is not None else "",
+            },
+        )
+        if stage_done_evt is not None:
+            stage_done_evt.wait(timeout=2.0)
 
     def resume(self) -> None:
         self._paused.clear()
+        self._wake_event.set()
         self.events.publish("worker.state", {"paused": False})
 
     def snapshot(self) -> dict[str, Any]:
@@ -338,6 +364,8 @@ class SerialWorker:
                 self._active_ai_adapter = None
                 self._active_ai_task_id = ""
                 self._active_stage_cancel = None
+                self._active_stage_pause = None
+                self._active_stage_done = None
 
     def cancel_video(self, video_row_id: int) -> dict[str, Any]:
         """Cancel a queued, uploading, or currently running video task cleanly."""
@@ -556,17 +584,20 @@ class SerialWorker:
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             if self._paused.is_set():
-                time.sleep(self._poll_sleep_sec)
+                self._wake_event.wait(self._poll_sleep_sec)
+                self._wake_event.clear()
                 continue
             try:
                 self.repo.promote_ready_cooldowns()
                 self.promote_ready_retries()
                 processed = self.run_once()
                 if not processed:
-                    time.sleep(self._poll_sleep_sec)
+                    self._wake_event.wait(self._poll_sleep_sec)
+                    self._wake_event.clear()
             except Exception as exc:  # noqa: BLE001
                 self.events.publish("worker.error", {"message": str(exc)})
-                time.sleep(self._poll_sleep_sec)
+                self._wake_event.wait(self._poll_sleep_sec)
+                self._wake_event.clear()
 
     def run_once(self) -> bool:
         """Execute at most one pipeline stage strictly serially; returns True if work was done."""
@@ -625,10 +656,23 @@ class SerialWorker:
         )
         downloader = YouTubeDownloader(dl_cfg)
         stage_cancel = threading.Event()
+        stage_pause = threading.Event()
+        stage_done = threading.Event()
+        last_dl_pct = 0.0
         with self._lock:
             self._active_stage_cancel = stage_cancel
+            self._active_stage_pause = stage_pause
+            self._active_stage_done = stage_done
+            if video.id in self._cancel_requested or self._stop_event.is_set():
+                stage_cancel.set()
+            if self._paused.is_set():
+                stage_pause.set()
         try:
             def _progress(pct: float, line: str) -> None:
+                nonlocal last_dl_pct
+                if stage_cancel.is_set() or stage_pause.is_set():
+                    return
+                last_dl_pct = pct
                 self._set_active(video.id, "download", pct, line)
                 self.events.publish(
                     "task.progress",
@@ -640,6 +684,7 @@ class SerialWorker:
                 work_dir,
                 on_progress=_progress,
                 cancel_event=stage_cancel,
+                pause_event=stage_pause,
             )
             # Backfill missing duration/title/description from downloaded info.json or ffprobe
             patch_fields: dict[str, Any] = {
@@ -680,7 +725,51 @@ class SerialWorker:
                 },
             )
             return True
+        except DownloadPausedError as exc:
+            with self._lock:
+                user_cancelled = video.id in self._cancel_requested
+            if user_cancelled:
+                cancel_msg = "视频下载已由用户取消"
+                self.repo.update_video(video.id, status=VideoStatus.SKIPPED, next_retry_at="", error_msg=cancel_msg)
+                self.repo.finish_task_run(run.id, status="cancelled", progress_pct=last_dl_pct, error_detail=cancel_msg)
+                self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": cancel_msg})
+                return True
+            self.repo.update_video(
+                video.id,
+                status=VideoStatus.QUEUED_DOWNLOAD,
+                work_dir=str(work_dir),
+                next_retry_at="",
+                error_msg="",
+            )
+            self.repo.finish_task_run(run.id, status="paused", progress_pct=last_dl_pct, error_detail=str(exc))
+            self.events.publish(
+                "task.paused",
+                {
+                    "video_id": video.id,
+                    "stage": "download",
+                    "progress_pct": last_dl_pct,
+                    "message": "视频下载已暂停（恢复队列后将自动断点续下）",
+                },
+            )
+            return True
         except DownloadCancelledError as exc:
+            with self._lock:
+                user_cancelled = video.id in self._cancel_requested
+            if self._stop_event.is_set() and not user_cancelled:
+                self.repo.update_video(
+                    video.id,
+                    status=VideoStatus.QUEUED_DOWNLOAD,
+                    work_dir=str(work_dir),
+                    next_retry_at="",
+                    error_msg="",
+                )
+                self.repo.finish_task_run(
+                    run.id,
+                    status="interrupted",
+                    progress_pct=last_dl_pct,
+                    error_detail="Worker stopped during download",
+                )
+                return True
             self.repo.update_video(video.id, status=VideoStatus.SKIPPED, next_retry_at="", error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
             self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": str(exc)})
@@ -692,6 +781,7 @@ class SerialWorker:
             with self._lock:
                 self._cancel_requested.discard(video.id)
             self._set_active(None, "", 0.0)
+            stage_done.set()
 
     # ------------------------------------------------------------------
     # Stage 2: External Nonoka Sub X / FineSub AI Transcription & Diarization
@@ -1981,6 +2071,8 @@ class SerialWorker:
         stage_cancel = threading.Event()
         with self._lock:
             self._active_stage_cancel = stage_cancel
+            if video.id in self._cancel_requested or self._stop_event.is_set():
+                stage_cancel.set()
         try:
             def _progress(pct: float, line: str) -> None:
                 self._set_active(video.id, "render", pct, line)

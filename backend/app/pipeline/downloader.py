@@ -13,14 +13,46 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from ..system.proxy import ytdlp_proxy_args
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+_FORMAT_INTERMEDIATE_RE = re.compile(r"^source\.f[A-Za-z0-9_-]+\.", re.IGNORECASE)
 
 
 class DownloadCancelledError(RuntimeError):
     """Raised when an active yt-dlp download is cancelled by the user or app shutdown."""
+
+
+class DownloadPausedError(RuntimeError):
+    """Raised when an active yt-dlp download is paused by the user."""
+
+
+def _cleanup_partial_merge_output(work_dir: Path) -> None:
+    """Remove incomplete temp/merge outputs while preserving `.part`/`.ytdl`/`source.f*` for `--continue`."""
+    if not work_dir.is_dir():
+        return
+    has_format_intermediate = False
+    for entry in work_dir.iterdir():
+        if not entry.is_file():
+            continue
+        name_low = entry.name.lower()
+        if name_low.startswith("source.temp."):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        if _FORMAT_INTERMEDIATE_RE.match(entry.name):
+            has_format_intermediate = True
+    if has_format_intermediate:
+        for merged_name in ("source.mp4", "source.mkv", "source.webm"):
+            target = work_dir / merged_name
+            if target.is_file():
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 class DownloadConfig(BaseModel):
@@ -67,6 +99,7 @@ class YouTubeDownloader:
             self.config.yt_dlp_bin,
             "--no-playlist",
             "--newline",
+            "--continue",
             "--write-info-json",
             "--write-thumbnail",
             "--convert-thumbnails",
@@ -122,7 +155,12 @@ class YouTubeDownloader:
         *,
         on_progress: Callable[[float, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
     ) -> DownloadResult:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("视频下载已由用户取消")
+        if pause_event is not None and pause_event.is_set():
+            raise DownloadPausedError("视频下载已暂停")
         work_dir.mkdir(parents=True, exist_ok=True)
         cmd, env, four_gates = self.build_command(url, work_dir)
         proc = subprocess.Popen(
@@ -141,14 +179,20 @@ class YouTubeDownloader:
         deadline = (started_mono + max(60, max_sec)) if max_sec > 0 else None
         watch_lock = threading.Lock()
         watch_state: dict[str, Any] = {"last_activity": started_mono, "timeout_reason": ""}
+        stop_watch = threading.Event()
+        term_lock = threading.Lock()
+
+        def _stop_proc(timeout_sec: float = 3.0) -> None:
+            with term_lock:
+                terminate_process_tree(proc, timeout_sec=timeout_sec)
 
         def _watch() -> None:
-            while proc.poll() is None:
+            while proc.poll() is None and not stop_watch.is_set():
                 if cancel_event is not None and cancel_event.is_set():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _stop_proc()
+                    return
+                if pause_event is not None and pause_event.is_set():
+                    _stop_proc()
                     return
                 now_m = time.monotonic()
                 with watch_lock:
@@ -156,27 +200,27 @@ class YouTubeDownloader:
                 if stall_sec > 0 and idle > stall_sec:
                     with watch_lock:
                         watch_state["timeout_reason"] = "stall"
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _stop_proc()
                     return
                 if deadline is not None and now_m > deadline:
                     with watch_lock:
                         watch_state["timeout_reason"] = "total"
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _stop_proc()
                     return
-                time.sleep(0.25)
+                stop_watch.wait(0.1)
 
-        threading.Thread(target=_watch, name="ytdlp-watch", daemon=True).start()
+        watcher = threading.Thread(target=_watch, name="ytdlp-watch", daemon=True)
+        watcher.start()
 
         lines: list[str] = []
         assert proc.stdout is not None
         try:
             for raw_line in proc.stdout:
+                if (cancel_event is not None and cancel_event.is_set()) or (
+                    pause_event is not None and pause_event.is_set()
+                ):
+                    _stop_proc()
+                    break
                 with watch_lock:
                     watch_state["last_activity"] = time.monotonic()
                 line = raw_line.rstrip()
@@ -188,14 +232,28 @@ class YouTubeDownloader:
                     if match:
                         on_progress(float(match.group(1)), line)
         finally:
+            stop_watch.set()
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                pause_event is not None and pause_event.is_set()
+            ):
+                _stop_proc()
             try:
                 proc.stdout.close()
             except OSError:
                 pass
-            returncode = proc.wait(timeout=15)
+            try:
+                returncode = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                _stop_proc(timeout_sec=1.0)
+                returncode = proc.wait(timeout=5)
+            watcher.join(timeout=2.0)
 
         if cancel_event is not None and cancel_event.is_set():
+            _cleanup_partial_merge_output(work_dir)
             raise DownloadCancelledError("视频下载已由用户取消")
+        if pause_event is not None and pause_event.is_set():
+            _cleanup_partial_merge_output(work_dir)
+            raise DownloadPausedError("视频下载已暂停")
         reason = str(watch_state["timeout_reason"])
         if reason == "stall" and returncode != 0:
             raise TimeoutError(f"yt-dlp 连续 {max(1, stall_sec // 60)} 分钟无进度输出，已判定下载卡死超时")

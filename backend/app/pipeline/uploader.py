@@ -14,7 +14,7 @@ from typing import Callable
 from pydantic import BaseModel, Field, field_validator
 
 from ..db.models import PublishMode
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 
 _BVID_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -200,17 +200,11 @@ class BiliupUploader:
         def _watch_cancel_and_timeout() -> None:
             while proc.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    terminate_process_tree(proc)
                     return
                 now_m = time.monotonic()
                 if deadline is not None and now_m > deadline:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    terminate_process_tree(proc)
                     return
                 if on_progress is not None:
                     emit_hb = False
@@ -294,7 +288,11 @@ class BiliupUploader:
                 proc.stdout.close()
             except OSError:
                 pass
-            rc = proc.wait(timeout=15)
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc, timeout_sec=1.0)
+                rc = proc.wait(timeout=5)
 
         if cancel_event is not None and cancel_event.is_set():
             raise UploadCancelledError("投稿上传已由用户取消")

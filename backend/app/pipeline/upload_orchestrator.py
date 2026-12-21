@@ -168,7 +168,7 @@ def compute_smart_retry_status(repo: Repository, video: VideoRecord, work_dir: P
         any(
             p.is_file() and p.stat().st_size > 0
             for p in work_dir.glob("source.*")
-            if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
+            if p.stem == "source" and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
         )
         if work_dir.is_dir()
         else False

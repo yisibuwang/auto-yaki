@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db.models import NonokaStatus
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from .base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
 
 _SRT_TIME_RE = re.compile(
@@ -252,7 +252,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     state["proc"] = proc
                     was_cancelled = bool(state.get("cancelled"))
                 if was_cancelled:
-                    proc.terminate()
+                    terminate_process_tree(proc)
                 assert proc.stdout is not None
                 cursor = 0
                 tail: list[str] = []
@@ -305,10 +305,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
             st["cancelled"] = True
             proc = st.get("proc")
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            terminate_process_tree(proc)
         return {"task_id": task_id, "state": "cancelled"}
 
     @staticmethod

@@ -81,8 +81,16 @@ export const DashboardPage: React.FC<Props> = ({
       ? system.worker.active_upload.line
       : system?.worker.active_line || "";
   const stageDisplayLabel = activeStageKey
-    ? `${STAGE_NAMES[activeStageKey] || activeStageKey}${activeSubStage ? ` (${activeSubStage})` : ""}`
-    : "准备中";
+    ? `${STAGE_NAMES[activeStageKey] || activeStageKey}${activeSubStage ? ` (${activeSubStage})` : ""}${
+        system?.worker.paused
+          ? activeStageKey === "download"
+            ? "（正在停止...）"
+            : "（当前阶段完成后暂停）"
+          : ""
+      }`
+    : system?.worker.paused
+      ? "已暂停（点击「恢复队列」后自动断点续跑）"
+      : "准备中";
 
   return (
     <div className="md-page-inner">
@@ -220,7 +228,9 @@ export const DashboardPage: React.FC<Props> = ({
         <div className="md-card outlined md-card-reveal">
           <div className="md-row-between" style={{ marginBottom: 14 }}>
             <div>
-              <h3 className="md-card-title">当前进行中的任务</h3>
+              <h3 className="md-card-title">
+                {system?.worker.paused && !activeStageKey ? "任务队列已暂停" : "当前进行中的任务"}
+              </h3>
               <p className="md-card-subtitle">
                 {activeVideo
                   ? `${activeVideo.title_zh || activeVideo.title_orig || activeVideo.video_id}`
@@ -253,7 +263,10 @@ export const DashboardPage: React.FC<Props> = ({
             <div
               className="md-progress-bar"
               style={{
-                width: `${Math.min(100, Math.max(4, activeProgressPct))}%`,
+                width:
+                  system?.worker.paused && !activeStageKey && activeProgressPct <= 0
+                    ? "0%"
+                    : `${Math.min(100, Math.max(4, activeProgressPct))}%`,
               }}
             />
           </div>
