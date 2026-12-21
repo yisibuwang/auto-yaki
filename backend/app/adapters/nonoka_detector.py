@@ -170,7 +170,8 @@ def probe_python_interpreter(python_path: Path, timeout_sec: float = 10.0) -> bo
         ok = completed.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
-    _PROBE_CACHE[cache_key] = ok
+    if ok:
+        _PROBE_CACHE[cache_key] = True
     return ok
 
 

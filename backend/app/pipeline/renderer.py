@@ -136,7 +136,7 @@ def escape_ffmpeg_filter_path(path: Path) -> str:
     """Escape a Windows/POSIX path for FFmpeg's libass `ass=` filter option."""
     raw = str(path.resolve()).replace("\\", "/")
     raw = raw.replace(":", r"\:")
-    raw = raw.replace("'", r"\'")
+    raw = raw.replace("'", r"'\\\''")
     raw = raw.replace("[", r"\[").replace("]", r"\]")
     return raw
 

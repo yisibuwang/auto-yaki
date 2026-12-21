@@ -146,10 +146,11 @@ class BiliupUploader:
             base = now_ts if now_ts is not None else int(time.time())
             dtime = base + req.delay_hours * 3600
             cmd.extend(["--dtime", str(dtime)])
-        else:
+        elif req.publish_mode == PublishMode.PRIVATE:
             # Private / self-only buffer mode where supported via biliup open_elec / delay;
             # biliup-rs supports `--extra-fields '{"is_only_self": 1}'` for self-only visibility.
             cmd.extend(["--extra-fields", '{"is_only_self":1}'])
+        # PublishMode.PUBLIC: omit both --dtime and is_only_self so Bilibili publishes immediately.
 
         cmd.append(str(req.video_path))
         return cmd

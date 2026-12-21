@@ -25,6 +25,35 @@ import type {
   Vtuber,
 } from "./types";
 
+function formatErrorDetail(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const obj = item as { loc?: unknown; msg?: unknown };
+          const msg = obj.msg ? String(obj.msg) : JSON.stringify(item);
+          const loc = Array.isArray(obj.loc)
+            ? obj.loc.filter((p) => p !== "body").map(String).join(".")
+            : "";
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join("；");
+  }
+  if (detail && typeof detail === "object") {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return String(detail);
+    }
+  }
+  return String(detail);
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(path, {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
@@ -34,7 +63,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `HTTP ${resp.status}`;
     try {
       const body = await resp.json();
-      if (body?.detail) detail = String(body.detail);
+      if (body?.detail != null) detail = formatErrorDetail(body.detail);
     } catch {
       // ignore
     }
@@ -65,7 +94,7 @@ export const api = {
       let detail = `HTTP ${res.status}`;
       try {
         const body = await res.json();
-        detail = body.detail || detail;
+        if (body?.detail != null) detail = formatErrorDetail(body.detail);
       } catch {
         // ignore
       }
@@ -344,6 +373,7 @@ export function connectEventStream(onEvent: (ev: LiveEvent) => void): () => void
     if (closed) return;
     ws = new WebSocket(url);
     ws.onmessage = (msg) => {
+      if (closed) return;
       try {
         onEvent(JSON.parse(msg.data) as LiveEvent);
       } catch {

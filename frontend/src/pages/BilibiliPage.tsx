@@ -63,6 +63,7 @@ export const BilibiliPage: React.FC<Props> = ({
   const [qrStatus, setQrStatus] = useState<string>("");
   const [qrStateKind, setQrStateKind] = useState<"idle" | "waiting" | "scanned" | "expired" | "confirmed" | "error">("idle");
   const pollTimerRef = useRef<number | null>(null);
+  const qrSessionSeqRef = useRef<number>(0);
 
   // Publish templates & partitions
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
@@ -74,7 +75,7 @@ export const BilibiliPage: React.FC<Props> = ({
   const [tplTid, setTplTid] = useState(21);
   const [tplTags, setTplTags] = useState("VTuber, AI熟肉");
   const [tplMode, setTplMode] = useState<PublishMode>("private");
-  const [tplDelay, setTplDelay] = useState(8);
+  const [tplDelayInput, setTplDelayInput] = useState("8");
   const [tplDefault, setTplDefault] = useState(false);
   const [tplDesc, setTplDesc] = useState(DEFAULT_TEMPLATE_DESC);
   const [autoUploadAll, setAutoUploadAll] = useState(Boolean(system?.auto_upload_all));
@@ -126,8 +127,9 @@ export const BilibiliPage: React.FC<Props> = ({
   }, [loadData]);
 
   const stopQrPolling = useCallback(() => {
+    qrSessionSeqRef.current += 1;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
@@ -138,18 +140,22 @@ export const BilibiliPage: React.FC<Props> = ({
 
   const handleStartQrLogin = async () => {
     stopQrPolling();
+    const mySeq = qrSessionSeqRef.current;
     setQrLoading(true);
     setQrStatus("正在向 B 站申请登录二维码...");
     setQrStateKind("idle");
     try {
       const started = await api.startBiliQrLogin();
+      if (qrSessionSeqRef.current !== mySeq) return;
       setQrSession(started);
       setQrStateKind("waiting");
       setQrStatus("请打开手机哔哩哔哩 App 扫描下方二维码");
 
-      pollTimerRef.current = window.setInterval(async () => {
+      const pollOnce = async () => {
+        if (qrSessionSeqRef.current !== mySeq) return;
         try {
           const polled = await api.pollBiliQrLogin(started.auth_code);
+          if (qrSessionSeqRef.current !== mySeq) return;
           setQrStateKind(polled.status);
           setQrStatus(polled.message);
           if (polled.status === "confirmed") {
@@ -160,21 +166,32 @@ export const BilibiliPage: React.FC<Props> = ({
             }
             await onRefreshSystem();
             onToast(polled.message);
-          } else if (polled.status === "expired" || polled.status === "error") {
+            return;
+          }
+          if (polled.status === "expired" || polled.status === "error") {
             stopQrPolling();
+            return;
           }
         } catch (err) {
+          if (qrSessionSeqRef.current !== mySeq) return;
           stopQrPolling();
           setQrStateKind("error");
           setQrStatus(`轮询失败：${err instanceof Error ? err.message : String(err)}`);
+          return;
         }
-      }, 2000);
+        pollTimerRef.current = window.setTimeout(pollOnce, 2000);
+      };
+
+      pollTimerRef.current = window.setTimeout(pollOnce, 2000);
     } catch (err) {
+      if (qrSessionSeqRef.current !== mySeq) return;
       setQrStateKind("error");
       setQrStatus(`生成二维码失败：${err instanceof Error ? err.message : String(err)}`);
       onToast(`申请 B 站二维码失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setQrLoading(false);
+      if (qrSessionSeqRef.current === mySeq) {
+        setQrLoading(false);
+      }
     }
   };
 
@@ -201,10 +218,14 @@ export const BilibiliPage: React.FC<Props> = ({
   };
 
   const handleClearBiliCookies = async () => {
-    const res = await api.clearBilibiliCookies();
-    setBiliCookieStatus(res);
-    await onRefreshSystem();
-    onToast("已清除 B 站登录凭据");
+    try {
+      const res = await api.clearBilibiliCookies();
+      setBiliCookieStatus(res);
+      await onRefreshSystem();
+      onToast("已清除 B 站登录凭据");
+    } catch (err) {
+      onToast(`清除失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const readFileInto = (file: File, setter: (text: string) => void) => {
@@ -221,7 +242,7 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplTid(21);
     setTplTags("VTuber, AI熟肉");
     setTplMode("private");
-    setTplDelay(8);
+    setTplDelayInput("8");
     setTplDefault(false);
     setTplDesc(DEFAULT_TEMPLATE_DESC);
   };
@@ -234,7 +255,7 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplTid(t.bili_tid);
     setTplTags(t.bili_tags.join(", "));
     setTplMode(t.publish_mode);
-    setTplDelay(t.delay_hours);
+    setTplDelayInput(String(t.delay_hours));
     setTplDefault(t.is_default);
     setTplDesc(t.desc_template);
   };
@@ -248,6 +269,8 @@ export const BilibiliPage: React.FC<Props> = ({
       .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const parsedDelay = Number(tplDelayInput.trim());
+    const safeDelay = Number.isFinite(parsedDelay) ? Math.max(4, Math.min(48, Math.round(parsedDelay))) : 8;
     try {
       if (editingTplId == null) {
         await api.createPublishTemplate({
@@ -258,7 +281,7 @@ export const BilibiliPage: React.FC<Props> = ({
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
           publish_mode: tplMode,
-          delay_hours: Number(tplDelay) || 8,
+          delay_hours: safeDelay,
           is_default: tplDefault,
         });
         onToast(`已创建发布模板：${tplName}`);
@@ -271,7 +294,7 @@ export const BilibiliPage: React.FC<Props> = ({
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
           publish_mode: tplMode,
-          delay_hours: Number(tplDelay) || 8,
+          delay_hours: safeDelay,
           is_default: tplDefault,
         });
         onToast(`已更新发布模板：${tplName}`);
@@ -292,12 +315,16 @@ export const BilibiliPage: React.FC<Props> = ({
       icon: "delete",
     });
     if (!ok) return;
-    await api.deletePublishTemplate(id);
-    if (editingTplId === id) {
-      resetTemplateForm();
+    try {
+      await api.deletePublishTemplate(id);
+      if (editingTplId === id) {
+        resetTemplateForm();
+      }
+      await loadData();
+      onToast("已删除发布模板");
+    } catch (err) {
+      onToast(`删除模板失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    await loadData();
-    onToast("已删除发布模板");
   };
 
   const pendingVideos = videos.filter((v) => v.status === "PENDING_REVIEW");
@@ -336,7 +363,7 @@ export const BilibiliPage: React.FC<Props> = ({
         <div>
           <div style={{ fontWeight: 600, fontSize: 15 }}>全局自动投稿开关（免人工点「确认投稿」）</div>
           <div className="md-card-subtitle">
-            开启后，所有已核验合规且压制出 MP4 的视频在文案生成后自动按模板缓冲模式（仅自己可见 / 定时延迟）投稿至 B 站并推送结果；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
+            开启后，所有已核验合规且压制出 MP4 的视频在文案生成后自动按模板发布模式（仅自己可见 / 定时延迟 / 立刻公开）投稿至 B 站并推送结果；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
           </div>
         </div>
         <button
@@ -398,7 +425,11 @@ export const BilibiliPage: React.FC<Props> = ({
                   </div>
                   <div className="md-card-subtitle">
                     前缀：{t.title_prefix || "(无)"} · 分区：{part ? part.name : t.bili_tid} · 模式：
-                    {t.publish_mode === "scheduled" ? `定时延迟 ${t.delay_hours}h` : "仅自己可见"}
+                    {t.publish_mode === "scheduled"
+                      ? `定时延迟 ${t.delay_hours}h`
+                      : t.publish_mode === "public"
+                        ? "立刻公开"
+                        : "仅自己可见"}
                   </div>
                   <div className="md-card-subtitle">标签：{t.bili_tags.join("、") || "(无)"}</div>
                 </div>
@@ -508,6 +539,13 @@ export const BilibiliPage: React.FC<Props> = ({
                 >
                   定时延迟
                 </button>
+                <button
+                  type="button"
+                  className={`md-segmented-item ${tplMode === "public" ? "active" : ""}`}
+                  onClick={() => setTplMode("public")}
+                >
+                  立刻公开
+                </button>
               </div>
               {tplMode === "scheduled" && (
                 <label className="md-row" style={{ gap: 6 }}>
@@ -516,10 +554,16 @@ export const BilibiliPage: React.FC<Props> = ({
                     type="number"
                     min={4}
                     max={48}
+                    step={1}
                     className="md-input tabular-nums"
                     style={{ width: 76, padding: "6px 10px" }}
-                    value={tplDelay}
-                    onChange={(e) => setTplDelay(Number(e.target.value))}
+                    value={tplDelayInput}
+                    onChange={(e) => setTplDelayInput(e.target.value)}
+                    onBlur={() => {
+                      const n = Number(tplDelayInput.trim());
+                      const clamped = Number.isFinite(n) ? Math.max(4, Math.min(48, Math.round(n))) : 8;
+                      setTplDelayInput(String(clamped));
+                    }}
                   />
                 </label>
               )}
@@ -738,7 +782,7 @@ export const BilibiliPage: React.FC<Props> = ({
             <div>
               <h3 className="md-card-title">3. 待投稿与历史投稿记录</h3>
               <p className="md-card-subtitle">
-                强制以转载模式（`copyright=2`）附带原链接投稿，支持仅自己可见或定时延迟缓冲。
+                强制以转载模式（`copyright=2`）附带原链接投稿，支持仅自己可见、定时延迟缓冲或立刻公开发布。
               </p>
             </div>
             <span className="md-status-pill neutral tabular-nums">

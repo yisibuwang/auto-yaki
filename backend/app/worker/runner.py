@@ -161,6 +161,10 @@ def parse_task_progress(prog_raw: Any, prev_pct: float = 0.0) -> tuple[float, st
         return prev_pct, ""
 
 
+class _WorkerShutdownInterrupt(RuntimeError):
+    """Raised when the worker is shutting down gracefully while a stage is running."""
+
+
 class EventHub:
     """Thread-safe event broadcaster feeding FastAPI WebSocket subscribers."""
 
@@ -248,7 +252,7 @@ class SerialWorker:
         self._active_stage_pause: threading.Event | None = None
         self._active_stage_done: threading.Event | None = None
         self._cancel_requested: set[int] = set()
-        self._active_upload: dict[str, Any] | None = None
+        self._active_uploads: dict[int, dict[str, Any]] = {}
         self._upload_cancel_events: dict[int, threading.Event] = {}
         self._lock = threading.Lock()
 
@@ -302,7 +306,8 @@ class SerialWorker:
             active_stage = self._active_stage
             active_progress = self._active_progress
             active_line = self._active_line
-            upload_copy = dict(self._active_upload) if self._active_upload is not None else None
+            first_upload = next(iter(self._active_uploads.values()), None)
+            upload_copy = dict(first_upload) if first_upload is not None else None
             if active_vid is None and upload_copy is not None:
                 active_vid = int(upload_copy["video_id"])
                 active_stage = "upload"
@@ -320,11 +325,13 @@ class SerialWorker:
             }
 
     def start_upload_tracking(self, video_row_id: int, file_size_bytes: int = 0) -> threading.Event:
-        """Register an active background Bilibili upload and return its cancel Event."""
+        """Atomically register an active background Bilibili upload and return its cancel Event."""
         evt = threading.Event()
         with self._lock:
+            if video_row_id in self._active_uploads or video_row_id in self._upload_cancel_events:
+                raise RuntimeError("already_uploading")
             self._upload_cancel_events[video_row_id] = evt
-            self._active_upload = {
+            self._active_uploads[video_row_id] = {
                 "video_id": video_row_id,
                 "progress_pct": 1.0,
                 "line": "正在连接 B 站上传节点...",
@@ -335,24 +342,22 @@ class SerialWorker:
 
     def update_upload_progress(self, video_row_id: int, progress_pct: float, line: str = "") -> None:
         with self._lock:
-            if self._active_upload is not None and self._active_upload.get("video_id") == video_row_id:
-                self._active_upload["progress_pct"] = round(float(progress_pct), 1)
+            entry = self._active_uploads.get(video_row_id)
+            if entry is not None:
+                entry["progress_pct"] = round(float(progress_pct), 1)
                 if line:
-                    self._active_upload["line"] = line
+                    entry["line"] = line
 
     def finish_upload_tracking(self, video_row_id: int) -> None:
         with self._lock:
             self._upload_cancel_events.pop(video_row_id, None)
-            if self._active_upload is not None and self._active_upload.get("video_id") == video_row_id:
-                self._active_upload = None
+            self._active_uploads.pop(video_row_id, None)
 
     def is_uploading(self, video_row_id: int | None = None) -> bool:
         with self._lock:
-            if self._active_upload is None:
-                return False
             if video_row_id is None:
-                return True
-            return self._active_upload.get("video_id") == video_row_id
+                return bool(self._active_uploads)
+            return video_row_id in self._active_uploads
 
     def _set_active(self, video_id: int | None, stage: str = "", progress: float = 0.0, line: str = "") -> None:
         with self._lock:
@@ -898,7 +903,7 @@ class SerialWorker:
 
         while reused_completed_doc is None:
             if self._stop_event.is_set():
-                raise RuntimeError("Worker stopped while AI task was running")
+                raise _WorkerShutdownInterrupt("Worker stopped while AI task was running")
             with self._lock:
                 if video_id in self._cancel_requested:
                     cancelled_by_user = True
@@ -1122,7 +1127,12 @@ class SerialWorker:
                 sp_lo = round(p_lo + (p_hi - p_lo) * (r_idx / n_sub), 1)
                 sp_hi = round(p_lo + (p_hi - p_lo) * ((r_idx + 1) / n_sub), 1)
                 sub_key = f"r{round_idx}_{r_idx}"
-                sub_cache_path = chunk_dir / f"rescue_r{round_idx}_{r_idx:02d}.json"
+                sub_media_id = make_chunk_media_id(
+                    base_task_req.video_id,
+                    1000 + round_idx * 100 + r_idx,
+                    f"{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
+                )
+                sub_cache_path = chunk_dir / f"rescue_{sub_media_id}.json"
                 if sub_cache_path.is_file():
                     try:
                         cached_sub = json.loads(sub_cache_path.read_text(encoding="utf-8"))
@@ -1149,11 +1159,6 @@ class SerialWorker:
                     sub_fp = compute_nonoka_fingerprint(sub_media)
                 except OSError:
                     sub_fp = ""
-                sub_media_id = make_chunk_media_id(
-                    base_task_req.video_id,
-                    1000 + round_idx * 100 + r_idx,
-                    f"{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
-                )
                 sub_req = base_task_req.model_copy(
                     update={
                         "media_path": sub_media,
@@ -1428,6 +1433,12 @@ class SerialWorker:
                     or not isinstance(manifest.get("chunks"), list)
                     or len(manifest["chunks"]) != n_chunks
                 ):
+                    if chunks_root.is_dir():
+                        for stale_rescue in chunks_root.rglob("rescue_*.json"):
+                            try:
+                                stale_rescue.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     manifest = {
                         "sig": manifest_sig,
                         "engine_key": chunk_policy["engine_key"],
@@ -1730,6 +1741,24 @@ class SerialWorker:
             self.events.publish(
                 "task.completed",
                 {"video_id": video.id, "stage": "ai", "nonoka_task_id": task_id, "chunks": len(spans)},
+            )
+            return True
+        except _WorkerShutdownInterrupt:
+            self.repo.update_video(
+                video.id,
+                nonoka_video_id=nonoka_vid,
+                nonoka_task_id=task_id,
+                nonoka_task_sig=task_sig,
+                status=VideoStatus.QUEUED_AI,
+                next_retry_at="",
+                error_msg="",
+            )
+            self.repo.finish_task_run(
+                run.id,
+                status="interrupted",
+                progress_pct=0.0,
+                nonoka_task_id=task_id or None,
+                error_detail="Worker stopped while AI task was running",
             )
             return True
         except Exception as exc:  # noqa: BLE001
@@ -2140,6 +2169,16 @@ class SerialWorker:
             )
             return True
         except RenderCancelledError as exc:
+            with self._lock:
+                user_cancelled = video.id in self._cancel_requested
+            if self._stop_event.is_set() and not user_cancelled:
+                self.repo.finish_task_run(
+                    run.id,
+                    status="interrupted",
+                    progress_pct=0.0,
+                    error_detail="Worker stopped during render",
+                )
+                return True
             self.repo.update_video(video.id, status=VideoStatus.SKIPPED, next_retry_at="", error_msg=str(exc))
             self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
             self.events.publish("task.cancelled", {"video_id": video.id, "stage": "render", "message": str(exc)})
@@ -2186,18 +2225,28 @@ class SerialWorker:
                 else self.repo.get_default_publish_template()
             )
 
-            meta = translate_metadata(
-                orig_title=orig_title,
-                orig_desc=orig_desc,
-                source_url=video.source_url,
-                author=author,
-                published_at=published,
-                vtuber_name=vtuber.name if vtuber else "",
-                title_prefix=tpl.title_prefix if tpl else "【AI熟肉】",
-                title_template=tpl.title_template if tpl else "",
-                desc_template=tpl.desc_template if tpl else "",
-                adapter=llm_adapter,
-            )
+            existing_title_zh = (video.title_zh or "").strip()
+            existing_desc_zh = (video.desc_zh or "").strip()
+            if existing_title_zh and existing_desc_zh:
+                final_title_zh = existing_title_zh
+                final_desc_zh = existing_desc_zh
+                used_llm = False
+            else:
+                meta = translate_metadata(
+                    orig_title=orig_title,
+                    orig_desc=orig_desc,
+                    source_url=video.source_url,
+                    author=author,
+                    published_at=published,
+                    vtuber_name=vtuber.name if vtuber else "",
+                    title_prefix=tpl.title_prefix if tpl else "【AI熟肉】",
+                    title_template=tpl.title_template if tpl else "",
+                    desc_template=tpl.desc_template if tpl else "",
+                    adapter=llm_adapter,
+                )
+                final_title_zh = existing_title_zh or meta.title_zh
+                final_desc_zh = existing_desc_zh or meta.desc_zh
+                used_llm = meta.used_llm
 
             # Pillow cover processing (empty badge_text keeps cover clean without any sticker)
             thumb = work_dir / "source.jpg"
@@ -2214,8 +2263,8 @@ class SerialWorker:
 
             self.repo.update_video(
                 video.id,
-                title_zh=meta.title_zh,
-                desc_zh=meta.desc_zh,
+                title_zh=final_title_zh,
+                desc_zh=final_desc_zh,
                 status=VideoStatus.PENDING_REVIEW,
                 retry_count=0,
                 next_retry_at="",
@@ -2245,7 +2294,7 @@ class SerialWorker:
                             nonoka_data_dir=Path(det.data_dir),
                             media_path=src_mp4,
                             media_id=video.nonoka_video_id,
-                            title=meta.title_zh or orig_title,
+                            title=final_title_zh or orig_title,
                             duration_sec=float(video.duration_sec or 0),
                             thumbnail_source=thumb if thumb.is_file() else None,
                             ffprobe_bin=ffprobe_exec,
@@ -2253,13 +2302,15 @@ class SerialWorker:
                     except Exception:  # noqa: BLE001 - non-fatal library sync
                         pass
 
-            # Optional auto-upload to Bilibili (still strictly copyright=2 + buffered publish mode)
+            # Optional auto-upload to Bilibili (strictly copyright=2 + configured publish mode)
             upload_cfg = self.repo.get_setting("upload", {}) or {}
             auto_upload_enabled = bool((vtuber and vtuber.auto_upload) or upload_cfg.get("auto_upload_all"))
             auto_uploaded = False
             auto_skip_reason = ""
             if auto_upload_enabled:
-                if vtuber is not None and not vtuber.allow_repost_confirmed:
+                if video.bvid:
+                    auto_skip_reason = f"该视频已投稿（{video.bvid}），已跳过自动重复投稿。"
+                elif vtuber is not None and not vtuber.allow_repost_confirmed:
                     auto_skip_reason = "该 VTB 档案未勾选二创/搬运合规确认，已转入审片台人工确认。"
                 else:
                     try:
@@ -2297,7 +2348,7 @@ class SerialWorker:
                     self.events,
                     video_id=video.id,
                     kind="review",
-                    title=f"熟肉已就绪待审：{meta.title_zh}",
+                    title=f"熟肉已就绪待审：{final_title_zh}",
                     body=f"原链接：{video.source_url}{skip_note}\n\n抽样字幕：\n{sample_preview or '(无)'}",
                 )
 
@@ -2307,7 +2358,7 @@ class SerialWorker:
                 {
                     "video_id": video.id,
                     "stage": "post_process",
-                    "used_llm": meta.used_llm,
+                    "used_llm": used_llm,
                     "auto_uploaded": auto_uploaded,
                 },
             )

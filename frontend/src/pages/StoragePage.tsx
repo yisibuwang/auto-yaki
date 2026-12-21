@@ -41,9 +41,15 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
   }, []);
 
   const savePolicy = async () => {
+    const safePolicy: CleanupPolicy = {
+      ...policy,
+      max_size_gb: Math.max(1, Number(policy.max_size_gb) || 100),
+      max_age_days: Math.max(1, Math.round(Number(policy.max_age_days) || 7)),
+    };
+    setPolicy(safePolicy);
     setBusy(true);
     try {
-      await api.saveSettings({ cleanup_policy: policy });
+      await api.saveSettings({ cleanup_policy: safePolicy });
       onToast("已保存磁盘回收策略");
       await load();
       await onRefreshGlobal();
@@ -94,9 +100,14 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
   };
 
   const toggleVideoPin = async (rowId: number, current: boolean) => {
-    await api.patchVideo(rowId, { keep_forever: !current });
-    onToast(!current ? "已锁定该视频永久保留" : "已解除永久保留锁");
-    await load();
+    try {
+      await api.patchVideo(rowId, { keep_forever: !current });
+      onToast(!current ? "已锁定该视频永久保留" : "已解除永久保留锁");
+      await load();
+      await onRefreshGlobal();
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const toggleSelect = (id: number) => {
@@ -165,7 +176,7 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
       {/* Policy Card */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <h3 className="md-card-title">自动清理策略配置</h3>
-        <div className="md-segmented" style={{ flexWrap: "wrap" }}>
+        <div className="md-segmented" style={{ flexWrap: "wrap", borderRadius: 16, alignSelf: "flex-start" }}>
           {MODES.map((m) => (
             <button
               key={m.id}
@@ -194,8 +205,9 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
                 min={1}
                 step={5}
                 className="md-input tabular-nums"
-                value={policy.max_size_gb}
-                onChange={(e) => setPolicy({ ...policy, max_size_gb: Math.max(1, Number(e.target.value)) })}
+                value={policy.max_size_gb || ""}
+                onChange={(e) => setPolicy({ ...policy, max_size_gb: Number(e.target.value) })}
+                onBlur={() => setPolicy((prev) => ({ ...prev, max_size_gb: Math.max(1, Number(prev.max_size_gb) || 100) }))}
               />
             </label>
             <div className="md-row" style={{ paddingTop: 20, gap: 6 }}>
@@ -219,9 +231,11 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
             <input
               type="number"
               min={1}
+              step={1}
               className="md-input tabular-nums"
-              value={policy.max_age_days}
-              onChange={(e) => setPolicy({ ...policy, max_age_days: Math.max(1, Number(e.target.value)) })}
+              value={policy.max_age_days || ""}
+              onChange={(e) => setPolicy({ ...policy, max_age_days: Number(e.target.value) })}
+              onBlur={() => setPolicy((prev) => ({ ...prev, max_age_days: Math.max(1, Math.round(Number(prev.max_age_days) || 7)) }))}
             />
           </label>
         )}
@@ -237,7 +251,7 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
       </div>
 
       {/* Per-Video Storage Table */}
-      <div className="md-card outlined" style={{ padding: 0, overflow: "hidden" }}>
+      <div className="md-card outlined" style={{ padding: 0, overflowX: "auto" }}>
         <div className="md-row-between" style={{ padding: "16px 20px", borderBottom: "1px solid var(--md-sys-color-outline-variant)" }}>
           <h3 className="md-card-title" style={{ margin: 0 }}>
             视频缓存明细与防删锁定
@@ -298,8 +312,13 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
                     <td>
                       <button
                         className={`md-btn ${pinned ? "tonal" : "text"} sm`}
+                        disabled={item.vtuber_keep_forever}
                         onClick={() => toggleVideoPin(item.video_row_id, item.keep_forever)}
-                        title={item.vtuber_keep_forever ? "该 VTB 档案已全局锁定" : "切换单条防清理锁"}
+                        title={
+                          item.vtuber_keep_forever
+                            ? "已由 VTB 档案锁定永久保留，请在「VTB 档案」中调整"
+                            : "切换单条防清理锁"
+                        }
                       >
                         <Icon name={pinned ? "lock" : "unlock"} size={15} />
                         {item.vtuber_keep_forever ? "VTB 锁定" : item.keep_forever ? "已锁定" : "未锁定"}

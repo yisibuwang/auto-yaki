@@ -422,6 +422,7 @@ try {{
     }}
 
     Write-Log "Update applied successfully. Cleaning temporary backup & staging..."
+    Set-Location $env:TEMP
     Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
 }} catch {{
@@ -594,6 +595,8 @@ class AppUpdateManager:
                 # Already downloaded and verified for this version!
                 if auto_apply and cur == "ready_to_apply" and self._can_self_replace():
                     self._cancel_event.clear()
+                    self._state["state"] = "waiting_for_idle"
+                    self._state["auto_apply"] = True
                     threading.Thread(target=self._wait_and_auto_apply, name="auto-yaki-update-apply", daemon=True).start()
                 return dict(self._state)
 
@@ -678,8 +681,7 @@ class AppUpdateManager:
                     with zip_path.open("wb") as fout:
                         for chunk in resp.iter_bytes(chunk_size=1024 * 128):
                             if self._cancel_event.is_set():
-                                shutil.rmtree(stage_root, ignore_errors=True)
-                                return
+                                break
                             if not chunk:
                                 continue
                             fout.write(chunk)
@@ -716,6 +718,9 @@ class AppUpdateManager:
                 message=f"下载完成，正在解压并校验 {version} 更新包...",
             )
             payload_dir = safe_extract_update_zip(zip_path, extract_dir)
+            if self._cancel_event.is_set():
+                shutil.rmtree(stage_root, ignore_errors=True)
+                return
             try:
                 zip_path.unlink(missing_ok=True)
             except OSError:
@@ -755,6 +760,8 @@ class AppUpdateManager:
 
     def _wait_and_auto_apply(self) -> None:
         """Wait for active pipeline/upload tasks to finish, run a short cancellable countdown, then apply."""
+        if self._cancel_event.is_set():
+            return
         version = str(self.get_status().get("version") or "")
         if self._is_busy_fn():
             self._publish(
@@ -804,62 +811,78 @@ class AppUpdateManager:
             raise RuntimeError("当前有正在执行的烤肉或投稿任务，请等待完成后自动更新，或先取消任务。")
 
         with self._lock:
+            if self._state.get("state") == "applying":
+                raise RuntimeError("更新替换正在执行中，请稍候。")
             payload_dir = self._payload_dir
             stage_root = self._stage_root
             version = str(self._state.get("version") or "")
-        install_dir = self._effective_install_dir()
-        if payload_dir is None or stage_root is None or not payload_dir.is_dir() or install_dir is None:
-            raise RuntimeError("尚未找到已就绪的更新包，请先重新检查并下载更新。")
-
-        script_path = stage_root / "apply_update.ps1"
-        log_path = self._logs_dir / "updater.log"
-        script_text = build_windows_updater_script(
-            parent_pid=os.getpid(),
-            install_dir=install_dir,
-            payload_dir=payload_dir,
-            stage_root=stage_root,
-            log_path=log_path,
-        )
-        # UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese directory paths cleanly!
-        script_path.write_text(script_text, encoding="utf-8-sig")
-
-        snap = self._publish(
-            state="applying",
-            progress_pct=100.0,
-            countdown_sec=0,
-            message=f"正在安全退出并自动替换为 {version}，完成后将自动重启 Auto-Yaki...",
-        )
-
-        if spawn_updater:
-            ps_exe = _resolve_powershell_exe()
-            flags = hidden_subprocess_kwargs()
-            if sys.platform == "win32":
-                flags["creationflags"] = (
-                    int(flags.get("creationflags", 0))
-                    | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-                )
-            subprocess.Popen(
-                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script_path)],
-                cwd=str(stage_root),
-                close_fds=True,
-                **flags,
+            install_dir = self._effective_install_dir()
+            if payload_dir is None or stage_root is None or not payload_dir.is_dir() or install_dir is None:
+                raise RuntimeError("尚未找到已就绪的更新包，请先重新检查并下载更新。")
+            prev_state = dict(self._state)
+            self._state.update(
+                {
+                    "state": "applying",
+                    "progress_pct": 100.0,
+                    "countdown_sec": 0,
+                    "message": f"正在安全退出并自动替换为 {version}，完成后将自动重启 Auto-Yaki...",
+                }
             )
+            snap = dict(self._state)
 
-            def _delayed_exit() -> None:
-                time.sleep(0.6)
-                cb = self._request_shutdown_fn
-                if cb is not None:
-                    try:
-                        cb()
-                        return
-                    except Exception:  # noqa: BLE001
-                        pass
+        try:
+            script_path = stage_root / "apply_update.ps1"
+            log_path = self._logs_dir / "updater.log"
+            script_text = build_windows_updater_script(
+                parent_pid=os.getpid(),
+                install_dir=install_dir,
+                payload_dir=payload_dir,
+                stage_root=stage_root,
+                log_path=log_path,
+            )
+            # UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese directory paths cleanly!
+            script_path.write_text(script_text, encoding="utf-8-sig")
+
+            if self._events is not None:
                 try:
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    self._events.publish("app.update_status", snap)
                 except Exception:  # noqa: BLE001
-                    os._exit(0)
+                    pass
 
-            threading.Thread(target=_delayed_exit, name="auto-yaki-update-exit", daemon=True).start()
+            if spawn_updater:
+                ps_exe = _resolve_powershell_exe()
+                flags = hidden_subprocess_kwargs()
+                if sys.platform == "win32":
+                    flags["creationflags"] = (
+                        int(flags.get("creationflags", 0))
+                        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    )
+                subprocess.Popen(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script_path)],
+                    cwd=str(tempfile.gettempdir()),
+                    close_fds=True,
+                    **flags,
+                )
+
+                def _delayed_exit() -> None:
+                    time.sleep(0.6)
+                    cb = self._request_shutdown_fn
+                    if cb is not None:
+                        try:
+                            cb()
+                            return
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    except Exception:  # noqa: BLE001
+                        os._exit(0)
+
+                threading.Thread(target=_delayed_exit, name="auto-yaki-update-exit", daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._state = prev_state
+            raise
 
         return {**snap, "script_path": str(script_path)}

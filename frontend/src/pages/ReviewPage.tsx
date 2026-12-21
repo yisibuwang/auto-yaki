@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
   BilibiliPartition,
@@ -31,10 +31,21 @@ export const ReviewPage: React.FC<Props> = ({
   onRefresh,
   onToast,
 }) => {
+  const PROCESSING_STATUSES = new Set([
+    "WAITING_COOLDOWN",
+    "QUEUED_DOWNLOAD",
+    "DOWNLOADING",
+    "QUEUED_AI",
+    "PROCESSING_AI",
+    "COLORING_ASS",
+    "RENDERING",
+    "POST_PROCESSING",
+  ]);
   const candidates = videos.filter((v) =>
-    ["PENDING_REVIEW", "UPLOADING", "UPLOADED", "POST_PROCESSING"].includes(v.status)
+    ["PENDING_REVIEW", "UPLOADING", "UPLOADED", "CLEANED", "POST_PROCESSING"].includes(v.status)
   );
-  const activeId = selectedVideoId ?? candidates[0]?.id ?? null;
+  const selectedExists = selectedVideoId != null && videos.some((v) => v.id === selectedVideoId);
+  const activeId = selectedExists ? selectedVideoId : (candidates[0]?.id ?? null);
   const liveVideo = activeId != null ? videos.find((v) => v.id === activeId) : undefined;
 
   const dialog = useDialog();
@@ -49,9 +60,15 @@ export const ReviewPage: React.FC<Props> = ({
   const [biliTagsText, setBiliTagsText] = useState("VTuber, AI熟肉");
   const [keepForever, setKeepForever] = useState(false);
   const [publishMode, setPublishMode] = useState<PublishMode>("private");
-  const [delayHours, setDelayHours] = useState(8);
+  const [delayHoursInput, setDelayHoursInput] = useState("8");
   const [busy, setBusy] = useState(false);
   const [dryRunCmd, setDryRunCmd] = useState<string>("");
+  const activeIdRef = useRef<number | null>(activeId);
+  const templatesRef = useRef<PublishTemplate[]>(templates);
+  const lastLoadedUpdatedAtRef = useRef<string>("");
+  const lastStatusRef = useRef<string>("");
+  activeIdRef.current = activeId;
+  templatesRef.current = templates;
 
   useEffect(() => {
     Promise.all([api.listPublishTemplates(), api.getBilibiliPartitions()])
@@ -66,12 +83,16 @@ export const ReviewPage: React.FC<Props> = ({
     setCheckingSync(true);
     try {
       const sync = await api.getNonokaSyncStatus(videoId);
-      setNonokaSync(sync);
+      if (activeIdRef.current === videoId) {
+        setNonokaSync(sync);
+      }
       return sync;
     } catch {
       return null;
     } finally {
-      setCheckingSync(false);
+      if (activeIdRef.current === videoId) {
+        setCheckingSync(false);
+      }
     }
   }, []);
 
@@ -79,6 +100,8 @@ export const ReviewPage: React.FC<Props> = ({
     if (activeId == null) {
       setBundle(null);
       setNonokaSync(null);
+      lastLoadedUpdatedAtRef.current = "";
+      lastStatusRef.current = "";
       return;
     }
     let cancelled = false;
@@ -89,27 +112,63 @@ export const ReviewPage: React.FC<Props> = ({
         if (cancelled) return;
         setBundle(data);
         setNonokaSync(data.nonoka_sync ?? null);
+        lastLoadedUpdatedAtRef.current = data.video.updated_at || "";
+        lastStatusRef.current = data.video.status || "";
         setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
         setDescZh(data.video.desc_zh || "");
+        const tpls = templatesRef.current;
         const boundTpl =
-          templates.find((t) => t.id === data.vtuber?.publish_template_id) ||
-          templates.find((t) => t.is_default);
+          tpls.find((t) => t.id === data.vtuber?.publish_template_id) ||
+          tpls.find((t) => t.is_default);
         setBiliTid(data.vtuber?.bili_tid ?? boundTpl?.bili_tid ?? 21);
         setBiliTagsText(
           (data.vtuber?.bili_tags?.length ? data.vtuber.bili_tags : boundTpl?.bili_tags || ["VTuber", "AI熟肉"]).join(", ")
         );
         if (boundTpl) {
           setPublishMode(boundTpl.publish_mode);
-          setDelayHours(boundTpl.delay_hours);
+          setDelayHoursInput(String(boundTpl.delay_hours));
         }
         setKeepForever(data.video.keep_forever);
         setDryRunCmd("");
       })
-      .catch((err) => onToast(`加载审片详情失败：${err instanceof Error ? err.message : String(err)}`));
+      .catch((err) => {
+        if (!cancelled) {
+          onToast(`加载审片详情失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [activeId, templates]);
+  }, [activeId]);
+
+  // Reload media/samples/sync automatically when a re-render/repair finishes for the active video
+  useEffect(() => {
+    if (activeId == null || !liveVideo) return;
+    const prevStatus = lastStatusRef.current;
+    const nextStatus = liveVideo.status;
+    const prevUpdated = lastLoadedUpdatedAtRef.current;
+    const nextUpdated = liveVideo.updated_at || "";
+    lastStatusRef.current = nextStatus;
+    const finishedReprocess =
+      prevStatus &&
+      PROCESSING_STATUSES.has(prevStatus) &&
+      ["PENDING_REVIEW", "UPLOADED"].includes(nextStatus);
+    if (!finishedReprocess && nextUpdated === prevUpdated) return;
+    if (!finishedReprocess) return;
+    let cancelled = false;
+    api
+      .getReviewBundle(activeId)
+      .then((data) => {
+        if (cancelled) return;
+        setBundle(data);
+        setNonokaSync(data.nonoka_sync ?? null);
+        lastLoadedUpdatedAtRef.current = data.video.updated_at || "";
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId, liveVideo?.status, liveVideo?.updated_at]);
 
   // Re-check Nonoka edits whenever user returns focus to Auto-Yaki
   useEffect(() => {
@@ -154,7 +213,7 @@ export const ReviewPage: React.FC<Props> = ({
     setBiliTid(tpl.bili_tid);
     setBiliTagsText(tpl.bili_tags.join(", "));
     setPublishMode(tpl.publish_mode);
-    setDelayHours(tpl.delay_hours);
+    setDelayHoursInput(String(tpl.delay_hours));
     onToast(`已套用发布模板：${tpl.name}`);
   };
 
@@ -235,13 +294,29 @@ export const ReviewPage: React.FC<Props> = ({
             : "已送回重配色压制（自动检测并保留 Nonoka 精修字幕与剪辑）"
       );
       await onRefresh();
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleUpload = async (dryRun: boolean, forceReupload = false) => {
+  const handleUpload = async (dryRun: boolean, forceReupload = false, overrideMode?: PublishMode) => {
     if (!bundle) return;
+    const effectiveMode = overrideMode ?? publishMode;
+    let safeDelay = 8;
+    if (effectiveMode === "scheduled") {
+      const rawDelay = delayHoursInput.trim();
+      const parsed = rawDelay === "" ? NaN : Number(rawDelay);
+      if (!Number.isInteger(parsed) || parsed < 4 || parsed > 48) {
+        onToast("定时延迟发布小时数请填写 4～48 之间的整数（如需立刻公开请选择「立刻公开发布」）");
+        return;
+      }
+      safeDelay = parsed;
+    } else {
+      const parsed = Number(delayHoursInput.trim());
+      safeDelay = Number.isFinite(parsed) ? Math.max(4, Math.min(48, Math.round(parsed))) : 8;
+    }
     if (!dryRun && usingNonoka) {
       const latestSync = await refreshNonokaSync(bundle.video.id);
       if (latestSync?.has_changes) {
@@ -285,8 +360,8 @@ export const ReviewPage: React.FC<Props> = ({
         .map((s) => s.trim())
         .filter(Boolean);
       const res = await api.uploadVideo(bundle.video.id, {
-        publish_mode: publishMode,
-        delay_hours: delayHours,
+        publish_mode: effectiveMode,
+        delay_hours: safeDelay,
         tid: biliTid,
         tags,
         dry_run: dryRun,
@@ -363,6 +438,11 @@ export const ReviewPage: React.FC<Props> = ({
   const effectiveError = liveVideo?.error_msg ?? bundle?.video.error_msg ?? "";
   const isUploading = effectiveStatus === "UPLOADING";
   const isUploaded = effectiveStatus === "UPLOADED";
+  const isProcessing = PROCESSING_STATUSES.has(effectiveStatus || "");
+  const selectOptions =
+    liveVideo && !candidates.some((v) => v.id === liveVideo.id)
+      ? [liveVideo, ...candidates]
+      : candidates;
   const activeUpload =
     bundle && system?.worker.active_upload?.video_id === bundle.video.id ? system.worker.active_upload : null;
   const uploadPct = activeUpload?.progress_pct ?? 1.0;
@@ -377,14 +457,14 @@ export const ReviewPage: React.FC<Props> = ({
             核对封面与成品硬字幕，支持一键跳转 Nonoka Sub X 精修、套用 B 站发布模板及缓冲投稿。
           </p>
         </div>
-        {candidates.length > 0 && (
+        {selectOptions.length > 0 && (
           <select
             className="md-select"
             style={{ width: 340 }}
             value={activeId ?? ""}
             onChange={(e) => onSelectVideo(Number(e.target.value))}
           >
-            {candidates.map((v) => (
+            {selectOptions.map((v) => (
               <option key={v.id} value={v.id}>
                 [{v.status}] {v.title_zh || v.title_orig || v.video_id}
               </option>
@@ -663,7 +743,7 @@ export const ReviewPage: React.FC<Props> = ({
                 <span className="md-field-label">一键套用发布模板</span>
                 <select
                   className="md-select"
-                  defaultValue=""
+                  value=""
                   onChange={(e) => {
                     if (e.target.value) applyTemplate(Number(e.target.value));
                   }}
@@ -688,7 +768,7 @@ export const ReviewPage: React.FC<Props> = ({
               />
             </label>
 
-            <div className="md-row">
+            <div className="md-row" style={{ flexWrap: "wrap" }}>
               <label className="md-field" style={{ width: 175 }}>
                 <span className="md-field-label">投稿分区</span>
                 <select
@@ -703,7 +783,7 @@ export const ReviewPage: React.FC<Props> = ({
                   ))}
                 </select>
               </label>
-              <label className="md-field" style={{ flex: 1 }}>
+              <label className="md-field" style={{ flex: 1, minWidth: 180 }}>
                 <span className="md-field-label">投稿标签（逗号分隔）</span>
                 <input
                   className="md-input"
@@ -729,8 +809,8 @@ export const ReviewPage: React.FC<Props> = ({
             </label>
 
             <div className="md-field">
-              <span className="md-field-label">审核缓冲发布模式</span>
-              <div className="md-segmented">
+              <span className="md-field-label">发布模式</span>
+              <div className="md-segmented" style={{ alignSelf: "flex-start", flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className={`md-segmented-item ${publishMode === "private" ? "active" : ""}`}
@@ -747,19 +827,33 @@ export const ReviewPage: React.FC<Props> = ({
                   {publishMode === "scheduled" && <Icon name="check" size={16} />}
                   定时延迟发布
                 </button>
+                <button
+                  type="button"
+                  className={`md-segmented-item ${publishMode === "public" ? "active" : ""}`}
+                  onClick={() => setPublishMode("public")}
+                >
+                  {publishMode === "public" && <Icon name="check" size={16} />}
+                  立刻公开发布
+                </button>
               </div>
             </div>
 
             {publishMode === "scheduled" && (
               <label className="md-field">
-                <span className="md-field-label">延迟公开小时数（建议 6–12 小时缓冲）</span>
+                <span className="md-field-label">延迟公开小时数（4–48 整数，建议 6–12 小时缓冲）</span>
                 <input
                   type="number"
                   min={4}
                   max={48}
+                  step={1}
                   className="md-input tabular-nums"
-                  value={delayHours}
-                  onChange={(e) => setDelayHours(Number(e.target.value))}
+                  value={delayHoursInput}
+                  onChange={(e) => setDelayHoursInput(e.target.value)}
+                  onBlur={() => {
+                    const n = Number(delayHoursInput.trim());
+                    const clamped = Number.isFinite(n) ? Math.max(4, Math.min(48, Math.round(n))) : 8;
+                    setDelayHoursInput(String(clamped));
+                  }}
                 />
               </label>
             )}
@@ -779,14 +873,14 @@ export const ReviewPage: React.FC<Props> = ({
             {dryRunCmd && (
               <div className="md-log-box" style={{ maxHeight: 120 }}>
                 <span style={{ opacity: 0.65 }}>Dry-Run biliup 命令：</span>
-                <code>{dryRunCmd}</code>
+                <code style={{ wordBreak: "break-all" }}>{dryRunCmd}</code>
               </div>
             )}
 
             <div className="md-row" style={{ flexWrap: "wrap", justifyContent: "flex-end", marginTop: "auto" }}>
               <button
                 className="md-btn text"
-                disabled={busy || isUploading}
+                disabled={busy || isUploading || isProcessing}
                 onClick={handleRepairMissingAi}
                 title="检测并补跑漏字/卡死分片（跳过健康分片缓存，不重复扣费）"
               >
@@ -794,23 +888,23 @@ export const ReviewPage: React.FC<Props> = ({
               </button>
               <button
                 className="md-btn text"
-                disabled={busy || isUploading}
+                disabled={busy || isUploading || isProcessing}
                 onClick={() => handleRecolor(nonokaSync?.has_changes ? "sync_nonoka" : "auto")}
                 title="自动检测 Nonoka 精修字幕/剪辑并重新压制（未修改时可重新执行声纹上色）"
               >
                 {nonokaSync?.has_changes ? "同步改动并重压" : "精修后重配色压制"}
               </button>
-              <button className="md-btn outlined" disabled={busy || isUploading} onClick={handleSaveMeta}>
+              <button className="md-btn outlined" disabled={busy || isUploading || isProcessing} onClick={handleSaveMeta}>
                 保存修改
               </button>
-              <button className="md-btn tonal" disabled={busy} onClick={() => handleUpload(true)}>
+              <button className="md-btn tonal" disabled={busy || isProcessing} onClick={() => handleUpload(true)}>
                 预览命令
               </button>
               {isUploaded ? (
                 <>
                   <button
                     className="md-btn outlined"
-                    disabled={busy}
+                    disabled={busy || isProcessing}
                     onClick={() => handleUpload(false, true)}
                     title="如确实需要再次上传可点此重新投稿"
                   >
@@ -824,11 +918,17 @@ export const ReviewPage: React.FC<Props> = ({
               ) : (
                 <button
                   className="md-btn filled"
-                  disabled={busy || isUploading}
+                  disabled={busy || isUploading || isProcessing}
                   onClick={() => handleUpload(false)}
                 >
                   <Icon name={isUploading ? "refresh" : "upload"} size={18} className={isUploading ? "md-spin" : undefined} />
-                  {isUploading ? `上传中 ${uploadPct.toFixed(0)}%` : "确认投稿"}
+                  {isUploading
+                    ? `上传中 ${uploadPct.toFixed(0)}%`
+                    : publishMode === "public"
+                      ? "立刻公开发布"
+                      : publishMode === "scheduled"
+                        ? "确认定时投稿"
+                        : "确认投稿"}
                 </button>
               )}
             </div>

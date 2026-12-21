@@ -386,7 +386,10 @@ class YouTubeMonitor:
                     pass
 
             if probe_metadata:
-                meta = self.probe_video_metadata(candidate.source_url)
+                try:
+                    meta = self.probe_video_metadata(candidate.source_url)
+                except (OSError, subprocess.SubprocessError):
+                    continue
                 if meta:
                     candidate.duration_sec = int(meta.get("duration") or 0)
                     candidate.live_status = str(meta.get("live_status") or "")

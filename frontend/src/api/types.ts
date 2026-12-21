@@ -22,7 +22,7 @@ export type VideoStatus =
   | "FAILED";
 
 export type CleanupMode = "keep_forever" | "max_size_gb" | "max_age_days" | "hybrid";
-export type PublishMode = "private" | "scheduled";
+export type PublishMode = "private" | "scheduled" | "public";
 export type EngineBackend = "nonoka" | "finesub";
 
 export interface BilibiliPartition {

@@ -88,7 +88,7 @@ class Repository:
             knowledge_subject=row["knowledge_subject"],
             badge_text=row["badge_text"],
             bili_tid=row["bili_tid"],
-            bili_tags=json.loads(row["bili_tags_json"] or "[]"),
+            bili_tags=json.loads(row["bili_tags_json"] or "[]") or [],
             max_auto_duration_sec=row["max_auto_duration_sec"],
             long_video_policy=row["long_video_policy"],
             allow_repost_confirmed=bool(row["allow_repost_confirmed"]),
@@ -161,6 +161,8 @@ class Repository:
         assignments: list[str] = []
         values: list[Any] = []
         for key, value in fields.items():
+            if value is None and key != "publish_template_id":
+                continue
             if key == "bili_tags":
                 assignments.append("bili_tags_json = ?")
                 values.append(json.dumps(value, ensure_ascii=False))
@@ -247,11 +249,14 @@ class Repository:
         error_msg: str = "",
     ) -> tuple[VideoRecord, bool]:
         """Insert a video if not already tracked; returns (record, created)."""
-        existing = self.get_video_by_external_id(platform, video_id)
-        if existing is not None:
-            return existing, False
         now = utc_now_iso()
         with self.db.transaction() as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM videos WHERE platform = ? AND video_id = ?",
+                (platform, video_id),
+            ).fetchone()
+            if existing_row is not None:
+                return self._row_to_video(existing_row), False
             cur = conn.execute(
                 """
                 INSERT INTO videos (
@@ -549,7 +554,7 @@ class Repository:
             title_template=row["title_template"] if "title_template" in keys else DEFAULT_TITLE_TEMPLATE,
             desc_template=row["desc_template"],
             bili_tid=row["bili_tid"],
-            bili_tags=json.loads(row["bili_tags_json"] or "[]"),
+            bili_tags=json.loads(row["bili_tags_json"] or "[]") or [],
             publish_mode=PublishMode(row["publish_mode"]),
             delay_hours=row["delay_hours"],
             is_default=bool(row["is_default"]),
@@ -608,6 +613,9 @@ class Repository:
         assignments: list[str] = []
         values: list[Any] = []
         with self.db.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM publish_templates WHERE id = ?", (template_id,)).fetchone()
+            if exists is None:
+                return None
             if fields.get("is_default"):
                 conn.execute("UPDATE publish_templates SET is_default = 0")
             for key, value in fields.items():
@@ -682,6 +690,9 @@ class Repository:
         assignments: list[str] = []
         values: list[Any] = []
         with self.db.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM subtitle_presets WHERE id = ?", (preset_id,)).fetchone()
+            if exists is None:
+                return None
             if fields.get("is_default"):
                 conn.execute("UPDATE subtitle_presets SET is_default = 0")
             for key, value in fields.items():

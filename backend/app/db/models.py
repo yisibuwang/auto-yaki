@@ -42,6 +42,7 @@ class CleanupMode(StrEnum):
 class PublishMode(StrEnum):
     PRIVATE = "private"
     SCHEDULED = "scheduled"
+    PUBLIC = "public"
 
 
 class CleanupPolicy(BaseModel):

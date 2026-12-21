@@ -48,12 +48,15 @@ if (Test-Path $IconFile) {
     --collect-submodules "uvicorn" `
     --collect-submodules "apscheduler" `
     --collect-submodules "pystray" `
+    --collect-submodules "socksio" `
     --collect-all "webview" `
     --collect-all "pythonnet" `
     --collect-all "clr_loader" `
     --hidden-import "app.main" `
     --hidden-import "pystray._win32" `
     --hidden-import "tzdata" `
+    --hidden-import "httpcore._sync.socks_proxy" `
+    --hidden-import "httpcore._async.socks_proxy" `
     --exclude-module "nonoka_x" `
     --exclude-module "finesub" `
     --exclude-module "torch" `

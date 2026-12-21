@@ -92,6 +92,7 @@ export const SettingsPage: React.FC<Props> = ({
   const [notifyOnUploadFailure, setNotifyOnUploadFailure] = useState(true);
   const [autostartSupported, setAutostartSupported] = useState(false);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const loadLiveNonokaSettings = useCallback(
@@ -185,8 +186,11 @@ export const SettingsPage: React.FC<Props> = ({
         setNotifyOnReview(nt.notify_on_review !== false);
         setNotifyOnUploadSuccess(nt.notify_on_upload_success !== false);
         setNotifyOnUploadFailure(nt.notify_on_upload_failure !== false);
+        setSettingsLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        onToast("读取设置失败，请稍后刷新页面重试");
+      });
   }, []);
 
   const handleSave = async () => {
@@ -239,7 +243,9 @@ export const SettingsPage: React.FC<Props> = ({
         },
         retry: {
           enabled: retryEnabled,
-          max_attempts: Math.max(0, Math.min(5, Math.round(Number(retryMaxAttempts) || 0))),
+          max_attempts: retryEnabled
+            ? Math.max(1, Math.min(5, Math.round(Number(retryMaxAttempts) || 2)))
+            : Math.max(0, Math.min(5, Math.round(Number(retryMaxAttempts) || 0))),
           base_delay_sec: Math.max(10, Math.min(3600, Math.round(Number(retryBaseDelaySec) || 60))),
           max_delay_sec: Math.max(60, Math.min(86400, Math.round(Number(retryMaxDelaySec) || 1800))),
         },
@@ -291,6 +297,8 @@ export const SettingsPage: React.FC<Props> = ({
       setGlobalModel(spec.defaultModel);
     } else if (spec && spec.models.length > 0) {
       setGlobalModel(spec.models[0].id);
+    } else {
+      setGlobalModel("");
     }
   };
 
@@ -350,7 +358,7 @@ export const SettingsPage: React.FC<Props> = ({
             配置 Nonoka 全局翻译模型双向同步、语音转写与压制参数、审片推送通知及开机自启。
           </p>
         </div>
-        <button className="md-btn filled" disabled={saving} onClick={handleSave}>
+        <button className="md-btn filled" disabled={saving || !settingsLoaded} onClick={handleSave}>
           {saving ? "保存中..." : "保存处理与通知设置"}
         </button>
       </div>
@@ -492,7 +500,10 @@ export const SettingsPage: React.FC<Props> = ({
                               const sp = nonokaSettings.modelRouting.providers.find((p) => p.id === nextP);
                               setTaskRouteEdits((prev) => ({
                                 ...prev,
-                                [tr.id]: { provider: nextP, model: sp?.defaultModel || "" },
+                                [tr.id]: {
+                                  provider: nextP,
+                                  model: sp?.defaultModel || sp?.models[0]?.id || "",
+                                },
                               }));
                             }}
                           >
@@ -664,8 +675,9 @@ export const SettingsPage: React.FC<Props> = ({
                       max={180}
                       className="md-input tabular-nums"
                       style={{ width: 82, padding: "4px 8px" }}
-                      value={chunkMinutes}
-                      onChange={(e) => setChunkMinutes(Math.max(5, Math.min(180, Number(e.target.value) || 20)))}
+                      value={chunkMinutes || ""}
+                      onChange={(e) => setChunkMinutes(Number(e.target.value))}
+                      onBlur={() => setChunkMinutes((v) => Math.max(5, Math.min(180, Math.round(Number(v) || 20))))}
                     />
                   </div>
                 )}
@@ -933,8 +945,9 @@ export const SettingsPage: React.FC<Props> = ({
                 max={1440}
                 className="md-input tabular-nums"
                 style={{ width: 92, padding: "5px 10px" }}
-                value={pollIntervalMin}
-                onChange={(e) => setPollIntervalMin(Math.max(1, Math.min(1440, Number(e.target.value) || 15)))}
+                value={pollIntervalMin || ""}
+                onChange={(e) => setPollIntervalMin(Number(e.target.value))}
+                onBlur={() => setPollIntervalMin((v) => Math.max(1, Math.min(1440, Math.round(Number(v) || 15))))}
               />
             </div>
           </div>
@@ -1056,8 +1069,9 @@ export const SettingsPage: React.FC<Props> = ({
                   min={1}
                   max={5}
                   className="md-input tabular-nums"
-                  value={retryMaxAttempts}
-                  onChange={(e) => setRetryMaxAttempts(Math.max(1, Math.min(5, Number(e.target.value) || 2)))}
+                  value={retryMaxAttempts || ""}
+                  onChange={(e) => setRetryMaxAttempts(Number(e.target.value))}
+                  onBlur={() => setRetryMaxAttempts((v) => Math.max(1, Math.min(5, Math.round(Number(v) || 2))))}
                 />
               </label>
               <label className="md-field">
@@ -1067,8 +1081,9 @@ export const SettingsPage: React.FC<Props> = ({
                   min={10}
                   max={3600}
                   className="md-input tabular-nums"
-                  value={retryBaseDelaySec}
-                  onChange={(e) => setRetryBaseDelaySec(Math.max(10, Number(e.target.value) || 60))}
+                  value={retryBaseDelaySec || ""}
+                  onChange={(e) => setRetryBaseDelaySec(Number(e.target.value))}
+                  onBlur={() => setRetryBaseDelaySec((v) => Math.max(10, Math.min(3600, Math.round(Number(v) || 60))))}
                 />
               </label>
               <label className="md-field">
@@ -1078,8 +1093,9 @@ export const SettingsPage: React.FC<Props> = ({
                   min={60}
                   max={86400}
                   className="md-input tabular-nums"
-                  value={retryMaxDelaySec}
-                  onChange={(e) => setRetryMaxDelaySec(Math.max(60, Number(e.target.value) || 1800))}
+                  value={retryMaxDelaySec || ""}
+                  onChange={(e) => setRetryMaxDelaySec(Number(e.target.value))}
+                  onBlur={() => setRetryMaxDelaySec((v) => Math.max(60, Math.min(86400, Math.round(Number(v) || 1800))))}
                 />
               </label>
             </div>

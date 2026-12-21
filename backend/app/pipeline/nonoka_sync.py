@@ -193,9 +193,9 @@ def read_nonoka_library_entry(nonoka_data_dir: str | Path | None, media_id: str)
     if not nonoka_data_dir or not media_id:
         return None
     lib_path = Path(nonoka_data_dir) / "library.json"
-    if not lib_path.is_file():
-        return None
     try:
+        if not lib_path.is_file():
+            return None
         entries = json.loads(lib_path.read_text(encoding="utf-8"))
         if not isinstance(entries, list):
             return None

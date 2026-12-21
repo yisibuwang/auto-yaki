@@ -35,6 +35,7 @@ _URL_CREDS_RE = re.compile(r"(https?|socks5h?)://([^:@\s/]+):([^@\s/]+)@", re.IG
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{10,}", re.IGNORECASE)
 _COOKIE_PAIR_RE = re.compile(r"\b(SESSDATA|bili_jct|DedeUserID|access_token|refresh_token)=([^;\s\"']+)", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,})\b")
+_TELEGRAM_BOT_URL_RE = re.compile(r"(https?://api\.telegram\.org/bot)([^/\s\"']+)", re.IGNORECASE)
 _WEBHOOK_TAIL_RE = re.compile(
     r"(https?://[^/\s]+/(?:api/webhooks/|open-apis/bot/v2/hook/|robot/send\?access_token=|cgi-bin/webhook/send\?key=))([^\s\"'&]+)",
     re.IGNORECASE,
@@ -51,6 +52,7 @@ def redact_text(text: str) -> str:
     out = _BEARER_RE.sub(r"\1***REDACTED***", out)
     out = _COOKIE_PAIR_RE.sub(r"\1=***REDACTED***", out)
     out = _SK_KEY_RE.sub("***REDACTED_KEY***", out)
+    out = _TELEGRAM_BOT_URL_RE.sub(r"\1***REDACTED***", out)
     out = _WEBHOOK_TAIL_RE.sub(r"\1***REDACTED***", out)
     return out
 

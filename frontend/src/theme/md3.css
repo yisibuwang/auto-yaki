@@ -963,8 +963,14 @@ body,
 
 .md-grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
   gap: 20px;
+}
+
+.md-grid-2 > *,
+.md-grid-3 > *,
+.md-grid-4 > * {
+  min-width: 0;
 }
 
 .md-row {
@@ -988,7 +994,10 @@ body,
   font-family: var(--md-sys-font-mono);
   font-size: 12px;
   max-height: 240px;
+  min-width: 0;
+  overflow-x: auto;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1024,6 +1033,8 @@ body,
   position: fixed;
   bottom: 24px;
   right: 24px;
+  max-width: min(560px, calc(100vw - 48px));
+  word-break: break-word;
   background: var(--md-sys-color-on-surface);
   color: var(--md-sys-color-surface);
   padding: 12px 20px;

@@ -31,6 +31,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
   const [ytCookieStatus, setYtCookieStatus] = useState<CookieStatusItem | null>(null);
   const [ytCookieDraft, setYtCookieDraft] = useState("");
   const [savingCookie, setSavingCookie] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const loadToolsAndCookies = useCallback(async () => {
@@ -76,8 +77,11 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           setProxyMode(savedProxy ? "custom" : "system");
         }
         setPotServerHome(String(dl.pot_server_home || ""));
+        setSettingsLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        onToast("读取环境配置失败，请稍后刷新页面重试");
+      });
   }, []);
 
   const handleSave = async () => {
@@ -105,7 +109,6 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           ...prevDl,
           pot_server_home: potServerHome.trim(),
           pot_plugin_dir: potServerHome.trim(),
-          cookies_file: ytCookieStatus?.configured ? ytCookieStatus.path : "",
         },
       });
       await onRefreshSystem();
@@ -143,10 +146,14 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
   };
 
   const handleClearYoutubeCookies = async () => {
-    const res = await api.clearYoutubeCookies();
-    setYtCookieStatus(res);
-    await onRefreshSystem();
-    onToast("已清除 YouTube Cookies");
+    try {
+      const res = await api.clearYoutubeCookies();
+      setYtCookieStatus(res);
+      await onRefreshSystem();
+      onToast("已清除 YouTube Cookies");
+    } catch (err) {
+      onToast(`清除失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const readFileInto = (file: File, setter: (text: string) => void) => {
@@ -169,7 +176,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
             集中选择外部 AI 字幕引擎（Nonoka Sub X / FineSub CLI）、一键下载必备工具链与配置网络代理和 YouTube 下载鉴权。
           </p>
         </div>
-        <button className="md-btn filled" disabled={saving} onClick={handleSave}>
+        <button className="md-btn filled" disabled={saving || !settingsLoaded} onClick={handleSave}>
           {saving ? "保存并探测中..." : "保存环境配置"}
         </button>
       </div>

@@ -80,7 +80,9 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
         setSubtitleStyle(normalizeSubtitleStyle(st));
         setLoaded(true);
       })
-      .catch(() => setLoaded(true));
+      .catch(() => {
+        onToast("读取压制与字幕设置失败，请稍后刷新页面重试");
+      });
   }, []);
 
   // Re-estimate output file size live whenever render or preview inputs change
@@ -152,6 +154,16 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
         },
         subtitle_style: {
           ...subtitleStyle,
+          zh: {
+            ...subtitleStyle.zh,
+            fontsize: Math.max(12, Math.min(180, Math.round(Number(subtitleStyle.zh.fontsize) || 40))),
+            spacing: Math.max(-10, Math.min(40, Number.isFinite(subtitleStyle.zh.spacing) ? subtitleStyle.zh.spacing : 0)),
+          },
+          ja: {
+            ...subtitleStyle.ja,
+            fontsize: Math.max(12, Math.min(180, Math.round(Number(subtitleStyle.ja.fontsize) || 28))),
+            spacing: Math.max(-10, Math.min(40, Number.isFinite(subtitleStyle.ja.spacing) ? subtitleStyle.ja.spacing : 0)),
+          },
           show_source_lane: subtitleStyle.ja.visible,
         },
       });
@@ -175,7 +187,7 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
             独立调整 FFmpeg 压制画质与码率上限、实时预估成品体积，并精细配置双语字幕样式与模板。
           </p>
         </div>
-        <button className="md-btn filled" disabled={saving} onClick={handleSaveAll}>
+        <button className="md-btn filled" disabled={saving || !loaded} onClick={handleSaveAll}>
           {saving ? "保存中..." : "保存压制与字幕配置"}
         </button>
       </div>
@@ -381,11 +393,12 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                   max={600}
                   className="md-input tabular-nums"
                   style={{ width: 88, padding: "5px 10px" }}
-                  value={estMinutes}
+                  value={estMinutes || ""}
                   onChange={(e) => {
                     setRefVideoId("");
-                    setEstMinutes(Math.max(1, Math.min(600, Number(e.target.value) || 30)));
+                    setEstMinutes(Number(e.target.value));
                   }}
+                  onBlur={() => setEstMinutes((v) => Math.max(1, Math.min(600, Math.round(Number(v) || 30))))}
                 />
               </div>
             </div>

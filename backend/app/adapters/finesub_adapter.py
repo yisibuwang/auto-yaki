@@ -208,9 +208,14 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
             cmd.extend(["--llm-model", req.llm_model.strip()])
         if self._extra_args:
             try:
-                cmd.extend(shlex.split(self._extra_args, posix=False))
+                raw_tokens = shlex.split(self._extra_args, posix=False)
             except ValueError:
-                cmd.extend(self._extra_args.split())
+                raw_tokens = self._extra_args.split()
+            for tok in raw_tokens:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"}:
+                    cmd.append(tok[1:-1])
+                else:
+                    cmd.append(tok)
         return cmd
 
     def start_task(self, req: SubtitleTaskRequest) -> dict[str, Any]:
@@ -219,7 +224,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
             raise RuntimeError(det.message)
         base_cmd: list[str] = list(det.details.get("command") or [])
         task_id = uuid.uuid4().hex
-        out_dir = req.media_path.parent / "finesub_out"
+        out_dir = req.media_path.parent / "finesub_out" / task_id[:8]
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = self.build_command(base_cmd, req, out_dir)
 
@@ -245,7 +250,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    cwd=det.data_dir or str(req.media_path.parent),
+                    cwd=det.data_dir if (det.data_dir and Path(det.data_dir).is_dir()) else str(req.media_path.parent),
                     **hidden_subprocess_kwargs(),
                 )
                 with self._lock:

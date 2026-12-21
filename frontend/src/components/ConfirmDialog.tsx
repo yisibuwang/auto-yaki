@@ -73,39 +73,62 @@ function iconContainerStyle(tone: DialogTone = "primary"): React.CSSProperties {
 
 export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [active, setActive] = useState<PendingDialog | null>(null);
+  const activeRef = useRef<PendingDialog | null>(null);
   const [promptVal, setPromptVal] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const settle = useCallback((result: unknown) => {
-    setActive((prev) => {
-      if (!prev) return null;
+    const prev = activeRef.current;
+    activeRef.current = null;
+    setActive(null);
+    if (!prev) return;
+    if (prev.kind === "confirm") {
+      prev.resolve(Boolean(result));
+    } else {
+      prev.resolve(result == null ? null : String(result));
+    }
+  }, []);
+
+  const openDialog = useCallback((next: PendingDialog) => {
+    const prev = activeRef.current;
+    activeRef.current = next;
+    setActive(next);
+    if (prev) {
       if (prev.kind === "confirm") {
-        prev.resolve(Boolean(result));
+        prev.resolve(false);
       } else {
-        prev.resolve(result == null ? null : String(result));
+        prev.resolve(null);
       }
-      return null;
-    });
+    }
   }, []);
 
-  const confirm = useCallback((opts: ConfirmOptions) => {
-    return new Promise<boolean>((resolve) => {
-      setActive({ kind: "confirm", opts, resolve });
-    });
-  }, []);
+  const confirm = useCallback(
+    (opts: ConfirmOptions) => {
+      return new Promise<boolean>((resolve) => {
+        openDialog({ kind: "confirm", opts, resolve });
+      });
+    },
+    [openDialog]
+  );
 
-  const choose = useCallback((opts: ChooseOptions) => {
-    return new Promise<string | null>((resolve) => {
-      setActive({ kind: "choose", opts, resolve });
-    });
-  }, []);
+  const choose = useCallback(
+    (opts: ChooseOptions) => {
+      return new Promise<string | null>((resolve) => {
+        openDialog({ kind: "choose", opts, resolve });
+      });
+    },
+    [openDialog]
+  );
 
-  const prompt = useCallback((opts: PromptOptions) => {
-    setPromptVal(opts.defaultValue ?? "");
-    return new Promise<string | null>((resolve) => {
-      setActive({ kind: "prompt", opts, resolve });
-    });
-  }, []);
+  const prompt = useCallback(
+    (opts: PromptOptions) => {
+      setPromptVal(opts.defaultValue ?? "");
+      return new Promise<string | null>((resolve) => {
+        openDialog({ kind: "prompt", opts, resolve });
+      });
+    },
+    [openDialog]
+  );
 
   useEffect(() => {
     if (!active) return;

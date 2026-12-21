@@ -407,7 +407,7 @@ export const AboutPage: React.FC<Props> = ({
             {["downloading", "extracting"].includes(uState) && (
               <div className="md-progress-track">
                 <div
-                  className="md-progress-fill"
+                  className="md-progress-bar"
                   style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
                 />
               </div>

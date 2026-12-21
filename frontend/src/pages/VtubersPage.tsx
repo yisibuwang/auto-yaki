@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import type {
@@ -45,6 +45,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   const dialog = useDialog();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const editingIdRef = useRef<number | null>(null);
+  editingIdRef.current = editingId;
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [resolving, setResolving] = useState(false);
@@ -101,11 +103,17 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       avatar_url: v.avatar_url || "",
       auto_upload: Boolean(v.auto_upload),
     });
+    setVoiceprints([]);
     setSheetOpen(true);
+    const targetId = v.id;
     api
-      .listVoiceprints(v.id)
-      .then(setVoiceprints)
-      .catch(() => setVoiceprints([]));
+      .listVoiceprints(targetId)
+      .then((list) => {
+        if (editingIdRef.current === targetId) setVoiceprints(list);
+      })
+      .catch(() => {
+        if (editingIdRef.current === targetId) setVoiceprints([]);
+      });
   };
 
   const handleResolveChannel = async () => {
@@ -146,7 +154,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const handleUploadVoiceprint = async (file: File) => {
-    if (editingId == null) return;
+    const targetId = editingId;
+    if (targetId == null) return;
     setUploadingVp(true);
     try {
       const b64 = await new Promise<string>((resolve, reject) => {
@@ -159,9 +168,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         reader.onerror = () => reject(reader.error || new Error("读取音频文件失败"));
         reader.readAsDataURL(file);
       });
-      await api.enrollVoiceprint(editingId, { filename: file.name, content_base64: b64 });
-      const latest = await api.listVoiceprints(editingId);
-      setVoiceprints(latest);
+      await api.enrollVoiceprint(targetId, { filename: file.name, content_base64: b64 });
+      const latest = await api.listVoiceprints(targetId);
+      if (editingIdRef.current === targetId) {
+        setVoiceprints(latest);
+      }
       onToast("已提取 WeSpeaker 256 维声纹并入库");
     } catch (err) {
       onToast(`声纹入库失败：${err instanceof Error ? err.message : String(err)}`);
@@ -172,9 +183,13 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
 
   const handleDeleteVoiceprint = async (vpId: number) => {
     if (editingId == null) return;
-    await api.deleteVoiceprint(vpId);
-    setVoiceprints((prev) => prev.filter((item) => item.id !== vpId));
-    onToast("已移除声纹样本");
+    try {
+      await api.deleteVoiceprint(vpId);
+      setVoiceprints((prev) => prev.filter((item) => item.id !== vpId));
+      onToast("已移除声纹样本");
+    } catch (err) {
+      onToast(`移除声纹失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleRefreshAvatar = async (vtuberId: number) => {
@@ -220,6 +235,18 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       return;
     }
 
+    const normColor = (raw: string): string | null => {
+      const trimmed = raw.trim();
+      const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+      return /^#[0-9A-Fa-f]{6}$/.test(withHash) ? withHash.toUpperCase() : null;
+    };
+    const safePrimary = normColor(form.primary_color);
+    const safeSecondary = normColor(form.secondary_color);
+    if (!safePrimary || !safeSecondary) {
+      onToast("应援色格式无效，请填写 6 位十六进制色值（例如 #FF7EB6）");
+      return;
+    }
+
     setSaving(true);
     try {
       const tags = form.bili_tags_text
@@ -227,16 +254,19 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         .map((s) => s.trim())
         .filter(Boolean);
       const url = curl || `https://www.youtube.com/channel/${cid}`;
+      const safeMin = Number.isFinite(form.max_auto_duration_min) && form.max_auto_duration_min > 0
+        ? form.max_auto_duration_min
+        : 45;
       const payloadCommon = {
         name: vname,
         channel_url: url,
-        primary_color: form.primary_color,
-        secondary_color: form.secondary_color,
+        primary_color: safePrimary,
+        secondary_color: safeSecondary,
         knowledge_subject: form.knowledge_subject.trim(),
-        badge_text: form.badge_text.trim(), // 允许留空，不贴多余角标
+        badge_text: form.badge_text.trim().slice(0, 24), // 允许留空，不贴多余角标
         bili_tid: Number(form.bili_tid) || 21,
         bili_tags: tags,
-        max_auto_duration_sec: Math.max(60, Math.round(form.max_auto_duration_min * 60)),
+        max_auto_duration_sec: Math.max(60, Math.round(safeMin * 60)),
         long_video_policy: form.long_video_policy,
         allow_repost_confirmed: form.allow_repost_confirmed,
         keep_forever: form.keep_forever,
@@ -266,8 +296,12 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const toggleEnabled = async (v: Vtuber) => {
-    await api.updateVtuber(v.id, { enabled: !v.enabled });
-    await onRefresh();
+    try {
+      await api.updateVtuber(v.id, { enabled: !v.enabled });
+      await onRefresh();
+    } catch (err) {
+      onToast(`切换监控状态失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const removeVtb = async (v: Vtuber) => {
@@ -280,9 +314,13 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       icon: "delete",
     });
     if (!ok) return;
-    await api.deleteVtuber(v.id);
-    onToast(`已删除 ${v.name}`);
-    await onRefresh();
+    try {
+      await api.deleteVtuber(v.id);
+      onToast(`已删除 ${v.name}`);
+      await onRefresh();
+    } catch (err) {
+      onToast(`删除档案失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   return (
@@ -470,7 +508,9 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       <input
                         className="md-input"
                         value={form.channel_input}
-                        onChange={(e) => setForm({ ...form, channel_input: e.target.value })}
+                        onChange={(e) =>
+                          setForm({ ...form, channel_input: e.target.value, channel_id: "", channel_url: "" })
+                        }
                         placeholder="https://www.youtube.com/@SuiseiChannel"
                       />
                       <button
@@ -547,6 +587,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     <span className="md-field-label">封面角标文案（留空则不贴任何东西）</span>
                     <input
                       className="md-input"
+                      maxLength={24}
                       value={form.badge_text}
                       onChange={(e) => setForm({ ...form, badge_text: e.target.value })}
                       placeholder="留空保持干净原封面"
@@ -626,8 +667,14 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       type="number"
                       min={1}
                       className="md-input tabular-nums"
-                      value={form.max_auto_duration_min}
+                      value={form.max_auto_duration_min || ""}
                       onChange={(e) => setForm({ ...form, max_auto_duration_min: Number(e.target.value) })}
+                      onBlur={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          max_auto_duration_min: Math.max(1, Math.round(Number(prev.max_auto_duration_min) || 45)),
+                        }))
+                      }
                     />
                   </label>
                   <label className="md-field" style={{ flex: 1 }}>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import urllib.request
 from typing import Any
@@ -18,7 +19,8 @@ def normalize_proxy_url(raw: str) -> str:
         return DIRECT_PROXY_SENTINEL
 
     # Windows ProxyServer may be formatted as "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=..."
-    if "=" in text and "://" not in text:
+    # or include schemes like "http=http://127.0.0.1:7890;https=http://127.0.0.1:7890"
+    if ";" in text or re.match(r"^(?:https?|socks\d*)=", text, re.IGNORECASE):
         pairs: dict[str, str] = {}
         for part in text.split(";"):
             if "=" in part:
@@ -113,19 +115,23 @@ def resolve_effective_proxy(repo: Any) -> str:
 def apply_httpx_proxy_kwargs(kwargs: dict[str, Any], proxy: str = "") -> dict[str, Any]:
     """Mutate and return `httpx.Client` kwargs honoring `direct`, explicit URL, or default."""
     cleaned = (proxy or "").strip()
-    if cleaned == DIRECT_PROXY_SENTINEL:
+    if cleaned.lower() == DIRECT_PROXY_SENTINEL:
         kwargs["trust_env"] = False
     elif cleaned:
-        kwargs["proxy"] = normalize_proxy_url(cleaned)
-        kwargs["trust_env"] = False
+        norm = normalize_proxy_url(cleaned)
+        if norm and norm.lower() != DIRECT_PROXY_SENTINEL:
+            kwargs["proxy"] = norm
+            kwargs["trust_env"] = False
     return kwargs
 
 
 def ytdlp_proxy_args(proxy: str = "") -> list[str]:
     """Return `yt-dlp` CLI arguments honoring `direct` (`--proxy ""`) or explicit URL."""
     cleaned = (proxy or "").strip()
-    if cleaned == DIRECT_PROXY_SENTINEL:
+    if cleaned.lower() == DIRECT_PROXY_SENTINEL:
         return ["--proxy", ""]
     if cleaned:
-        return ["--proxy", normalize_proxy_url(cleaned)]
+        norm = normalize_proxy_url(cleaned)
+        if norm and norm.lower() != DIRECT_PROXY_SENTINEL:
+            return ["--proxy", norm]
     return []

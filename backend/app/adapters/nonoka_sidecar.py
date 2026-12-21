@@ -314,6 +314,7 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 cwd=str(Path(detection.sidecar_script).parent),
                 **hidden_subprocess_kwargs(),
             )
@@ -341,7 +342,11 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                 timeout=httpx.Timeout(30.0, connect=5.0),
                 trust_env=False,
             )
-            return self.get_capabilities()
+            try:
+                return self.get_capabilities()
+            except Exception:
+                self.stop_session()
+                raise
 
     @staticmethod
     def _start_pipe_drains(proc: subprocess.Popen[str]) -> None:
@@ -588,6 +593,12 @@ class NonokaSessionManager:
                     adapter = None  # type: ignore[assignment]
                     cached_caps = {}
             else:
+                if self._adapter is not None:
+                    self._adapter.stop_session()
+                    self._adapter = None
+                    self._config_key = None
+                    self._last_caps = {}
+                    self._leases = 0
                 adapter = None  # type: ignore[assignment]
                 cached_caps = {}
 
@@ -612,13 +623,15 @@ class NonokaSessionManager:
                         self._last_caps = dict(fresh)
                 return adapter, fresh
             except Exception:
-                self.release()
+                self.release(adapter)
                 raise
         return adapter, cached_caps
 
-    def release(self) -> None:
+    def release(self, adapter: NonokaExternalAdapter | None = None) -> None:
         adapter_to_stop: NonokaExternalAdapter | None = None
         with self._lock:
+            if adapter is not None and adapter is not self._adapter:
+                return
             if self._leases > 0:
                 self._leases -= 1
             if self._leases == 0 and self._adapter is not None:
@@ -657,7 +670,7 @@ class NonokaSessionManager:
         try:
             yield adapter, caps
         finally:
-            self.release()
+            self.release(adapter)
 
 
 class ManagedNonokaAdapter(SubtitleEngineAdapter):
@@ -693,9 +706,10 @@ class ManagedNonokaAdapter(SubtitleEngineAdapter):
     def stop_session(self) -> None:
         if not self._held:
             return
+        adapter = self._adapter
         self._held = False
         self._adapter = None
-        self._manager.release()
+        self._manager.release(adapter)
 
     def _require(self) -> NonokaExternalAdapter:
         if not self._held or self._adapter is None:

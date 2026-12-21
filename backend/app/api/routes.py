@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import shutil
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..adapters.finesub_adapter import FinesubDetector
 from ..adapters.nonoka_detector import NonokaDetector, is_nonoka_desktop_running
@@ -78,6 +79,7 @@ from ..pipeline.upload_orchestrator import (
     start_bilibili_upload,
 )
 from ..pipeline.voiceprint import (
+    EMBEDDING_DIM,
     extract_embedding_via_nonoka,
     extract_wav_clip,
     pack_embedding,
@@ -270,6 +272,20 @@ def create_router(
         if video.work_dir:
             return Path(video.work_dir)
         return config.videos_dir / f"{video.platform}_{video.video_id}"
+
+    def _ensure_video_not_active(video: Any, action_label: str, *, strict_status: bool = True) -> None:
+        snap = worker.snapshot()
+        is_running_here = snap.get("active_video_id") == video.id or worker.is_uploading(video.id)
+        is_blocked_status = (
+            video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES
+            if strict_status
+            else video.status == VideoStatus.UPLOADING
+        )
+        if is_running_here or is_blocked_status:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该任务正在执行中，请先点击「取消」等待停止后再{action_label}。",
+            )
 
     # ------------------------------------------------------------------
     # System & External Dependency Gatekeeper
@@ -760,7 +776,10 @@ def create_router(
 
     @router.patch("/api/publish-templates/{template_id}")
     def update_publish_template(template_id: int, payload: PublishTemplateUpdate) -> dict[str, Any]:
-        updated = repo.update_publish_template(template_id, payload)
+        try:
+            updated = repo.update_publish_template(template_id, payload)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="模板名称已存在") from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="发布模板不存在")
         return updated.model_dump()
@@ -1037,14 +1056,17 @@ def create_router(
         vtb_dir = config.voiceprints_dir / f"vtb_{vtuber_id}"
         vtb_dir.mkdir(parents=True, exist_ok=True)
 
+        wrote_upload_file = False
         if payload.content_base64:
             safe_name = Path(payload.filename).name or "sample.wav"
             dest = vtb_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
             try:
                 dest.write_bytes(base64.b64decode(payload.content_base64))
             except Exception as exc:  # noqa: BLE001
+                dest.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail=f"Invalid base64 audio payload: {exc}") from exc
             source_audio = dest
+            wrote_upload_file = True
         elif payload.sample_path:
             source_audio = Path(payload.sample_path).expanduser().resolve()
             if not source_audio.is_file():
@@ -1054,6 +1076,15 @@ def create_router(
 
         if payload.precomputed_embedding is not None:
             vec = payload.precomputed_embedding
+            if len(vec) != EMBEDDING_DIM or not all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in vec
+            ):
+                if wrote_upload_file:
+                    source_audio.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"precomputed_embedding 必须是长度为 {EMBEDDING_DIM} 的有效浮点数数组",
+                )
         else:
             nonoka_cfg = repo.get_setting("nonoka", {}) or {}
             detector = NonokaDetector(
@@ -1064,6 +1095,8 @@ def create_router(
             )
             detection = detector.detect()
             if not detection.can_run_ai:
+                if wrote_upload_file:
+                    source_audio.unlink(missing_ok=True)
                 raise HTTPException(status_code=503, detail=detection.message)
             render_cfg = repo.get_setting("render", {}) or {}
             ffmpeg_bin = resolve_tool_executable(
@@ -1074,6 +1107,8 @@ def create_router(
                 extract_wav_clip(source_audio, wav_clip, start_sec=0.0, duration_sec=30.0, ffmpeg_bin=ffmpeg_bin)
                 vec = extract_embedding_via_nonoka(wav_clip, detection)
             except Exception as exc:  # noqa: BLE001
+                if wrote_upload_file:
+                    source_audio.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
                 wav_clip.unlink(missing_ok=True)
@@ -1181,6 +1216,7 @@ def create_router(
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        _ensure_video_not_active(video, "重试", strict_status=False)
         next_status = target_status
         if next_status is None:
             next_status = compute_smart_retry_status(repo, video, _video_work_dir(video), fresh=fresh)
@@ -1210,6 +1246,7 @@ def create_router(
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        _ensure_video_not_active(video, "重配色压制", strict_status=False)
         write_recolor_request(_video_work_dir(video), mode)
         updated = repo.update_video(
             video_row_id,
@@ -1236,9 +1273,7 @@ def create_router(
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
-        snap = worker.snapshot()
-        if snap.get("active_video_id") == video_row_id or worker.is_uploading(video_row_id):
-            raise HTTPException(status_code=409, detail="该任务正在执行中，请先点击「取消」等待停止后再删除。")
+        _ensure_video_not_active(video, "删除")
         files_deleted = False
         if delete_files:
             work_dir = _video_work_dir(video)
@@ -1451,6 +1486,8 @@ def create_router(
                     status_code=409,
                     detail=f"该视频已在队列中（当前状态：{existing.status.value}），无需重复添加。",
                 )
+            if payload.force_requeue:
+                _ensure_video_not_active(existing, "重新入队")
             updated = repo.update_video(
                 existing.id,
                 vtuber_id=vtuber.id if vtuber else existing.vtuber_id,
@@ -1460,6 +1497,8 @@ def create_router(
                 duration_sec=duration_sec or existing.duration_sec,
                 live_status=live_status or existing.live_status,
                 status=VideoStatus.QUEUED_DOWNLOAD,
+                retry_count=0,
+                next_retry_at="",
                 error_msg="",
             ) or existing
             events.publish(
@@ -1651,22 +1690,43 @@ def create_router(
 
     @router.put("/api/settings")
     def update_settings(payload: SettingsPayload) -> dict[str, Any]:
+        # Validate all known structured keys before persisting any change (atomic validation).
+        staged: list[tuple[str, Any]] = []
+        reschedule_poll: int | None = None
         for key, value in payload.values.items():
             if key == "cleanup_policy":
-                validated = CleanupPolicy(**value)
-                repo.set_setting(key, validated.model_dump())
+                if not isinstance(value, dict):
+                    raise HTTPException(status_code=400, detail="cleanup_policy 必须是 JSON 对象")
+                try:
+                    validated = CleanupPolicy(**value)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"清理策略参数无效：{exc}") from exc
+                staged.append((key, validated.model_dump()))
             elif key == "monitor" and isinstance(value, dict):
-                poll_min = max(1, min(1440, int(value.get("poll_interval_minutes") or 15)))
-                cooldown_min = max(0, min(240, int(value.get("post_stream_cooldown_minutes", 20))))
-                repo.set_setting(
-                    "monitor",
-                    {
-                        "poll_interval_minutes": poll_min,
-                        "post_stream_cooldown_minutes": cooldown_min,
-                    },
+                try:
+                    raw_poll = value.get("poll_interval_minutes")
+                    poll_min = 15 if raw_poll in (None, "") else int(raw_poll)
+                    poll_min = max(1, min(1440, poll_min))
+                    raw_cd = value.get("post_stream_cooldown_minutes", 20)
+                    cooldown_min = 20 if raw_cd in (None, "") else int(raw_cd)
+                    cooldown_min = max(0, min(240, cooldown_min))
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"追更监控参数无效：{exc}") from exc
+                staged.append(
+                    (
+                        "monitor",
+                        {
+                            "poll_interval_minutes": poll_min,
+                            "post_stream_cooldown_minutes": cooldown_min,
+                        },
+                    )
                 )
-                scheduler.reschedule(poll_min)
-            elif key == "timeouts" and isinstance(value, dict):
+                reschedule_poll = poll_min
+            else:
+                staged.append((key, value))
+
+        for key, value in staged:
+            if key == "timeouts" and isinstance(value, dict):
                 repo.set_setting("timeouts", value)
                 repo.set_setting("timeouts", resolve_timeout_config(repo))
             elif key == "retry" and isinstance(value, dict):
@@ -1676,6 +1736,8 @@ def create_router(
                 repo.set_setting("auto_update", resolve_auto_update_config(value))
             else:
                 repo.set_setting(key, value)
+        if reschedule_poll is not None:
+            scheduler.reschedule(reschedule_poll)
         return repo.get_all_settings()
 
     @router.post("/api/settings/test-notify")

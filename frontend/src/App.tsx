@@ -167,7 +167,7 @@ export const App: React.FC = () => {
         api.listVideos(),
       ]);
       setSystem(st);
-      if (st.update_state && st.update_state.state !== "idle") {
+      if (st.update_state) {
         setUpdateState(st.update_state);
       }
       if (!onboardingCheckedRef.current) {
@@ -192,12 +192,31 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshAll();
     const timer = window.setInterval(refreshAll, 8000);
+    const connectedAtMs = Date.now();
+    const seenEventKeys = new Set<string>();
+    let refreshDebounce: number | undefined;
+    const scheduleRefresh = () => {
+      if (refreshDebounce !== undefined) return;
+      refreshDebounce = window.setTimeout(() => {
+        refreshDebounce = undefined;
+        refreshAll();
+      }, 250);
+    };
     const disconnect = connectEventStream((ev) => {
+      const evKey = `${ev.timestamp}|${ev.type}|${JSON.stringify(ev.payload || {})}`;
+      if (seenEventKeys.has(evKey)) return;
+      seenEventKeys.add(evKey);
+      if (seenEventKeys.size > 400) {
+        const first = seenEventKeys.values().next().value;
+        if (first !== undefined) seenEventKeys.delete(first);
+      }
+      const evMs = Date.parse(ev.timestamp || "");
+      const isLiveEvent = Number.isNaN(evMs) || evMs >= connectedAtMs - 1500;
       setEvents((prev) => [...prev.slice(-120), ev]);
       if (ev.type === "app.update_status" && ev.payload) {
         const nextSt = ev.payload as unknown as AppUpdateState;
         setUpdateState(nextSt);
-        if (nextSt.state !== "idle") {
+        if (isLiveEvent && nextSt.state !== "idle") {
           setUpdateBannerDismissed(false);
         }
       }
@@ -220,7 +239,7 @@ export const App: React.FC = () => {
               started_at: prev.worker.active_upload?.started_at || "",
             };
           }
-          if (stage === "upload" || !prev.worker.active_video_id || prev.worker.active_video_id === vid) {
+          if (!prev.worker.active_video_id || prev.worker.active_video_id === vid) {
             nextWorker.active_video_id = vid ?? prev.worker.active_video_id;
             nextWorker.active_stage = substage ? `${stage}:${substage}` : stage || prev.worker.active_stage;
             if (pct !== undefined) nextWorker.active_progress = pct;
@@ -229,7 +248,7 @@ export const App: React.FC = () => {
           return { ...prev, worker: nextWorker };
         });
       }
-      if (ev.type === "monitor.polled" && ev.payload?.source === "startup") {
+      if (isLiveEvent && ev.type === "monitor.polled" && ev.payload?.source === "startup") {
         const disc = ev.payload?.discovered as Record<string, string[]> | undefined;
         const total = disc ? Object.values(disc).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0) : 0;
         if (total > 0) {
@@ -254,6 +273,7 @@ export const App: React.FC = () => {
         });
       }
       if (
+        isLiveEvent &&
         [
           "task.started",
           "task.completed",
@@ -269,14 +289,15 @@ export const App: React.FC = () => {
           "vtuber.avatar_updated",
         ].includes(ev.type)
       ) {
-        refreshAll();
+        scheduleRefresh();
       }
     });
     return () => {
       window.clearInterval(timer);
+      if (refreshDebounce !== undefined) window.clearTimeout(refreshDebounce);
       disconnect();
     };
-  }, [refreshAll]);
+  }, [refreshAll, showToast]);
 
   const handleTogglePause = async () => {
     if (!system) return;
@@ -504,7 +525,7 @@ export const App: React.FC = () => {
                   {showProgress && (
                     <div className="md-progress-track">
                       <div
-                        className="md-progress-fill"
+                        className="md-progress-bar"
                         style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
                       />
                     </div>

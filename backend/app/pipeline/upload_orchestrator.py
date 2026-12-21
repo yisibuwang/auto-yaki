@@ -264,7 +264,7 @@ def start_bilibili_upload(
     if not dry_run:
         if video.status == VideoStatus.UPLOADING or worker.is_uploading(video_row_id):
             raise UploadPreconditionError("该视频正在投稿上传中，请勿重复提交。", status_code=409)
-        if video.status == VideoStatus.UPLOADED and not force_reupload:
+        if (video.status == VideoStatus.UPLOADED or bool(video.bvid)) and not force_reupload:
             bvid_hint = f"（{video.bvid}）" if video.bvid else ""
             raise UploadPreconditionError(f"该视频已投稿成功{bvid_hint}，无需重复投稿。", status_code=409)
 
@@ -309,11 +309,26 @@ def start_bilibili_upload(
         biliup_bin=biliup_bin,
         cookies_path=config.cookies_dir / "biliup_cookies.json",
     )
-    safe_delay_hours = (
-        max(4, min(48, int(raw_delay)))
-        if effective_mode == PublishMode.PRIVATE
-        else int(raw_delay)
-    )
+    if effective_mode == PublishMode.SCHEDULED:
+        try:
+            parsed_delay = int(raw_delay)
+        except (TypeError, ValueError) as exc:
+            raise UploadPreconditionError(
+                "定时延迟发布小时数必须在 4～48 小时之间（如需立刻公开请选择「立刻公开发布」模式）",
+                status_code=400,
+            ) from exc
+        if parsed_delay < 4 or parsed_delay > 48:
+            raise UploadPreconditionError(
+                "定时延迟发布小时数必须在 4～48 小时之间（如需立刻公开请选择「立刻公开发布」模式）",
+                status_code=400,
+            )
+        safe_delay_hours = parsed_delay
+    else:
+        try:
+            parsed_delay = int(raw_delay)
+        except (TypeError, ValueError):
+            parsed_delay = 8
+        safe_delay_hours = max(4, min(48, parsed_delay))
     try:
         req = UploadRequest(
             video_path=candidate_mp4,
@@ -355,9 +370,18 @@ def start_bilibili_upload(
     file_size = candidate_mp4.stat().st_size
     cmd_preview = uploader.build_command(req)
     prev_status = video.status if video.status != VideoStatus.UPLOADING else VideoStatus.PENDING_REVIEW
-    run = repo.create_task_run(video.id, "upload")
-    repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
-    cancel_event = worker.start_upload_tracking(video.id, file_size_bytes=file_size)
+    try:
+        cancel_event = worker.start_upload_tracking(video.id, file_size_bytes=file_size)
+    except RuntimeError as exc:
+        raise UploadPreconditionError("该视频正在投稿上传中，请勿重复提交。", status_code=409) from exc
+    if cancel_event is None:
+        raise UploadPreconditionError("该视频正在投稿上传中，请勿重复提交。", status_code=409)
+    try:
+        run = repo.create_task_run(video.id, "upload")
+        repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
+    except Exception:
+        worker.finish_upload_tracking(video.id)
+        raise
     events.publish(
         "task.started",
         {
@@ -369,11 +393,12 @@ def start_bilibili_upload(
         },
     )
 
-    mode_desc = (
-        f"定时延迟 {req.delay_hours} 小时公开"
-        if req.publish_mode == PublishMode.SCHEDULED
-        else "仅自己可见（审核缓冲）"
-    )
+    if req.publish_mode == PublishMode.SCHEDULED:
+        mode_desc = f"定时延迟 {req.delay_hours} 小时公开"
+    elif req.publish_mode == PublishMode.PUBLIC:
+        mode_desc = "立刻公开发布"
+    else:
+        mode_desc = "仅自己可见（审核缓冲）"
 
     def _bg_upload() -> None:
         def _on_progress(pct: float, prog_line: str) -> None:
@@ -442,12 +467,10 @@ def start_bilibili_upload(
         except UploadCancelledError as exc:
             repo.update_video(video.id, status=prev_status, error_msg=str(exc))
             repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
-            worker.finish_upload_tracking(video.id)
             events.publish("task.cancelled", {"video_id": video.id, "stage": "upload", "message": str(exc)})
         except Exception as exc:  # noqa: BLE001
             repo.update_video(video.id, status=prev_status, error_msg=str(exc))
             repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
-            worker.finish_upload_tracking(video.id)
             events.publish("task.failed", {"video_id": video.id, "stage": "upload", "error": str(exc)})
             send_configured_notification(
                 repo,
@@ -462,6 +485,8 @@ def start_bilibili_upload(
                 ),
                 extra={"auto_triggered": auto_triggered},
             )
+        finally:
+            worker.finish_upload_tracking(video.id)
 
     threading.Thread(target=_bg_upload, name=f"upload-video-{video.id}", daemon=True).start()
     return {

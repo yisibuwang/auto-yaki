@@ -368,7 +368,7 @@ export const QueuePage: React.FC<Props> = ({
         />
       )}
 
-      <div className="md-card outlined" style={{ padding: 0, overflow: "hidden" }}>
+      <div className="md-card outlined" style={{ padding: 0, overflowX: "auto" }}>
         {filtered.length === 0 ? (
           <div style={{ padding: 40, textAlign: "center" }} className="md-card-subtitle">
             当前筛选条件下暂无任务记录。

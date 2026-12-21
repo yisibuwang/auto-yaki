@@ -346,19 +346,23 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
       icon: "delete",
     });
     if (!ok) return;
-    await api.deleteSubtitlePreset(id);
-    setSelectedPresetId("");
-    const remaining = await loadPresets(null);
-    if (remaining.length > 0 && onCommitStyle) {
-      const fallback = remaining.find((p) => p.is_default) || remaining[0];
-      const nextStyle: SubtitleStyleConfig = {
-        ...normalizeSubtitleStyle(fallback.style as unknown as Record<string, unknown>),
-        active_preset_id: fallback.id,
-      };
-      onChange(nextStyle);
-      await onCommitStyle(nextStyle);
+    try {
+      await api.deleteSubtitlePreset(id);
+      setSelectedPresetId("");
+      const remaining = await loadPresets(null);
+      if (remaining.length > 0 && onCommitStyle) {
+        const fallback = remaining.find((p) => p.is_default) || remaining[0];
+        const nextStyle: SubtitleStyleConfig = {
+          ...normalizeSubtitleStyle(fallback.style as unknown as Record<string, unknown>),
+          active_preset_id: fallback.id,
+        };
+        onChange(nextStyle);
+        await onCommitStyle(nextStyle);
+      }
+      onToast("已删除字幕样式模板");
+    } catch (err) {
+      onToast(`删除模板失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    onToast("已删除字幕样式模板");
   };
 
   const handleSwapVerticalMargins = () => {
@@ -535,7 +539,13 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               </div>
             </div>
 
-            <div className="md-grid-2" style={{ gap: 10 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                gap: 10,
+              }}
+            >
               <div
                 className="md-row-between"
                 style={{
@@ -638,8 +648,9 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 max={180}
                 className="md-input tabular-nums"
                 style={{ width: 72, padding: "6px 10px" }}
-                value={lane.fontsize}
-                onChange={(e) => updateLane({ fontsize: Math.max(12, Math.min(180, Number(e.target.value) || 40)) })}
+                value={lane.fontsize || ""}
+                onChange={(e) => updateLane({ fontsize: Number(e.target.value) })}
+                onBlur={() => updateLane({ fontsize: Math.max(12, Math.min(180, Math.round(Number(lane.fontsize) || 40))) })}
               />
             </div>
 
@@ -663,8 +674,20 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 step={0.5}
                 className="md-input tabular-nums"
                 style={{ width: 72, padding: "6px 10px" }}
-                value={lane.spacing}
-                onChange={(e) => updateLane({ spacing: Number(e.target.value) || 0 })}
+                value={Number.isNaN(lane.spacing) ? "" : lane.spacing}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  if (raw === "" || raw === "-") {
+                    updateLane({ spacing: NaN });
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (Number.isFinite(n)) updateLane({ spacing: n });
+                }}
+                onBlur={() => {
+                  const n = Number.isFinite(lane.spacing) ? lane.spacing : 0;
+                  updateLane({ spacing: Math.max(-10, Math.min(40, n)) });
+                }}
               />
             </div>
 

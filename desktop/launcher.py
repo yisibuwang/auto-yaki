@@ -80,8 +80,11 @@ def release_single_instance_mutex(handle: int | None) -> None:
 
 def pick_port(preferred: int) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        if sock.connect_ex(("127.0.0.1", preferred)) != 0:
+        try:
+            sock.bind(("127.0.0.1", preferred))
             return preferred
+        except OSError:
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
@@ -250,6 +253,11 @@ def main() -> int:
                 server_thread.join(timeout=5.0)
                 return 0
             except Exception:  # noqa: BLE001
+                if tray_icon is not None:
+                    try:
+                        tray_icon.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
                 logging.error("WebView2 failed, falling back to browser + tray:\n%s", traceback.format_exc())
 
         webbrowser.open(url)
