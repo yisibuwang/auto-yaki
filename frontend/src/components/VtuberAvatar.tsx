@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { Vtuber } from "../api/types";
+import { oshiOnSolidColor } from "../theme/color";
 
 interface Props {
   vtuber?: Pick<Vtuber, "id" | "name" | "primary_color" | "avatar_cached" | "avatar_version"> | null;
@@ -18,7 +19,10 @@ export const VtuberAvatar: React.FC<Props> = ({
   size = 42,
   ring = true,
 }) => {
-  const color = primaryColor || vtuber?.primary_color || "#6750A4";
+  const rawColor = (primaryColor || vtuber?.primary_color || "").trim();
+  const validHex = /^#[0-9A-Fa-f]{6}$/.test(rawColor) ? rawColor : "";
+  const color = validHex || "var(--md-sys-color-primary)";
+  const onSolid = validHex ? oshiOnSolidColor(validHex) : "var(--md-sys-color-on-primary)";
   const label = (fallbackName ?? vtuber?.name ?? "?").trim();
   const initial = label ? label.slice(0, 1) : "?";
   const computedSrc =
@@ -66,7 +70,7 @@ export const VtuberAvatar: React.FC<Props> = ({
         display: "inline-flex",
         alignItems: "center",
         justifyContent: "center",
-        color: "#fff",
+        color: onSolid,
         fontWeight: 700,
         fontSize: Math.max(11, Math.round(size * 0.42)),
       }}

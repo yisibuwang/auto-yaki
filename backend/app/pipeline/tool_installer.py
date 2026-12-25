@@ -155,7 +155,7 @@ def install_tool(
     """Download and install an official Windows x64 tool into `data/tools/<tool_id>/`."""
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(60.0, read=600.0),
-        "headers": {"User-Agent": "Auto-Yaki/1.1.0"},
+        "headers": {"User-Agent": "Auto-Yaki/1.2.0"},
     }
     apply_httpx_proxy_kwargs(client_kwargs, proxy)
 

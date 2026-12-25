@@ -3,14 +3,17 @@ import { api } from "../api/client";
 import type {
   BiliQrStartResult,
   BilibiliPartition,
+  BilibiliSeason,
   CookieStatusItem,
   PublishMode,
   PublishTemplate,
   SystemStatus,
   VideoRecord,
 } from "../api/types";
+import { BilibiliSeasonField } from "../components/BilibiliSeasonField";
 import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
+import { MdSwitch } from "../components/MdSwitch";
 import { VideoStatusPill } from "../components/StatusPill";
 
 interface Props {
@@ -64,16 +67,23 @@ export const BilibiliPage: React.FC<Props> = ({
   const [qrStateKind, setQrStateKind] = useState<"idle" | "waiting" | "scanned" | "expired" | "confirmed" | "error">("idle");
   const pollTimerRef = useRef<number | null>(null);
   const qrSessionSeqRef = useRef<number>(0);
+  const cookieFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Publish templates & partitions
+  // Publish templates, partitions & Bilibili collections (seasons)
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
   const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
+  const [seasons, setSeasons] = useState<BilibiliSeason[]>([]);
+  const [seasonsConfigured, setSeasonsConfigured] = useState(false);
+  const [seasonsLoading, setSeasonsLoading] = useState(false);
+  const [seasonsError, setSeasonsError] = useState("");
   const [editingTplId, setEditingTplId] = useState<number | null>(null);
   const [tplName, setTplName] = useState("");
   const [tplPrefix, setTplPrefix] = useState("【AI熟肉】");
   const [tplTitleTemplate, setTplTitleTemplate] = useState(DEFAULT_TITLE_TEMPLATE);
   const [tplTid, setTplTid] = useState(21);
   const [tplTags, setTplTags] = useState("VTuber, AI熟肉");
+  const [tplSeasonId, setTplSeasonId] = useState<number | null>(null);
+  const [tplSectionId, setTplSectionId] = useState<number | null>(null);
   const [tplMode, setTplMode] = useState<PublishMode>("private");
   const [tplDelayInput, setTplDelayInput] = useState("8");
   const [tplDefault, setTplDefault] = useState(false);
@@ -107,6 +117,20 @@ export const BilibiliPage: React.FC<Props> = ({
     }
   };
 
+  const loadSeasons = useCallback(async () => {
+    setSeasonsLoading(true);
+    try {
+      const res = await api.getBilibiliSeasons();
+      setSeasonsConfigured(res.configured);
+      setSeasons(res.seasons || []);
+      setSeasonsError(res.error || "");
+    } catch (err) {
+      setSeasonsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSeasonsLoading(false);
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     try {
       const [tpls, parts, ck] = await Promise.all([
@@ -120,7 +144,8 @@ export const BilibiliPage: React.FC<Props> = ({
     } catch {
       // ignore
     }
-  }, []);
+    loadSeasons();
+  }, [loadSeasons]);
 
   useEffect(() => {
     loadData();
@@ -164,6 +189,7 @@ export const BilibiliPage: React.FC<Props> = ({
             if (polled.cookie_status) {
               setBiliCookieStatus(polled.cookie_status);
             }
+            loadSeasons();
             await onRefreshSystem();
             onToast(polled.message);
             return;
@@ -208,6 +234,7 @@ export const BilibiliPage: React.FC<Props> = ({
       const res = await api.saveBilibiliCookies(biliCookieDraft);
       setBiliCookieDraft("");
       setBiliCookieStatus(res);
+      loadSeasons();
       await onRefreshSystem();
       onToast("B 站 biliup cookies.json 已保存");
     } catch (err) {
@@ -221,6 +248,9 @@ export const BilibiliPage: React.FC<Props> = ({
     try {
       const res = await api.clearBilibiliCookies();
       setBiliCookieStatus(res);
+      setSeasons([]);
+      setSeasonsConfigured(false);
+      setSeasonsError("");
       await onRefreshSystem();
       onToast("已清除 B 站登录凭据");
     } catch (err) {
@@ -241,6 +271,8 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplTitleTemplate(DEFAULT_TITLE_TEMPLATE);
     setTplTid(21);
     setTplTags("VTuber, AI熟肉");
+    setTplSeasonId(null);
+    setTplSectionId(null);
     setTplMode("private");
     setTplDelayInput("8");
     setTplDefault(false);
@@ -254,6 +286,8 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplTitleTemplate(t.title_template || DEFAULT_TITLE_TEMPLATE);
     setTplTid(t.bili_tid);
     setTplTags(t.bili_tags.join(", "));
+    setTplSeasonId(t.bili_season_id ?? null);
+    setTplSectionId(t.bili_section_id ?? null);
     setTplMode(t.publish_mode);
     setTplDelayInput(String(t.delay_hours));
     setTplDefault(t.is_default);
@@ -280,6 +314,8 @@ export const BilibiliPage: React.FC<Props> = ({
           desc_template: tplDesc,
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
+          bili_season_id: tplSeasonId,
+          bili_section_id: tplSeasonId ? tplSectionId : null,
           publish_mode: tplMode,
           delay_hours: safeDelay,
           is_default: tplDefault,
@@ -293,6 +329,8 @@ export const BilibiliPage: React.FC<Props> = ({
           desc_template: tplDesc,
           bili_tid: Number(tplTid) || 21,
           bili_tags: tags,
+          bili_season_id: tplSeasonId,
+          bili_section_id: tplSeasonId ? tplSectionId : null,
           publish_mode: tplMode,
           delay_hours: safeDelay,
           is_default: tplDefault,
@@ -327,7 +365,9 @@ export const BilibiliPage: React.FC<Props> = ({
     }
   };
 
-  const pendingVideos = videos.filter((v) => v.status === "PENDING_REVIEW");
+  const pendingVideos = videos.filter(
+    (v) => v.status === "PENDING_REVIEW" && v.has_video_file !== false
+  );
   const uploadedVideos = videos.filter((v) => v.status === "UPLOADED" || v.status === "CLEANED");
   const biliupReady = Boolean(system?.tools.biliup_available);
 
@@ -358,19 +398,19 @@ export const BilibiliPage: React.FC<Props> = ({
       {/* 0. Global Auto-Upload Toggle */}
       <div
         className="md-card outlined md-row-between"
-        style={{ padding: "14px 18px", flexWrap: "wrap", gap: 12 }}
+        style={{ padding: "14px 18px", flexWrap: "wrap", gap: 14 }}
       >
-        <div>
+        <div style={{ flex: 1, minWidth: 240 }}>
           <div style={{ fontWeight: 600, fontSize: 15 }}>全局自动投稿开关（免人工点「确认投稿」）</div>
           <div className="md-card-subtitle">
             开启后，所有已核验合规且压制出 MP4 的视频在文案生成后自动按模板发布模式（仅自己可见 / 定时延迟 / 立刻公开）投稿至 B 站并推送结果；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
           </div>
         </div>
-        <button
-          type="button"
-          className={`md-switch ${autoUploadAll ? "checked" : ""}`}
+        <MdSwitch
+          checked={autoUploadAll}
           disabled={savingAutoUpload}
-          onClick={handleToggleAutoUploadAll}
+          label="全局自动投稿开关"
+          onChange={handleToggleAutoUploadAll}
         />
       </div>
 
@@ -431,7 +471,12 @@ export const BilibiliPage: React.FC<Props> = ({
                         ? "立刻公开"
                         : "仅自己可见"}
                   </div>
-                  <div className="md-card-subtitle">标签：{t.bili_tags.join("、") || "(无)"}</div>
+                  <div className="md-card-subtitle">
+                    标签：{t.bili_tags.join("、") || "(无)"}
+                    {t.bili_season_id
+                      ? ` · 合集：${seasons.find((s) => s.id === t.bili_season_id)?.title || `#${t.bili_season_id}`}`
+                      : ""}
+                  </div>
                 </div>
               );
             })}
@@ -523,27 +568,49 @@ export const BilibiliPage: React.FC<Props> = ({
               </label>
             </div>
 
+            <BilibiliSeasonField
+              label="默认投稿合集（可选，需先登录 B 站）"
+              emptyLabel="不指定默认合集"
+              seasons={seasons}
+              configured={seasonsConfigured}
+              loading={seasonsLoading}
+              error={seasonsError}
+              seasonId={tplSeasonId}
+              sectionId={tplSectionId}
+              onChange={(sid, secId) => {
+                setTplSeasonId(sid);
+                setTplSectionId(secId);
+              }}
+              onRefresh={loadSeasons}
+            />
+
             <div className="md-row" style={{ flexWrap: "wrap", gap: 10 }}>
-              <div className="md-segmented">
+              <div className="md-btn-group sm" role="group" aria-label="默认发布模式">
                 <button
                   type="button"
-                  className={`md-segmented-item ${tplMode === "private" ? "active" : ""}`}
+                  aria-pressed={tplMode === "private"}
+                  className={`md-btn-group-item ${tplMode === "private" ? "active" : ""}`}
                   onClick={() => setTplMode("private")}
                 >
+                  {tplMode === "private" && <Icon name="check" size={14} />}
                   仅自己可见
                 </button>
                 <button
                   type="button"
-                  className={`md-segmented-item ${tplMode === "scheduled" ? "active" : ""}`}
+                  aria-pressed={tplMode === "scheduled"}
+                  className={`md-btn-group-item ${tplMode === "scheduled" ? "active" : ""}`}
                   onClick={() => setTplMode("scheduled")}
                 >
+                  {tplMode === "scheduled" && <Icon name="check" size={14} />}
                   定时延迟
                 </button>
                 <button
                   type="button"
-                  className={`md-segmented-item ${tplMode === "public" ? "active" : ""}`}
+                  aria-pressed={tplMode === "public"}
+                  className={`md-btn-group-item ${tplMode === "public" ? "active" : ""}`}
                   onClick={() => setTplMode("public")}
                 >
+                  {tplMode === "public" && <Icon name="check" size={14} />}
                   立刻公开
                 </button>
               </div>
@@ -567,9 +634,10 @@ export const BilibiliPage: React.FC<Props> = ({
                   />
                 </label>
               )}
-              <label className="md-row" style={{ gap: 6, marginLeft: "auto", cursor: "pointer" }}>
+              <label className="md-row" style={{ gap: 8, marginLeft: "auto", cursor: "pointer" }}>
                 <input
                   type="checkbox"
+                  className="md-checkbox"
                   checked={tplDefault}
                   onChange={(e) => setTplDefault(e.target.checked)}
                 />
@@ -612,11 +680,11 @@ export const BilibiliPage: React.FC<Props> = ({
       {/* 2. Bilibili Account Login (Cookies) & Upload Queue/History */}
       <div className="md-grid-2">
         <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="md-row-between" style={{ flexWrap: "wrap" }}>
-            <div>
+          <div className="md-row-between" style={{ flexWrap: "wrap", alignItems: "flex-start" }}>
+            <div style={{ flex: 1, minWidth: 200 }}>
               <h3 className="md-card-title">2. B 站投稿账号登录</h3>
               <p className="md-card-subtitle">
-                支持手机哔哩哔哩 App 直接扫码登录，或手动粘贴/导入 `biliup cookies.json`；凭据仅保存在本机 `data/cookies/`。
+                支持手机哔哩哔哩 App 直接扫码登录，或手动粘贴/导入 <code>cookies.json</code>；凭据仅保存在本机 <code>data/cookies/</code>。
               </p>
             </div>
             <span className={`md-status-pill ${biliCookieStatus?.configured ? "success" : "warning"}`}>
@@ -628,22 +696,26 @@ export const BilibiliPage: React.FC<Props> = ({
             </span>
           </div>
 
-          <div className="md-segmented" style={{ alignSelf: "flex-start" }}>
+          <div className="md-btn-group sm" role="group" aria-label="B 站登录方式" style={{ alignSelf: "flex-start" }}>
             <button
               type="button"
-              className={`md-segmented-item ${loginMethod === "qr" ? "active" : ""}`}
+              aria-pressed={loginMethod === "qr"}
+              className={`md-btn-group-item ${loginMethod === "qr" ? "active" : ""}`}
               onClick={() => setLoginMethod("qr")}
             >
+              {loginMethod === "qr" && <Icon name="check" size={14} />}
               手机扫码登录
             </button>
             <button
               type="button"
-              className={`md-segmented-item ${loginMethod === "manual" ? "active" : ""}`}
+              aria-pressed={loginMethod === "manual"}
+              className={`md-btn-group-item ${loginMethod === "manual" ? "active" : ""}`}
               onClick={() => {
                 handleCancelQr();
                 setLoginMethod("manual");
               }}
             >
+              {loginMethod === "manual" && <Icon name="check" size={14} />}
               手动导入 cookies.json
             </button>
           </div>
@@ -754,19 +826,24 @@ export const BilibiliPage: React.FC<Props> = ({
                 >
                   保存 B 站 Cookies
                 </button>
-                <label className="md-btn tonal sm">
+                <button
+                  type="button"
+                  className="md-btn tonal sm"
+                  onClick={() => cookieFileInputRef.current?.click()}
+                >
                   导入 cookies.json
-                  <input
-                    type="file"
-                    accept=".json"
-                    style={{ display: "none" }}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) readFileInto(f, setBiliCookieDraft);
-                      e.target.value = "";
-                    }}
-                  />
-                </label>
+                </button>
+                <input
+                  ref={cookieFileInputRef}
+                  type="file"
+                  accept=".json"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) readFileInto(f, setBiliCookieDraft);
+                    e.target.value = "";
+                  }}
+                />
                 {biliCookieStatus?.configured && (
                   <button type="button" className="md-btn text sm" onClick={handleClearBiliCookies}>
                     清除凭据
@@ -778,11 +855,11 @@ export const BilibiliPage: React.FC<Props> = ({
         </div>
 
         <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="md-row-between">
-            <div>
+          <div className="md-row-between" style={{ flexWrap: "wrap", alignItems: "flex-start" }}>
+            <div style={{ flex: 1, minWidth: 200 }}>
               <h3 className="md-card-title">3. 待投稿与历史投稿记录</h3>
               <p className="md-card-subtitle">
-                强制以转载模式（`copyright=2`）附带原链接投稿，支持仅自己可见、定时延迟缓冲或立刻公开发布。
+                强制以转载模式（<code>copyright=2</code>）附带原链接投稿，支持仅自己可见、定时延迟缓冲或立刻公开发布。
               </p>
             </div>
             <span className="md-status-pill neutral tabular-nums">
@@ -797,10 +874,19 @@ export const BilibiliPage: React.FC<Props> = ({
               </div>
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                maxHeight: 320,
+                overflowY: "auto",
+                paddingRight: 6,
+              }}
+            >
               {pendingVideos.map((v) => (
-                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px" }}>
-                  <div style={{ minWidth: 0 }}>
+                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px", gap: 12 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     <div
                       style={{
                         fontWeight: 600,
@@ -808,12 +894,13 @@ export const BilibiliPage: React.FC<Props> = ({
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
+                      title={v.title_zh || v.title_orig || v.video_id}
                     >
                       {v.title_zh || v.title_orig || v.video_id}
                     </div>
-                    <div className="md-row" style={{ gap: 6, marginTop: 2 }}>
+                    <div className="md-row" style={{ gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                       <VideoStatusPill status={v.status} />
-                      <span className="md-card-subtitle">{v.video_id}</span>
+                      <span className="md-card-subtitle tabular-nums">{v.video_id}</span>
                     </div>
                   </div>
                   <button type="button" className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
@@ -824,8 +911,8 @@ export const BilibiliPage: React.FC<Props> = ({
               ))}
 
               {uploadedVideos.slice(0, 12).map((v) => (
-                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px" }}>
-                  <div style={{ minWidth: 0 }}>
+                <div key={v.id} className="md-card md-row-between" style={{ padding: "10px 14px", gap: 12 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     <div
                       style={{
                         fontWeight: 600,
@@ -833,17 +920,18 @@ export const BilibiliPage: React.FC<Props> = ({
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
+                      title={v.title_zh || v.title_orig || v.video_id}
                     >
                       {v.title_zh || v.title_orig || v.video_id}
                     </div>
-                    <div className="md-row" style={{ gap: 8, marginTop: 2 }}>
+                    <div className="md-row" style={{ gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                       <VideoStatusPill status={v.status} />
                       {v.bvid && (
                         <a
                           href={`https://www.bilibili.com/video/${v.bvid}`}
                           target="_blank"
                           rel="noreferrer"
-                          className="md-card-subtitle"
+                          className="md-card-subtitle tabular-nums"
                           style={{ color: "var(--md-sys-color-primary)", textDecoration: "none" }}
                         >
                           {v.bvid}
@@ -851,9 +939,11 @@ export const BilibiliPage: React.FC<Props> = ({
                       )}
                     </div>
                   </div>
-                  <button type="button" className="md-btn text sm" onClick={() => onOpenReview(v.id)}>
-                    详情
-                  </button>
+                  {v.status !== "CLEANED" && v.has_video_file !== false && (
+                    <button type="button" className="md-btn text sm" onClick={() => onOpenReview(v.id)}>
+                      详情
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

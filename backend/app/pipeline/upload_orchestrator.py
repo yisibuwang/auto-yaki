@@ -11,6 +11,7 @@ from ..config import AppConfig
 from ..db.models import PublishMode, VideoRecord, VideoStatus
 from ..db.repository import Repository
 from ..system.proxy import resolve_effective_proxy
+from .bilibili_season import add_video_to_bilibili_season
 from .cleaner import DiskCleaner
 from .notifier import NotificationConfig, Notifier
 from .tool_installer import resolve_tool_executable
@@ -78,6 +79,7 @@ _PERMANENT_ERROR_PATTERNS = (
     "no module named",
     "已由用户取消",
     "cancelled by user",
+    "磁盘剩余空间不足",
 )
 
 _CREATED_AT_RE = re.compile(r'"created_at"\s*:\s*(\d+)')
@@ -250,6 +252,11 @@ def start_bilibili_upload(
     delay_hours: int | None = None,
     tid: int | None = None,
     tags: list[str] | None = None,
+    season_id: int | None = None,
+    section_id: int | None = None,
+    publish_template_id: int | None = None,
+    title_zh: str | None = None,
+    desc_zh: str | None = None,
     dry_run: bool = False,
     force_reupload: bool = False,
     line: str = "",
@@ -281,25 +288,103 @@ def start_bilibili_upload(
     if not cover_path.is_file():
         cover_path = work_dir / "source.jpg"
 
-    title = video.title_zh or f"【AI熟肉】{video.title_orig or video.video_id}"
-    desc = video.desc_zh or (
+    title = (title_zh if title_zh is not None else video.title_zh) or f"【AI熟肉】{video.title_orig or video.video_id}"
+    desc = (desc_zh if desc_zh is not None else video.desc_zh) or (
         f"原视频：{video.source_url}\n"
         f"发布时间：{video.published_at}\n"
         "本视频字幕由 AI 辅助听译生成，仅供学习交流，如有错漏欢迎指正。"
     )
-    tpl = (
+    effective_tpl_id = publish_template_id if publish_template_id is not None else video.publish_template_id
+    video_tpl = repo.get_publish_template(effective_tpl_id) if effective_tpl_id else None
+    vtuber_tpl = (
         repo.get_publish_template(vtuber.publish_template_id)
         if vtuber and vtuber.publish_template_id
-        else repo.get_default_publish_template()
+        else None
     )
-    effective_mode = publish_mode if publish_mode is not None else (tpl.publish_mode if tpl else PublishMode.PRIVATE)
-    raw_delay = delay_hours if delay_hours is not None else (tpl.delay_hours if tpl else 8)
-    effective_tid = tid if tid is not None else (vtuber.bili_tid if vtuber else (tpl.bili_tid if tpl else 21))
-    effective_tags = (
-        tags
-        if tags is not None
-        else (vtuber.bili_tags if (vtuber and vtuber.bili_tags) else (tpl.bili_tags if tpl else ["VTuber", "AI熟肉"]))
-    )
+    default_tpl = repo.get_default_publish_template()
+    tpl = video_tpl or vtuber_tpl or default_tpl
+
+    if publish_mode is not None:
+        effective_mode = publish_mode
+    elif video.publish_mode is not None:
+        effective_mode = video.publish_mode
+    elif tpl is not None:
+        effective_mode = tpl.publish_mode
+    else:
+        effective_mode = PublishMode.PRIVATE
+
+    if delay_hours is not None:
+        raw_delay: Any = delay_hours
+    elif video.delay_hours is not None:
+        raw_delay = video.delay_hours
+    elif tpl is not None:
+        raw_delay = tpl.delay_hours
+    else:
+        raw_delay = 8
+
+    if tid is not None:
+        effective_tid = tid
+    elif video.bili_tid is not None:
+        effective_tid = video.bili_tid
+    elif video_tpl is not None:
+        effective_tid = video_tpl.bili_tid
+    elif vtuber is not None:
+        effective_tid = vtuber.bili_tid
+    elif tpl is not None:
+        effective_tid = tpl.bili_tid
+    else:
+        effective_tid = 21
+
+    if tags is not None:
+        effective_tags = tags
+    elif video.bili_tags is not None:
+        effective_tags = video.bili_tags
+    elif video_tpl is not None:
+        effective_tags = video_tpl.bili_tags
+    elif vtuber is not None and vtuber.bili_tags:
+        effective_tags = vtuber.bili_tags
+    elif tpl is not None:
+        effective_tags = tpl.bili_tags
+    else:
+        effective_tags = ["VTuber", "AI熟肉"]
+
+    # Collection / Season resolution: explicit arg > video override (0 = explicitly none) >
+    # video publish template > VTuber profile > VTuber/default template.
+    resolved_season_raw: int | None = None
+    resolved_section_raw: int | None = None
+    if season_id is not None:
+        resolved_season_raw = int(season_id)
+        resolved_section_raw = int(section_id) if (resolved_season_raw > 0 and section_id and int(section_id) > 0) else None
+    elif video.bili_season_id is not None:
+        resolved_season_raw = int(video.bili_season_id)
+        resolved_section_raw = (
+            int(video.bili_section_id)
+            if (resolved_season_raw > 0 and video.bili_section_id and int(video.bili_section_id) > 0)
+            else None
+        )
+    elif video_tpl is not None and video_tpl.bili_season_id and int(video_tpl.bili_season_id) > 0:
+        resolved_season_raw = int(video_tpl.bili_season_id)
+        resolved_section_raw = (
+            int(video_tpl.bili_section_id)
+            if (video_tpl.bili_section_id and int(video_tpl.bili_section_id) > 0)
+            else None
+        )
+    elif vtuber is not None and vtuber.bili_season_id and int(vtuber.bili_season_id) > 0:
+        resolved_season_raw = int(vtuber.bili_season_id)
+        resolved_section_raw = (
+            int(vtuber.bili_section_id)
+            if (vtuber.bili_section_id and int(vtuber.bili_section_id) > 0)
+            else None
+        )
+    elif tpl is not None and tpl.bili_season_id and int(tpl.bili_season_id) > 0:
+        resolved_season_raw = int(tpl.bili_season_id)
+        resolved_section_raw = (
+            int(tpl.bili_section_id)
+            if (tpl.bili_section_id and int(tpl.bili_section_id) > 0)
+            else None
+        )
+    effective_season_id = resolved_season_raw if (resolved_season_raw is not None and resolved_season_raw > 0) else None
+    effective_section_id = resolved_section_raw if (effective_season_id is not None and resolved_section_raw) else None
 
     upload_cfg = repo.get_setting("upload", {}) or {}
     biliup_bin = resolve_tool_executable(
@@ -338,6 +423,8 @@ def start_bilibili_upload(
             source_url=video.source_url,
             tid=effective_tid,
             tags=effective_tags,
+            season_id=effective_season_id,
+            section_id=effective_section_id,
             publish_mode=effective_mode,
             delay_hours=safe_delay_hours,
             line=line.strip() or str(upload_cfg.get("line") or "").strip(),
@@ -378,7 +465,24 @@ def start_bilibili_upload(
         raise UploadPreconditionError("该视频正在投稿上传中，请勿重复提交。", status_code=409)
     try:
         run = repo.create_task_run(video.id, "upload")
-        repo.update_video(video.id, status=VideoStatus.UPLOADING, error_msg="")
+        upload_patch: dict[str, Any] = {
+            "status": VideoStatus.UPLOADING,
+            "error_msg": "",
+        }
+        if not auto_triggered:
+            upload_patch["bili_tid"] = effective_tid
+            upload_patch["bili_tags"] = list(effective_tags)
+            upload_patch["bili_season_id"] = effective_season_id if effective_season_id is not None else 0
+            upload_patch["bili_section_id"] = effective_section_id
+            upload_patch["publish_mode"] = effective_mode
+            upload_patch["delay_hours"] = safe_delay_hours
+            if publish_template_id is not None:
+                upload_patch["publish_template_id"] = publish_template_id
+            if title_zh is not None:
+                upload_patch["title_zh"] = title_zh
+            if desc_zh is not None:
+                upload_patch["desc_zh"] = desc_zh
+        repo.update_video(video.id, **upload_patch)
     except Exception:
         worker.finish_upload_tracking(video.id)
         raise
@@ -432,7 +536,31 @@ def start_bilibili_upload(
                 on_log=_on_log,
                 cancel_event=cancel_event,
             )
-            repo.update_video(video.id, status=VideoStatus.UPLOADED, bvid=result.bvid, error_msg="")
+            season_note = ""
+            season_added = False
+            if effective_season_id and result.bvid:
+                _on_log(f"正在校验并加入 B 站合集（ID: {effective_season_id}）...")
+                try:
+                    s_res = add_video_to_bilibili_season(
+                        bvid=result.bvid,
+                        season_id=effective_season_id,
+                        section_id=effective_section_id,
+                        title=req.title,
+                        cookies_path=config.cookies_dir / "biliup_cookies.json",
+                        proxy=resolve_effective_proxy(repo),
+                    )
+                    season_added = bool(s_res.get("ok"))
+                    season_note = str(s_res.get("message") or f"已加入合集（ID: {effective_season_id}）")
+                    _on_log(season_note)
+                except Exception as s_exc:  # noqa: BLE001 - never roll back an already-succeeded upload
+                    season_note = f"视频已投稿成功，但自动加入合集失败（可在审片台手动补加）：{s_exc}"
+                    _on_log(season_note)
+            repo.update_video(
+                video.id,
+                status=VideoStatus.UPLOADED,
+                bvid=result.bvid,
+                error_msg="" if (not season_note or season_added) else season_note,
+            )
             repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             worker.finish_upload_tracking(video.id)
             events.publish(
@@ -441,10 +569,14 @@ def start_bilibili_upload(
                     "video_id": video.id,
                     "stage": "upload",
                     "bvid": result.bvid,
+                    "season_id": effective_season_id,
+                    "season_added": season_added,
+                    "season_note": season_note,
                     "auto_triggered": auto_triggered,
                 },
             )
             bili_url = f"https://www.bilibili.com/video/{result.bvid}" if result.bvid else "(B 站创作中心查看)"
+            season_line = f"\n合集归属：{season_note}" if season_note else ""
             send_configured_notification(
                 repo,
                 events,
@@ -455,10 +587,10 @@ def start_bilibili_upload(
                     f"触发方式：{'全自动投稿' if auto_triggered else '审片台手动投稿'}\n"
                     f"发布模式：{mode_desc}\n"
                     f"BVID：{result.bvid or '(暂未返回)'}\n"
-                    f"稿件链接：{bili_url}\n"
+                    f"稿件链接：{bili_url}{season_line}\n"
                     f"原视频：{video.source_url}"
                 ),
-                extra={"bvid": result.bvid, "auto_triggered": auto_triggered},
+                extra={"bvid": result.bvid, "season_id": effective_season_id, "auto_triggered": auto_triggered},
             )
             try:
                 DiskCleaner(repo, config.videos_dir).run_policy()

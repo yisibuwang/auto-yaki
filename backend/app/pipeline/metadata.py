@@ -24,6 +24,8 @@ _WINDOWS_CJK_FONTS = (
 class MetadataResult(BaseModel):
     title_zh: str
     desc_zh: str
+    title_zh_raw: str = ""
+    summary_zh_raw: str = ""
     used_llm: bool = False
 
 
@@ -344,4 +346,10 @@ def translate_metadata(
         vtuber_name=vtuber_name,
         desc_template=desc_template,
     )
-    return MetadataResult(title_zh=final_title, desc_zh=final_desc, used_llm=used_llm)
+    return MetadataResult(
+        title_zh=final_title,
+        desc_zh=final_desc,
+        title_zh_raw=translated_title.strip(),
+        summary_zh_raw=summary_zh.strip(),
+        used_llm=used_llm,
+    )

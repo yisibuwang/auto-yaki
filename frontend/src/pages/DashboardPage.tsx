@@ -1,6 +1,7 @@
 import React from "react";
 import type { LiveEvent, SystemStatus, VideoRecord, Vtuber } from "../api/types";
 import { Icon } from "../components/Icon";
+import { MdLinearProgress } from "../components/MdLinearProgress";
 import { VideoStatusPill } from "../components/StatusPill";
 
 interface Props {
@@ -42,7 +43,9 @@ export const DashboardPage: React.FC<Props> = ({
     post_process: "标题简介与封面处理",
     upload: "B 站投稿上传",
   };
-  const pendingReview = videos.filter((v) => v.status === "PENDING_REVIEW");
+  const pendingReview = videos.filter(
+    (v) => v.status === "PENDING_REVIEW" && v.has_video_file !== false
+  );
   const processing = videos.filter((v) =>
     [
       "WAITING_COOLDOWN",
@@ -259,17 +262,14 @@ export const DashboardPage: React.FC<Props> = ({
             })}
           </div>
 
-          <div className="md-progress-track">
-            <div
-              className="md-progress-bar"
-              style={{
-                width:
-                  system?.worker.paused && !activeStageKey && activeProgressPct <= 0
-                    ? "0%"
-                    : `${Math.min(100, Math.max(4, activeProgressPct))}%`,
-              }}
-            />
-          </div>
+          <MdLinearProgress
+            value={
+              system?.worker.paused && !activeStageKey && activeProgressPct <= 0
+                ? 0
+                : Math.min(100, Math.max(4, activeProgressPct))
+            }
+            label="当前任务进度"
+          />
           <div className="md-row-between" style={{ marginTop: 8, gap: 12 }}>
             <span
               className="md-card-subtitle"
@@ -302,9 +302,9 @@ export const DashboardPage: React.FC<Props> = ({
                   <div
                     key={v.id}
                     className="md-card outlined interactive md-row-between"
-                    style={{ padding: "12px 14px" }}
+                    style={{ padding: "12px 14px", gap: 12 }}
                   >
-                    <div style={{ minWidth: 0 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
                       <div
                         style={{
                           fontWeight: 600,
@@ -312,14 +312,15 @@ export const DashboardPage: React.FC<Props> = ({
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
                         }}
+                        title={v.title_zh || v.title_orig || v.video_id}
                       >
                         {v.title_zh || v.title_orig || v.video_id}
                       </div>
-                      <div className="md-card-subtitle" style={{ marginTop: 2 }}>
+                      <div className="md-card-subtitle" style={{ marginTop: 4 }}>
                         <VideoStatusPill status={v.status} />
                       </div>
                     </div>
-                    <button className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
+                    <button type="button" className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
                       审片投稿
                     </button>
                   </div>

@@ -3,15 +3,18 @@ import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import type {
   BilibiliPartition,
+  BilibiliSeason,
   NonokaKnowledgeEntry,
   PublishTemplate,
   VoiceprintRecord,
   Vtuber,
 } from "../api/types";
+import { BilibiliSeasonField } from "../components/BilibiliSeasonField";
 import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
+import { MdSwitch } from "../components/MdSwitch";
 import { VtuberAvatar } from "../components/VtuberAvatar";
-import { oshiTonalStyle } from "../theme/color";
+import { oshiTonalVars } from "../theme/color";
 
 interface Props {
   vtubers: Vtuber[];
@@ -19,8 +22,48 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function describePollError(raw?: string): {
+  isTransient: boolean;
+  pillLabel: string;
+  displayText: string;
+} {
+  const msg = (raw || "").trim();
+  const codeMatch = msg.match(/\b(503|502|504|500|429)\b/);
+  const low = msg.toLowerCase();
+  const isTimeout = low.includes("timeout") || low.includes("timed out") || msg.includes("超时");
+  const isServiceUnavailable =
+    Boolean(codeMatch) ||
+    low.includes("service unavailable") ||
+    msg.includes("暂时不可用") ||
+    msg.includes("请求过于频繁");
+
+  if (isServiceUnavailable || isTimeout) {
+    const code = codeMatch ? codeMatch[1] : "";
+    const pillLabel = code ? `源站波动 (${code})` : isTimeout ? "连接超时" : "源站波动";
+    // Translate legacy raw English httpx errors already persisted in SQLite into friendly Chinese
+    const looksRawEnglish =
+      low.includes("server error") ||
+      low.includes("for url") ||
+      low.includes("service unavailable") ||
+      low.includes("client error");
+    const displayText = looksRawEnglish
+      ? code === "429"
+        ? "YouTube 请求过于频繁（HTTP 429），稍后将自动重试，或可切换代理节点 / 调大追更间隔。"
+        : `YouTube 频道源暂时不可用（HTTP ${code || "503"}，服务端临时波动或代理节点受限），点击「立即追更」或等待下次轮询将自动重试并切换备用通道。`
+      : msg;
+    return { isTransient: true, pillLabel, displayText };
+  }
+
+  return {
+    isTransient: false,
+    pillLabel: "追更异常",
+    displayText: msg || "追更请求失败",
+  };
+}
+
 const EMPTY_FORM = {
   name: "",
+  aliases: "",
   channel_input: "",
   channel_id: "",
   channel_url: "",
@@ -31,6 +74,8 @@ const EMPTY_FORM = {
   badge_text: "",
   bili_tid: 21,
   bili_tags_text: "VTuber, AI熟肉",
+  bili_season_id: null as number | null,
+  bili_section_id: null as number | null,
   max_auto_duration_min: 45,
   long_video_policy: "subtitle_only" as "subtitle_only" | "skip" | "full",
   allow_repost_confirmed: true,
@@ -47,16 +92,37 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   const [editingId, setEditingId] = useState<number | null>(null);
   const editingIdRef = useRef<number | null>(null);
   editingIdRef.current = editingId;
+  const sheetSessionRef = useRef<number>(0);
+  const vpFileInputRef = useRef<HTMLInputElement | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [resolving, setResolving] = useState(false);
   const [refreshingAvatarId, setRefreshingAvatarId] = useState<number | null>(null);
+  const [pollingVtuberId, setPollingVtuberId] = useState<number | null>(null);
   const [voiceprints, setVoiceprints] = useState<VoiceprintRecord[]>([]);
   const [uploadingVp, setUploadingVp] = useState(false);
   const [partitions, setPartitions] = useState<BilibiliPartition[]>([]);
   const [templates, setTemplates] = useState<PublishTemplate[]>([]);
+  const [seasons, setSeasons] = useState<BilibiliSeason[]>([]);
+  const [seasonsConfigured, setSeasonsConfigured] = useState(false);
+  const [seasonsLoading, setSeasonsLoading] = useState(false);
+  const [seasonsError, setSeasonsError] = useState("");
   const [knowledgeEntries, setKnowledgeEntries] = useState<NonokaKnowledgeEntry[]>([]);
   const [loadingKnowledge, setLoadingKnowledge] = useState(false);
+
+  const loadSeasons = async () => {
+    setSeasonsLoading(true);
+    try {
+      const res = await api.getBilibiliSeasons();
+      setSeasonsConfigured(res.configured);
+      setSeasons(res.seasons || []);
+      setSeasonsError(res.error || "");
+    } catch (err) {
+      setSeasonsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSeasonsLoading(false);
+    }
+  };
 
   useEffect(() => {
     Promise.all([api.getBilibiliPartitions(), api.listPublishTemplates()])
@@ -65,15 +131,36 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         setTemplates(tpls);
       })
       .catch(() => {});
+    loadSeasons();
   }, []);
 
+  const closeSheet = () => {
+    sheetSessionRef.current += 1;
+    setSheetOpen(false);
+  };
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeSheet();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sheetOpen]);
+
   const openCreate = () => {
+    sheetSessionRef.current += 1;
     const defTpl = templates.find((t) => t.is_default) || templates[0];
     setEditingId(null);
     setForm({
       ...EMPTY_FORM,
       bili_tid: defTpl ? defTpl.bili_tid : 21,
       bili_tags_text: defTpl ? defTpl.bili_tags.join(", ") : "VTuber, AI熟肉",
+      bili_season_id: defTpl?.bili_season_id ?? null,
+      bili_section_id: defTpl?.bili_section_id ?? null,
       publish_template_id: defTpl ? defTpl.id : null,
     });
     setVoiceprints([]);
@@ -81,9 +168,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const openEdit = (v: Vtuber) => {
+    sheetSessionRef.current += 1;
     setEditingId(v.id);
     setForm({
       name: v.name,
+      aliases: v.aliases || "",
       channel_input: v.channel_url,
       channel_id: v.channel_id,
       channel_url: v.channel_url,
@@ -94,6 +183,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       badge_text: v.badge_text,
       bili_tid: v.bili_tid,
       bili_tags_text: v.bili_tags.join(", "),
+      bili_season_id: v.bili_season_id ?? null,
+      bili_section_id: v.bili_section_id ?? null,
       max_auto_duration_min: Math.round(v.max_auto_duration_sec / 60),
       long_video_policy: v.long_video_policy,
       allow_repost_confirmed: v.allow_repost_confirmed,
@@ -122,9 +213,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       onToast("请先粘贴 YouTube 频道链接或 @handle");
       return;
     }
+    const sess = sheetSessionRef.current;
     setResolving(true);
     try {
       const res = await api.resolveYoutubeChannel(target);
+      if (sheetSessionRef.current !== sess) return;
       setForm((prev) => ({
         ...prev,
         channel_id: res.channel_id,
@@ -150,6 +243,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       publish_template_id: tplId,
       bili_tid: found ? found.bili_tid : prev.bili_tid,
       bili_tags_text: found ? found.bili_tags.join(", ") : prev.bili_tags_text,
+      bili_season_id: found ? (found.bili_season_id ?? null) : prev.bili_season_id,
+      bili_section_id: found ? (found.bili_section_id ?? null) : prev.bili_section_id,
     }));
   };
 
@@ -193,10 +288,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
   };
 
   const handleRefreshAvatar = async (vtuberId: number) => {
+    const sess = sheetSessionRef.current;
     setRefreshingAvatarId(vtuberId);
     try {
       const res = await api.refreshVtuberAvatar(vtuberId);
-      if (res.avatar_url) {
+      if (res.avatar_url && sheetSessionRef.current === sess && editingIdRef.current === vtuberId) {
         setForm((prev) => ({ ...prev, avatar_url: res.avatar_url }));
       }
       await onRefresh();
@@ -205,6 +301,24 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       onToast(`刷新头像失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setRefreshingAvatarId(null);
+    }
+  };
+
+  const handlePollVtuber = async (v: Vtuber) => {
+    setPollingVtuberId(v.id);
+    try {
+      const res = await api.pollVtuber(v.id);
+      await onRefresh();
+      onToast(
+        res.discovered.length > 0
+          ? `${v.name} 追更完成：发现 ${res.discovered.length} 个新视频`
+          : `${v.name} 追更完成：当前无新视频`
+      );
+    } catch (err) {
+      await onRefresh();
+      onToast(`${v.name} 追更失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPollingVtuberId(null);
     }
   };
 
@@ -259,6 +373,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         : 45;
       const payloadCommon = {
         name: vname,
+        aliases: form.aliases.trim(),
         channel_url: url,
         primary_color: safePrimary,
         secondary_color: safeSecondary,
@@ -266,6 +381,8 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         badge_text: form.badge_text.trim().slice(0, 24), // 允许留空，不贴多余角标
         bili_tid: Number(form.bili_tid) || 21,
         bili_tags: tags,
+        bili_season_id: form.bili_season_id,
+        bili_section_id: form.bili_season_id ? form.bili_section_id : null,
         max_auto_duration_sec: Math.max(60, Math.round(safeMin * 60)),
         long_video_policy: form.long_video_policy,
         allow_repost_confirmed: form.allow_repost_confirmed,
@@ -286,7 +403,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         await api.updateVtuber(editingId, payloadCommon);
         onToast(`已更新档案：${vname}`);
       }
-      setSheetOpen(false);
+      closeSheet();
       await onRefresh();
     } catch (err) {
       onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
@@ -329,7 +446,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         <div>
           <h2 style={{ margin: 0, fontSize: 22 }}>VTB 监控与应援色档案</h2>
           <p className="md-card-subtitle">
-            直接粘贴 YouTube 频道主页链接或 `@handle` 自动识别频道，绑定专属应援色与 B 站发布模板。
+            直接粘贴 YouTube 频道主页链接或 <code>@handle</code> 自动识别频道，绑定专属应援色与 B 站发布模板。
           </p>
         </div>
         <button className="md-btn filled" onClick={openCreate}>
@@ -352,7 +469,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       ) : (
         <div className="md-grid-3">
           {vtubers.map((v, idx) => {
-            const accent = oshiTonalStyle(v.primary_color);
+            const accentVars = oshiTonalVars(v.primary_color);
             const part = partitions.find((p) => p.tid === v.bili_tid);
             return (
               <div
@@ -367,39 +484,38 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 }}
               >
                 <div className="md-row-between">
-                  <div className="md-row" style={{ minWidth: 0 }}>
+                  <div className="md-row" style={{ flex: 1, minWidth: 0 }}>
                     <VtuberAvatar vtuber={v} size={44} />
-                    <div style={{ minWidth: 0 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
                       <div
                         style={{
                           fontWeight: 600,
                           fontSize: 16,
                           overflow: "hidden",
                           textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
+                        title={v.name}
                       >
                         {v.name}
                       </div>
-                      <div className="md-card-subtitle tabular-nums">{v.channel_id}</div>
+                      <div
+                        className="md-card-subtitle tabular-nums"
+                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      >
+                        {v.channel_id}
+                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className={`md-switch ${v.enabled ? "checked" : ""}`}
-                    onClick={() => toggleEnabled(v)}
-                    aria-label="启用监控"
+                  <MdSwitch
+                    checked={v.enabled}
+                    label={`启用 ${v.name} 监控`}
+                    onChange={() => toggleEnabled(v)}
                   />
                 </div>
 
                 <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
-                  <span
-                    className="md-status-pill"
-                    style={{
-                      background: accent.backgroundColor,
-                      color: accent.color,
-                      border: `1px solid ${accent.borderColor}`,
-                    }}
-                  >
+                  <span className="md-status-pill md-oshi-pill" style={accentVars}>
                     <Icon name="palette" size={14} />
                     主色 {v.primary_color}
                   </span>
@@ -419,12 +535,82 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       <Icon name="upload" size={13} /> 自动投稿
                     </span>
                   )}
+                  {v.last_poll_status === "ok" && v.last_poll_at && (
+                    <span
+                      className="md-status-pill success tabular-nums"
+                      title={`最近一次追更成功时间：${v.last_poll_at}`}
+                    >
+                      <Icon name="check" size={13} /> 追更正常 ·{" "}
+                      {new Date(v.last_poll_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    </span>
+                  )}
+                  {v.last_poll_status === "error" && (() => {
+                    const info = describePollError(v.last_poll_error);
+                    return (
+                      <span
+                        className={`md-status-pill ${info.isTransient ? "warning" : "error"}`}
+                        title={v.last_poll_error || info.displayText}
+                      >
+                        <Icon name={info.isTransient ? "warning" : "error"} size={13} /> {info.pillLabel}
+                      </span>
+                    );
+                  })()}
                 </div>
 
+                {v.last_poll_status === "error" && v.last_poll_error && (() => {
+                  const info = describePollError(v.last_poll_error);
+                  return (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        lineHeight: 1.45,
+                        color: info.isTransient
+                          ? "var(--md-sys-color-on-warning-container)"
+                          : "var(--md-sys-color-on-error-container)",
+                        background: info.isTransient
+                          ? "var(--md-sys-color-warning-container)"
+                          : "var(--md-sys-color-error-container)",
+                        padding: "8px 12px",
+                        borderRadius: "var(--md-sys-shape-md)",
+                      }}
+                      title={v.last_poll_error}
+                    >
+                      <div
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {info.displayText}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="md-row-between" style={{ marginTop: "auto", paddingTop: 6 }}>
-                  <button className="md-btn tonal sm" onClick={() => openEdit(v)}>
-                    编辑配置
-                  </button>
+                  <div className="md-row" style={{ gap: 6 }}>
+                    <button className="md-btn tonal sm" onClick={() => openEdit(v)}>
+                      编辑配置
+                    </button>
+                    <button
+                      type="button"
+                      className="md-btn outlined sm"
+                      disabled={pollingVtuberId === v.id}
+                      onClick={() => handlePollVtuber(v)}
+                      title="仅检查该频道是否有新视频并更新追更健康状态"
+                    >
+                      <Icon
+                        name="refresh"
+                        size={14}
+                        className={pollingVtuberId === v.id ? "md-spin" : undefined}
+                      />
+                      {pollingVtuberId === v.id ? "追更中..." : "立即追更"}
+                    </button>
+                  </div>
                   <button className="md-icon-btn" onClick={() => removeVtb(v)} title="删除档案">
                     <Icon name="delete" size={18} />
                   </button>
@@ -438,11 +624,24 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       {/* MD3 Side Sheet Editor rendered via Portal so viewport height is never clipped */}
       {sheetOpen &&
         createPortal(
-          <div className="md-scrim" onClick={() => setSheetOpen(false)}>
-            <div className="md-side-sheet" onClick={(e) => e.stopPropagation()}>
+          <div className="md-scrim" onClick={closeSheet}>
+            <div
+              className="md-side-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="md-vtuber-sheet-title"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="md-side-sheet-header">
-                <h3 style={{ margin: 0 }}>{editingId == null ? "添加 VTB 档案" : "编辑 VTB 档案"}</h3>
-                <button className="md-icon-btn" onClick={() => setSheetOpen(false)}>
+                <h3 id="md-vtuber-sheet-title" className="md-title-large" style={{ fontSize: 18 }}>
+                  {editingId == null ? "添加 VTB 档案" : "编辑 VTB 档案"}
+                </h3>
+                <button
+                  type="button"
+                  className="md-icon-btn"
+                  aria-label="关闭抽屉"
+                  onClick={closeSheet}
+                >
                   <Icon name="close" />
                 </button>
               </div>
@@ -502,11 +701,12 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 })()}
 
                 {editingId == null && (
-                  <label className="md-field">
+                  <div className="md-field">
                     <span className="md-field-label">YouTube 频道链接 / @handle *（自动计算 Channel ID）</span>
                     <div className="md-row" style={{ gap: 8 }}>
                       <input
                         className="md-input"
+                        aria-label="YouTube 频道链接或 @handle"
                         value={form.channel_input}
                         onChange={(e) =>
                           setForm({ ...form, channel_input: e.target.value, channel_id: "", channel_url: "" })
@@ -522,7 +722,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                         {resolving ? "解析中..." : "自动解析"}
                       </button>
                     </div>
-                  </label>
+                  </div>
                 )}
 
                 <label className="md-field">
@@ -532,6 +732,16 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                     placeholder="自动解析后回填，也可手动修改"
+                  />
+                </label>
+
+                <label className="md-field">
+                  <span className="md-field-label">联动识别别名 / 昵称（逗号分隔，用于联动自动匹配）</span>
+                  <input
+                    className="md-input"
+                    value={form.aliases}
+                    onChange={(e) => setForm({ ...form, aliases: e.target.value })}
+                    placeholder="例如：星街, すいちゃん, Suisei（可留空，默认也会匹配频道名与 @handle）"
                   />
                 </label>
 
@@ -547,39 +757,43 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 </label>
 
                 <div className="md-row">
-                  <label className="md-field" style={{ flex: 1 }}>
+                  <div className="md-field" style={{ flex: 1 }}>
                     <span className="md-field-label">主说话人应援色</span>
                     <div className="md-row">
                       <input
                         type="color"
-                        value={form.primary_color}
+                        aria-label="选择主说话人应援色"
+                        value={/^#[0-9A-Fa-f]{6}$/.test(form.primary_color) ? form.primary_color : "#FF7EB6"}
                         onChange={(e) => setForm({ ...form, primary_color: e.target.value.toUpperCase() })}
                         style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
                       />
                       <input
                         className="md-input tabular-nums"
+                        aria-label="主说话人应援色色值"
                         value={form.primary_color}
                         onChange={(e) => setForm({ ...form, primary_color: e.target.value })}
                       />
                     </div>
-                  </label>
+                  </div>
 
-                  <label className="md-field" style={{ flex: 1 }}>
+                  <div className="md-field" style={{ flex: 1 }}>
                     <span className="md-field-label">客串轨道副色</span>
                     <div className="md-row">
                       <input
                         type="color"
-                        value={form.secondary_color}
+                        aria-label="选择客串轨道副色"
+                        value={/^#[0-9A-Fa-f]{6}$/.test(form.secondary_color) ? form.secondary_color : "#6B7280"}
                         onChange={(e) => setForm({ ...form, secondary_color: e.target.value.toUpperCase() })}
                         style={{ width: 44, height: 38, border: "none", background: "transparent", cursor: "pointer" }}
                       />
                       <input
                         className="md-input tabular-nums"
+                        aria-label="客串轨道副色色值"
                         value={form.secondary_color}
                         onChange={(e) => setForm({ ...form, secondary_color: e.target.value })}
                       />
                     </div>
-                  </label>
+                  </div>
                 </div>
 
                 <div className="md-row">
@@ -642,6 +856,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                           <button
                             key={entry.id || entry.name}
                             type="button"
+                            aria-pressed={selected}
                             className={`md-chip ${selected ? "selected" : ""}`}
                             style={{ height: 26, fontSize: 12 }}
                             onClick={() => {
@@ -734,15 +949,30 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                   </label>
                 </div>
 
+                <BilibiliSeasonField
+                  label="B 站默认投稿合集（可选）"
+                  emptyLabel="跟随模板 / 不加入合集"
+                  seasons={seasons}
+                  configured={seasonsConfigured}
+                  loading={seasonsLoading}
+                  error={seasonsError}
+                  seasonId={form.bili_season_id}
+                  sectionId={form.bili_section_id}
+                  onChange={(sid, secId) =>
+                    setForm((prev) => ({ ...prev, bili_season_id: sid, bili_section_id: secId }))
+                  }
+                  onRefresh={loadSeasons}
+                />
+
                 <div className="md-row-between">
                   <div>
                     <div style={{ fontWeight: 600 }}>该 VTB 视频永久保留</div>
                     <div className="md-card-subtitle">开启后磁盘自动回收不会删除该频道的大体积缓存</div>
                   </div>
-                  <button
-                    type="button"
-                    className={`md-switch ${form.keep_forever ? "checked" : ""}`}
-                    onClick={() => setForm({ ...form, keep_forever: !form.keep_forever })}
+                  <MdSwitch
+                    checked={form.keep_forever}
+                    label="该 VTB 视频永久保留"
+                    onChange={() => setForm({ ...form, keep_forever: !form.keep_forever })}
                   />
                 </div>
 
@@ -753,10 +983,10 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       免人工审片，严格按所绑模板的缓冲模式（仅自己可见/定时发布）与转载规范自动上传
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className={`md-switch ${form.auto_upload ? "checked" : ""}`}
-                    onClick={() => setForm({ ...form, auto_upload: !form.auto_upload })}
+                  <MdSwitch
+                    checked={form.auto_upload}
+                    label="成品就绪后自动投稿至 B 站"
+                    onChange={() => setForm({ ...form, auto_upload: !form.auto_upload })}
                   />
                 </div>
 
@@ -765,10 +995,10 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     <div style={{ fontWeight: 600 }}>已核验二创/搬运规范</div>
                     <div className="md-card-subtitle">确认目标 VTB/箱允许非营利 AI 熟肉搬运</div>
                   </div>
-                  <button
-                    type="button"
-                    className={`md-switch ${form.allow_repost_confirmed ? "checked" : ""}`}
-                    onClick={() =>
+                  <MdSwitch
+                    checked={form.allow_repost_confirmed}
+                    label="已核验二创/搬运规范"
+                    onChange={() =>
                       setForm({ ...form, allow_repost_confirmed: !form.allow_repost_confirmed })
                     }
                   />
@@ -783,21 +1013,28 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                     <div className="md-card-subtitle">
                       上传 10–30 秒纯人声 WAV/MP3，联动时自动识别该 VTB 并套用应援色
                     </div>
-                    <label className="md-btn tonal sm" style={{ width: "fit-content" }}>
+                    <button
+                      type="button"
+                      className="md-btn tonal sm"
+                      style={{ width: "fit-content" }}
+                      disabled={uploadingVp}
+                      onClick={() => vpFileInputRef.current?.click()}
+                    >
                       <Icon name="upload" size={16} />
                       {uploadingVp ? "正在提取声纹..." : "上传人声样本"}
-                      <input
-                        type="file"
-                        accept=".wav,.mp3,.m4a,.flac,.ogg"
-                        disabled={uploadingVp}
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) handleUploadVoiceprint(file);
-                          e.target.value = "";
-                        }}
-                      />
-                    </label>
+                    </button>
+                    <input
+                      ref={vpFileInputRef}
+                      type="file"
+                      accept=".wav,.mp3,.m4a,.flac,.ogg"
+                      disabled={uploadingVp}
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) handleUploadVoiceprint(file);
+                        e.target.value = "";
+                      }}
+                    />
                     {voiceprints.length === 0 ? (
                       <span className="md-card-subtitle">尚未录入声纹样本（联动默认使用副色）</span>
                     ) : (
@@ -820,7 +1057,7 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                 )}
               </div>
               <div className="md-side-sheet-footer">
-                <button className="md-btn text" onClick={() => setSheetOpen(false)}>
+                <button type="button" className="md-btn text" onClick={closeSheet}>
                   取消
                 </button>
                 <button className="md-btn filled" disabled={saving} onClick={handleSave}>

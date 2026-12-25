@@ -7,6 +7,8 @@ import hashlib
 import inspect
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -50,6 +52,7 @@ from ..pipeline.ass_colorizer import (
     render_document_to_srt,
     sample_subtitle_lines,
 )
+from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.downloader import (
     DownloadCancelledError,
     DownloadConfig,
@@ -57,6 +60,13 @@ from ..pipeline.downloader import (
     YouTubeDownloader,
 )
 from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
+from ..pipeline.monitor import (
+    compute_live_recheck_until,
+    friendly_live_wait_message,
+    infer_live_status_from_error,
+    is_live_or_upcoming_error,
+    probe_single_video_url,
+)
 from ..pipeline.nonoka_sync import (
     compute_document_hash,
     compute_pieces_hash,
@@ -71,7 +81,13 @@ from ..pipeline.nonoka_sync import (
     save_render_plan,
     save_render_sync_state,
 )
-from ..pipeline.renderer import RenderCancelledError, RenderConfig, VideoRenderer, probe_has_audio
+from ..pipeline.renderer import (
+    RenderCancelledError,
+    RenderConfig,
+    VideoRenderer,
+    estimate_output_size,
+    probe_has_audio,
+)
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..pipeline.upload_orchestrator import (
     UploadPreconditionError,
@@ -84,7 +100,12 @@ from ..pipeline.upload_orchestrator import (
     send_configured_notification,
     start_bilibili_upload,
 )
-from ..pipeline.voiceprint import VoiceprintEntry, resolve_collab_track_identities, unpack_embedding
+from ..pipeline.voiceprint import (
+    VoiceprintEntry,
+    detect_collab_vtubers,
+    resolve_collab_track_identities,
+    unpack_embedding,
+)
 from ..system.proxy import resolve_effective_proxy
 
 
@@ -619,6 +640,49 @@ class SerialWorker:
                 return handler(video)
         return False
 
+    def _defer_live_video(
+        self,
+        video: VideoRecord,
+        run_id: int,
+        *,
+        live_status: str,
+        reason: str = "",
+        cooldown_until: str = "",
+    ) -> None:
+        """Defer an upcoming/live/post-live stream into WAITING_COOLDOWN instead of FAILED."""
+        mon_raw = self.repo.get_setting("monitor", {}) or {}
+        try:
+            poll_min = int(mon_raw.get("poll_interval_minutes") or self.config.poll_interval_minutes)
+        except (TypeError, ValueError):
+            poll_min = self.config.poll_interval_minutes
+        recheck_until = cooldown_until or compute_live_recheck_until(min(15, max(5, poll_min)))
+        wait_msg = reason if reason != "" else friendly_live_wait_message(live_status)
+        self.repo.update_video(
+            video.id,
+            status=VideoStatus.WAITING_COOLDOWN,
+            live_status=live_status,
+            cooldown_until=recheck_until,
+            retry_count=0,
+            next_retry_at="",
+            error_msg=wait_msg,
+        )
+        self.repo.finish_task_run(
+            run_id,
+            status="deferred",
+            progress_pct=0.0,
+            error_detail=wait_msg or f"waiting live_status={live_status}",
+        )
+        self.events.publish(
+            "task.deferred",
+            {
+                "video_id": video.id,
+                "stage": "download",
+                "live_status": live_status,
+                "cooldown_until": recheck_until,
+                "message": wait_msg,
+            },
+        )
+
     # ------------------------------------------------------------------
     # Stage 1: Download
     # ------------------------------------------------------------------
@@ -655,7 +719,14 @@ class SerialWorker:
             pot_server_home=str(dl_cfg_raw.get("pot_server_home") or ""),
             pot_plugin_dir=str(dl_cfg_raw.get("pot_plugin_dir") or ""),
             node_bin=node_bin,
-            max_height=int(dl_cfg_raw.get("max_height") or 1080),
+            max_height=int(dl_cfg_raw.get("max_height") if dl_cfg_raw.get("max_height") is not None else 1080),
+            max_fps=int(dl_cfg_raw.get("max_fps") or 0),
+            codec_preference=str(dl_cfg_raw.get("codec_preference") or "auto"),
+            audio_quality=str(dl_cfg_raw.get("audio_quality") or "best"),
+            max_filesize_mb=int(dl_cfg_raw.get("max_filesize_mb") or 0),
+            concurrent_fragments=int(dl_cfg_raw.get("concurrent_fragments") or 4),
+            limit_rate=str(dl_cfg_raw.get("limit_rate") or ""),
+            extra_args=str(dl_cfg_raw.get("extra_args") or ""),
             timeout_sec=int(timeouts["download_max_minutes"]) * 60,
             stall_timeout_sec=int(timeouts["download_stall_minutes"]) * 60,
         )
@@ -673,6 +744,86 @@ class SerialWorker:
             if self._paused.is_set():
                 stage_pause.set()
         try:
+            # When re-checking a deferred upcoming/live/post-live YouTube stream, probe first
+            # so we cleanly re-defer without triggering a failing/hanging yt-dlp download.
+            if (
+                video.platform == "youtube"
+                and video.live_status in {"is_live", "is_upcoming", "post_live"}
+                and video.source_url.startswith(("http://", "https://"))
+            ):
+                try:
+                    meta, probe_err = probe_single_video_url(
+                        video.source_url,
+                        yt_dlp_bin=yt_dlp_bin,
+                        proxy=dl_cfg.proxy,
+                        cookies_file=cookies_file,
+                    )
+                except (OSError, subprocess.SubprocessError) as probe_exc:
+                    meta, probe_err = {}, str(probe_exc)
+                probed_live = str(meta.get("live_status") or "") if meta else ""
+                if probed_live in {"is_live", "is_upcoming", "post_live"} or is_live_or_upcoming_error(probe_err):
+                    next_live = probed_live or infer_live_status_from_error(probe_err or video.live_status)
+                    self._defer_live_video(video, run.id, live_status=next_live)
+                    return True
+                if not meta:
+                    low_probe_err = (probe_err or "").lower()
+                    permanent_unavailable = any(
+                        tok in low_probe_err
+                        for tok in (
+                            "private video",
+                            "members-only",
+                            "join this channel",
+                            "video unavailable",
+                            "has been removed",
+                            "account associated with this video has been terminated",
+                        )
+                    )
+                    if not permanent_unavailable:
+                        self._defer_live_video(
+                            video,
+                            run.id,
+                            live_status=video.live_status,
+                            reason="直播状态探测临时失败，稍后自动重新检测（避免误下载直播流）",
+                        )
+                        return True
+                if meta:
+                    next_live_status = probed_live or "was_live"
+                    meta_patch: dict[str, Any] = {"live_status": next_live_status}
+                    if meta.get("duration"):
+                        meta_patch["duration_sec"] = int(round(float(meta["duration"])))
+                    if meta.get("title"):
+                        meta_patch["title_orig"] = str(meta["title"]).strip()
+                    if meta.get("description") and not video.desc_orig:
+                        meta_patch["desc_orig"] = str(meta["description"])
+                    mon_raw = self.repo.get_setting("monitor", {}) or {}
+                    try:
+                        cooldown_min = (
+                            int(mon_raw["post_stream_cooldown_minutes"])
+                            if "post_stream_cooldown_minutes" in mon_raw
+                            and mon_raw["post_stream_cooldown_minutes"] is not None
+                            else self.config.post_stream_cooldown_minutes
+                        )
+                    except (TypeError, ValueError):
+                        cooldown_min = self.config.post_stream_cooldown_minutes
+                    if next_live_status == "was_live" and cooldown_min > 0:
+                        rel_ts = meta.get("release_timestamp")
+                        now_dt = datetime.now(timezone.utc)
+                        if rel_ts:
+                            ready_at = datetime.fromtimestamp(float(rel_ts), tz=timezone.utc) + timedelta(
+                                minutes=cooldown_min
+                            )
+                            if now_dt < ready_at:
+                                self.repo.update_video(video.id, **meta_patch)
+                                self._defer_live_video(
+                                    video,
+                                    run.id,
+                                    live_status="was_live",
+                                    reason="直播已结束，正在等待下播缓冲完成后自动下载",
+                                    cooldown_until=ready_at.isoformat().replace("+00:00", "Z"),
+                                )
+                                return True
+                    video = self.repo.update_video(video.id, **meta_patch) or video
+
             def _progress(pct: float, line: str) -> None:
                 nonlocal last_dl_pct
                 if stage_cancel.is_set() or stage_pause.is_set():
@@ -717,6 +868,22 @@ class SerialWorker:
                 patch_fields["title_orig"] = str(info["title"]).strip()
             if not video.desc_orig and info.get("description"):
                 patch_fields["desc_orig"] = str(info["description"])
+            if video.collab_vtuber_ids is None:
+                detect_text = "\n".join(
+                    [
+                        str(patch_fields.get("title_orig") or video.title_orig or ""),
+                        str(info.get("title") or ""),
+                        str(patch_fields.get("desc_orig") or video.desc_orig or ""),
+                        str(info.get("description") or ""),
+                    ]
+                )
+                detected_collab = detect_collab_vtubers(
+                    detect_text,
+                    self.repo.list_vtubers(),
+                    host_vtuber_id=video.vtuber_id,
+                )
+                if len(detected_collab) >= 2:
+                    patch_fields["collab_vtuber_ids"] = detected_collab
 
             self.repo.update_video(video.id, **patch_fields)
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
@@ -780,6 +947,10 @@ class SerialWorker:
             self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": str(exc)})
             return True
         except Exception as exc:  # noqa: BLE001
+            if video.platform == "youtube" and is_live_or_upcoming_error(str(exc)):
+                inferred = infer_live_status_from_error(str(exc))
+                self._defer_live_video(video, run.id, live_status=inferred)
+                return True
             self._handle_stage_failure(video, run.id, "download", exc)
             return True
         finally:
@@ -931,7 +1102,7 @@ class SerialWorker:
             for ev in ev_resp.get("events") or []:
                 cursor = max(cursor, int(ev.get("cursor") or cursor))
                 ev_payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-                ev_msg = str(ev_payload.get("message") or "")
+                ev_msg = str(ev_payload.get("message") or ev.get("message") or "")
                 ev_code = str(ev_payload.get("code") or "").lower()
                 if ev.get("type") in {"warning", "failed"} and ev_msg:
                     last_event_msg = ev_msg
@@ -1310,7 +1481,18 @@ class SerialWorker:
                 fp = compute_nonoka_fingerprint(source_mp4)
             except OSError:
                 fp = ""
-            knowledge_subjects = parse_knowledge_subjects(vtuber.knowledge_subject) if vtuber else []
+            # Merge knowledge subjects across host VTuber and participating collab VTubers
+            merged_subject_raw: list[str] = []
+            if vtuber and vtuber.knowledge_subject:
+                merged_subject_raw.append(vtuber.knowledge_subject)
+            if video.collab_vtuber_ids:
+                for cv_id in video.collab_vtuber_ids:
+                    if vtuber and cv_id == vtuber.id:
+                        continue
+                    cv = self.repo.get_vtuber(cv_id)
+                    if cv and cv.knowledge_subject:
+                        merged_subject_raw.append(cv.knowledge_subject)
+            knowledge_subjects = parse_knowledge_subjects(",".join(merged_subject_raw))
             max_speakers = _parse_optional_int(ai_cfg.get("diarization_max_speakers"), min_val=1, max_val=32)
             task_req = SubtitleTaskRequest(
                 media_path=source_mp4,
@@ -1895,13 +2077,29 @@ class SerialWorker:
                         VoiceprintEntry(
                             vtuber_id=row["vtuber_id"],
                             vtuber_name=row["vtuber_name"],
+                            vtuber_aliases=str(row.get("vtuber_aliases") or ""),
                             primary_color=row["primary_color"],
                             embedding=unpack_embedding(row["embedding_blob"]),
                         )
                         for row in vp_rows
                     ]
                     info = load_info_json(work_dir / "source.info.json")
-                    hint_text = f"{video.title_orig} {info.get('title', '')} {info.get('description', '')}"
+                    hint_text = f"{video.title_orig} {info.get('title', '')} {video.desc_orig} {info.get('description', '')}"
+                    active_collab_ids: list[int] | None = video.collab_vtuber_ids
+                    if active_collab_ids is None:
+                        detected_ids = detect_collab_vtubers(
+                            hint_text,
+                            self.repo.list_vtubers(),
+                            host_vtuber_id=video.vtuber_id,
+                        )
+                        if len(detected_ids) >= 2:
+                            active_collab_ids = detected_ids
+                            self.repo.update_video(video.id, collab_vtuber_ids=detected_ids)
+                    if active_collab_ids is not None:
+                        allowed_set = set(active_collab_ids)
+                        if video.vtuber_id is not None and active_collab_ids:
+                            allowed_set.add(video.vtuber_id)
+                        bank = [e for e in bank if e.vtuber_id in allowed_set]
                     render_raw = self.repo.get_setting("render", {}) or {}
                     vp_ffmpeg = resolve_tool_executable(
                         "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
@@ -2059,6 +2257,19 @@ class SerialWorker:
                         "output_mtime": 0.0,
                     },
                 )
+            with self._lock:
+                cancelled_mid_colorize = video.id in self._cancel_requested or self._stop_event.is_set()
+            if cancelled_mid_colorize:
+                self.repo.update_video(
+                    video.id,
+                    status=VideoStatus.SKIPPED,
+                    next_retry_at="",
+                    error_msg="已由用户取消",
+                )
+                self.repo.finish_task_run(run.id, status="cancelled", error_detail="已由用户取消")
+                self.events.publish("task.cancelled", {"video_id": video.id, "stage": "colorize"})
+                return True
+
             next_status = VideoStatus.POST_PROCESSING if subtitle_only else VideoStatus.RENDERING
             self.repo.update_video(video.id, status=next_status, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
@@ -2076,6 +2287,8 @@ class SerialWorker:
             self._handle_stage_failure(video, run.id, "colorize", exc)
             return True
         finally:
+            with self._lock:
+                self._cancel_requested.discard(video.id)
             if session_started:
                 adapter.stop_session()
             self._set_active(None, "", 0.0)
@@ -2118,6 +2331,46 @@ class SerialWorker:
                 if isinstance(p, dict) and float(p.get("t1", 0)) > float(p.get("t0", 0))
             ]
             eff_dur = float(plan.get("effective_duration_sec") or video.duration_sec or 0)
+
+            # Pre-render disk space preflight check (auto-reclaim expired cache first if tight)
+            if eff_dur > 0:
+                try:
+                    render_raw = self.repo.get_setting("render", {}) or {}
+                    src_size = source_mp4.stat().st_size if source_mp4.is_file() else 0
+                    est = estimate_output_size(
+                        duration_sec=eff_dur,
+                        scale_height=int(render_raw.get("scale_height") or 0),
+                        crf=int(render_raw.get("crf") or 21),
+                        prefer_nvenc=bool(render_raw.get("prefer_nvenc", True)),
+                        preset=str(render_raw.get("preset") or "medium"),
+                        audio_bitrate=str(render_raw.get("audio_bitrate") or "192k"),
+                        max_bitrate_kbps=max(0, int(render_raw.get("max_bitrate_kbps") or 0)),
+                        source_size_bytes=src_size,
+                    )
+                    est_bytes = int(est.get("estimated_bytes") or 0)
+                    # Need at least estimated output * 1.25 (min 256 MB safety headroom)
+                    required_bytes = max(256 * 1024 * 1024, int(est_bytes * 1.25))
+                    target_dir = work_dir if work_dir.is_dir() else self.config.videos_dir
+                    free_bytes = shutil.disk_usage(target_dir).free
+                    if free_bytes < required_bytes:
+                        try:
+                            report = DiskCleaner(self.repo, self.config.videos_dir).run_policy()
+                            if report.freed_bytes > 0:
+                                self.events.publish("storage.cleaned", report.model_dump())
+                        except Exception:  # noqa: BLE001
+                            pass
+                        free_bytes = shutil.disk_usage(target_dir).free
+                    if free_bytes < required_bytes:
+                        free_gb = free_bytes / (1024**3)
+                        req_gb = required_bytes / (1024**3)
+                        raise RuntimeError(
+                            f"磁盘剩余空间不足（当前可用 {free_gb:.2f} GB，预计压制需要约 {req_gb:.2f} GB），"
+                            "已阻止压制以防磁盘写满；请前往「存储清理」释放空间后再重试。"
+                        )
+                except RuntimeError:
+                    raise
+                except OSError:
+                    pass
 
             render_kwargs: dict[str, Any] = {
                 "duration_sec": eff_dur,
@@ -2220,13 +2473,19 @@ class SerialWorker:
                     llm_adapter = None
 
             tpl = (
-                self.repo.get_publish_template(vtuber.publish_template_id)
-                if vtuber and vtuber.publish_template_id
-                else self.repo.get_default_publish_template()
+                (self.repo.get_publish_template(video.publish_template_id) if video.publish_template_id else None)
+                or (
+                    self.repo.get_publish_template(vtuber.publish_template_id)
+                    if vtuber and vtuber.publish_template_id
+                    else None
+                )
+                or self.repo.get_default_publish_template()
             )
 
             existing_title_zh = (video.title_zh or "").strip()
             existing_desc_zh = (video.desc_zh or "").strip()
+            final_title_zh_raw = (video.title_zh_raw or "").strip()
+            final_summary_zh_raw = (video.summary_zh_raw or "").strip()
             if existing_title_zh and existing_desc_zh:
                 final_title_zh = existing_title_zh
                 final_desc_zh = existing_desc_zh
@@ -2246,25 +2505,69 @@ class SerialWorker:
                 )
                 final_title_zh = existing_title_zh or meta.title_zh
                 final_desc_zh = existing_desc_zh or meta.desc_zh
+                final_title_zh_raw = final_title_zh_raw or meta.title_zh_raw
+                final_summary_zh_raw = final_summary_zh_raw or meta.summary_zh_raw
                 used_llm = meta.used_llm
 
-            # Pillow cover processing (empty badge_text keeps cover clean without any sticker)
-            thumb = work_dir / "source.jpg"
-            if not thumb.is_file():
-                thumbs = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
-                thumb = thumbs[0] if thumbs else thumb
+            # Pillow cover processing (preserve user-customized cover_custom.jpg & cover_settings.json if present)
+            custom_thumb = work_dir / "cover_custom.jpg"
+            if custom_thumb.is_file():
+                thumb = custom_thumb
+            else:
+                thumb = work_dir / "source.jpg"
+                if not thumb.is_file():
+                    thumbs = [
+                        p
+                        for p in work_dir.glob("source.*")
+                        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+                    ]
+                    thumb = thumbs[0] if thumbs else thumb
+
+            cover_badge_text = vtuber.badge_text if vtuber else ""
+            cover_accent_hex = vtuber.primary_color if vtuber else "#FF7EB6"
+            cover_position = "top-left"
+            cover_cfg_path = work_dir / "cover_settings.json"
+            if cover_cfg_path.is_file():
+                try:
+                    loaded_cov = json.loads(cover_cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_cov, dict):
+                        if isinstance(loaded_cov.get("badge_text"), str):
+                            cover_badge_text = loaded_cov["badge_text"]
+                        if isinstance(loaded_cov.get("accent_hex"), str) and loaded_cov["accent_hex"].strip():
+                            cover_accent_hex = loaded_cov["accent_hex"].strip()
+                        if loaded_cov.get("position") in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+                            cover_position = loaded_cov["position"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+
             if thumb.is_file():
                 render_cover_badge(
                     thumb,
                     work_dir / "cover_marked.jpg",
-                    badge_text=vtuber.badge_text if vtuber else "",
-                    accent_hex=vtuber.primary_color if vtuber else "#FF7EB6",
+                    badge_text=cover_badge_text,
+                    accent_hex=cover_accent_hex,
+                    position=cover_position,
                 )
+
+            with self._lock:
+                cancelled_mid_post = video.id in self._cancel_requested or self._stop_event.is_set()
+            if cancelled_mid_post:
+                self.repo.update_video(
+                    video.id,
+                    status=VideoStatus.SKIPPED,
+                    next_retry_at="",
+                    error_msg="已由用户取消",
+                )
+                self.repo.finish_task_run(run.id, status="cancelled", error_detail="已由用户取消")
+                self.events.publish("task.cancelled", {"video_id": video.id, "stage": "post_process"})
+                return True
 
             self.repo.update_video(
                 video.id,
                 title_zh=final_title_zh,
+                title_zh_raw=final_title_zh_raw,
                 desc_zh=final_desc_zh,
+                summary_zh_raw=final_summary_zh_raw,
                 status=VideoStatus.PENDING_REVIEW,
                 retry_count=0,
                 next_retry_at="",
@@ -2367,6 +2670,8 @@ class SerialWorker:
             self._handle_stage_failure(video, run.id, "post_process", exc)
             return True
         finally:
+            with self._lock:
+                self._cancel_requested.discard(video.id)
             if session_started:
                 adapter.stop_session()
             self._set_active(None, "", 0.0)

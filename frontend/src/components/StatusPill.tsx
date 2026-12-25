@@ -1,7 +1,10 @@
 import React from "react";
 import type { NonokaStatus, VideoStatus } from "../api/types";
 
-const VIDEO_STATUS_META: Record<VideoStatus, { label: string; tone: "primary" | "success" | "warning" | "error" | "neutral" }> = {
+const VIDEO_STATUS_META: Record<
+  VideoStatus,
+  { label: string; tone: "primary" | "success" | "warning" | "error" | "neutral" }
+> = {
   DISCOVERED: { label: "已发现", tone: "neutral" },
   SKIPPED: { label: "已跳过", tone: "neutral" },
   WAITING_COOLDOWN: { label: "下播缓冲中", tone: "warning" },
@@ -19,9 +22,18 @@ const VIDEO_STATUS_META: Record<VideoStatus, { label: string; tone: "primary" | 
   FAILED: { label: "失败", tone: "error" },
 };
 
-export const VideoStatusPill: React.FC<{ status: VideoStatus }> = ({ status }) => {
-  const meta = VIDEO_STATUS_META[status] || { label: status, tone: "neutral" };
-  return <span className={`md-status-pill ${meta.tone}`}>{meta.label}</span>;
+export const VideoStatusPill: React.FC<{ status: VideoStatus; liveStatus?: string }> = ({
+  status,
+  liveStatus,
+}) => {
+  const base = VIDEO_STATUS_META[status] || { label: status, tone: "neutral" };
+  let label = base.label;
+  if (status === "WAITING_COOLDOWN") {
+    if (liveStatus === "is_upcoming") label = "等待开播";
+    else if (liveStatus === "is_live") label = "直播中待下播";
+    else if (liveStatus === "post_live") label = "下播转码中";
+  }
+  return <span className={`md-status-pill ${base.tone}`}>{label}</span>;
 };
 
 export const NonokaStatusPill: React.FC<{
@@ -36,16 +48,24 @@ export const NonokaStatusPill: React.FC<{
     RUNTIME_INCOMPLETE: { label: `${engineLabel} 运行时未初始化`, tone: "warning" },
     NOT_INSTALLED: { label: `未安装 ${engineLabel}`, tone: "error" },
   };
-  const item = map[status];
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`md-status-pill ${item.tone}${onClick ? " clickable" : ""}`}
-      style={{ border: "none", cursor: onClick ? "pointer" : "default" }}
-    >
+  const item = map[status] || { label: String(status), tone: "neutral" as const };
+  const inner = (
+    <>
       <span className={`md-status-dot${status === "READY" ? " live" : ""}`} />
       {item.label}
-    </button>
+    </>
   );
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={`md-status-pill ${item.tone} clickable`}
+        style={{ border: "none" }}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return <span className={`md-status-pill ${item.tone}`}>{inner}</span>;
 };

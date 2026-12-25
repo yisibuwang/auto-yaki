@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import type { SystemStatus } from "../api/types";
 import { Icon } from "./Icon";
@@ -68,13 +68,37 @@ interface Props {
 export const OnboardingDepsDialog: React.FC<Props> = ({ system, onGoEnvironment, onDismiss }) => {
   const items = buildDependencyChecks(system);
   const missingRequired = items.filter((i) => !i.ready && !i.optional).length;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      const btn = dialogRef.current?.querySelector<HTMLButtonElement>("button.filled");
+      (btn ?? dialogRef.current)?.focus();
+    }, 20);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        onDismiss();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKey);
+      if (prev && prev.isConnected) prev.focus();
+    };
+  }, [onDismiss]);
 
   return createPortal(
     <div className="md-dialog-scrim" onClick={onDismiss}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="md-dialog"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="md-onboarding-dialog-title"
         style={{ width: "min(520px, 94vw)" }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -83,7 +107,7 @@ export const OnboardingDepsDialog: React.FC<Props> = ({ system, onGoEnvironment,
             style={{
               width: 44,
               height: 44,
-              borderRadius: 14,
+              borderRadius: "var(--md-sys-shape-md)",
               background: "var(--md-sys-color-primary-container)",
               color: "var(--md-sys-color-on-primary-container)",
               display: "inline-flex",
@@ -92,10 +116,12 @@ export const OnboardingDepsDialog: React.FC<Props> = ({ system, onGoEnvironment,
               flexShrink: 0,
             }}
           >
-            <Icon name="build" size={22} />
+            <Icon name="build" size={22} filled />
           </span>
           <div>
-            <h3 style={{ margin: 0, fontSize: 19 }}>欢迎使用 Auto-Yaki · 环境自检</h3>
+            <h3 id="md-onboarding-dialog-title" className="md-title-large" style={{ fontSize: 19 }}>
+              欢迎使用 Auto-Yaki · 环境自检
+            </h3>
             <p className="md-card-subtitle" style={{ margin: "4px 0 0", fontSize: 13 }}>
               {missingRequired > 0
                 ? `首次启动检测到 ${missingRequired} 项核心依赖尚未就绪，建议前往「环境配置」完成安装后再开始任务。`

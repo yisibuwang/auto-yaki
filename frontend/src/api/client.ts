@@ -3,7 +3,9 @@ import type {
   BiliQrPollResult,
   BiliQrStartResult,
   BilibiliPartition,
+  BilibiliSeasonsResponse,
   CookieStatusItem,
+  CoverSettings,
   LiveEvent,
   NonokaCapabilities,
   NonokaKnowledgeEntry,
@@ -144,12 +146,57 @@ export const api = {
     req<{ ok: boolean; avatar_url: string; vtuber: Vtuber | null }>(`/api/vtubers/${id}/avatar/refresh`, {
       method: "POST",
     }),
+  pollVtuber: (id: number) =>
+    req<{ ok: boolean; discovered: string[]; vtuber: Vtuber | null }>(`/api/vtubers/${id}/poll`, {
+      method: "POST",
+    }),
 
   listVideos: (status?: VideoStatus) =>
     req<VideoRecord[]>(status ? `/api/videos?status=${encodeURIComponent(status)}` : "/api/videos"),
   getReviewBundle: (id: number) => req<ReviewBundle>(`/api/videos/${id}/review`),
-  patchVideo: (id: number, patch: { title_zh?: string; desc_zh?: string; keep_forever?: boolean }) =>
-    req<VideoRecord>(`/api/videos/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  patchVideo: (
+    id: number,
+    patch: {
+      vtuber_id?: number | null;
+      collab_vtuber_ids?: number[] | null;
+      title_zh?: string;
+      desc_zh?: string;
+      keep_forever?: boolean;
+      publish_template_id?: number | null;
+      bili_tid?: number | null;
+      bili_tags?: string[] | null;
+      bili_season_id?: number | null;
+      bili_section_id?: number | null;
+      publish_mode?: PublishMode | null;
+      delay_hours?: number | null;
+    }
+  ) => req<VideoRecord>(`/api/videos/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  updateVideoCover: (
+    id: number,
+    payload: {
+      mode: "badge" | "frame" | "upload" | "reset";
+      badge_text?: string;
+      accent_hex?: string;
+      position?: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+      timestamp_sec?: number;
+      frame_source?: "source" | "output";
+      image_base64?: string;
+    }
+  ) =>
+    req<{ ok: boolean; cover_settings: CoverSettings; updated_at: string }>(`/api/videos/${id}/cover`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  detectVideoCollab: (id: number, apply = true) =>
+    req<{
+      collab_vtuber_ids: number[];
+      matched_vtubers: Array<{ id: number; name: string; primary_color: string }>;
+      applied: boolean;
+      video: VideoRecord;
+    }>(`/api/videos/${id}/detect-collab`, {
+      method: "POST",
+      body: JSON.stringify({ apply }),
+    }),
   retryVideo: (id: number, targetStatus?: VideoStatus, fresh?: boolean) => {
     const params = new URLSearchParams();
     if (targetStatus) params.set("target_status", targetStatus);
@@ -172,6 +219,19 @@ export const api = {
       `/api/videos/${id}?delete_files=${deleteFiles ? "true" : "false"}`,
       { method: "DELETE" }
     ),
+  batchDeleteVideos: (payload: {
+    video_row_ids: number[];
+    delete_files?: boolean;
+    clean_failed_skipped_files?: boolean;
+  }) =>
+    req<{
+      deleted_ids: number[];
+      files_deleted_ids: number[];
+      skipped_active_ids: number[];
+    }>("/api/videos/batch-delete", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   uploadVideo: (
     id: number,
     payload: {
@@ -179,6 +239,11 @@ export const api = {
       delay_hours: number;
       tid?: number;
       tags?: string[];
+      season_id?: number | null;
+      section_id?: number | null;
+      publish_template_id?: number | null;
+      title_zh?: string;
+      desc_zh?: string;
       dry_run?: boolean;
       force_reupload?: boolean;
       line?: string;
@@ -192,6 +257,17 @@ export const api = {
       async_started?: boolean;
       status?: string;
     }>(`/api/videos/${id}/upload`, { method: "POST", body: JSON.stringify(payload) }),
+  attachVideoToSeason: (
+    id: number,
+    payload: { season_id: number; section_id?: number | null; title?: string }
+  ) =>
+    req<{
+      ok: boolean;
+      already_bound?: boolean;
+      season_id: number;
+      section_id: number | null;
+      message: string;
+    }>(`/api/videos/${id}/season`, { method: "POST", body: JSON.stringify(payload) }),
   estimateRenderSize: (payload: {
     duration_sec?: number;
     video_row_id?: number | null;
@@ -238,6 +314,7 @@ export const api = {
     ),
 
   getBilibiliPartitions: () => req<BilibiliPartition[]>("/api/bilibili/partitions"),
+  getBilibiliSeasons: () => req<BilibiliSeasonsResponse>("/api/bilibili/seasons"),
   listPublishTemplates: () => req<PublishTemplate[]>("/api/publish-templates"),
   createPublishTemplate: (payload: Omit<PublishTemplate, "id" | "created_at" | "updated_at">) =>
     req<PublishTemplate>("/api/publish-templates", { method: "POST", body: JSON.stringify(payload) }),
@@ -254,19 +331,39 @@ export const api = {
     vtuber_id?: number | null;
     title?: string;
     force_requeue?: boolean;
+    allow_live_wait?: boolean;
+    collab_vtuber_ids?: number[] | null;
   }) =>
-    req<{ video: VideoRecord; requeued: boolean; matched_vtuber: string }>("/api/videos/enqueue-url", {
+    req<{
+      video: VideoRecord;
+      requeued: boolean;
+      matched_vtuber: string;
+      waiting_live?: boolean;
+      collab_vtuber_ids?: number[] | null;
+    }>("/api/videos/enqueue-url", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   getStorage: () => req<StorageSummary>("/api/storage"),
-  runCleanup: (videoRowIds?: number[]) =>
+  runCleanup: (
+    videoRowIds?: number[],
+    options?: { delete_media?: boolean; delete_archives?: boolean; force?: boolean }
+  ) =>
     req<{ cleaned_video_ids: number[]; freed_bytes: number; remaining_bytes: number }>(
       "/api/storage/cleanup",
       {
         method: "POST",
-        body: JSON.stringify(videoRowIds ? { video_row_ids: videoRowIds, force: true } : {}),
+        body: JSON.stringify(
+          videoRowIds
+            ? {
+                video_row_ids: videoRowIds,
+                force: options?.force ?? true,
+                delete_media: options?.delete_media ?? true,
+                delete_archives: options?.delete_archives ?? false,
+              }
+            : {}
+        ),
       }
     ),
 
@@ -362,16 +459,26 @@ export const api = {
     }),
 };
 
-export function connectEventStream(onEvent: (ev: LiveEvent) => void): () => void {
+export function connectEventStream(
+  onEvent: (ev: LiveEvent) => void,
+  onOpen?: (isReconnect: boolean) => void
+): () => void {
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   const url = `${proto}://${window.location.host}/ws/events`;
   let closed = false;
+  let hasOpenedOnce = false;
   let ws: WebSocket | null = null;
   let retryTimer: number | undefined;
 
   const open = () => {
     if (closed) return;
     ws = new WebSocket(url);
+    ws.onopen = () => {
+      if (closed) return;
+      const isReconnect = hasOpenedOnce;
+      hasOpenedOnce = true;
+      onOpen?.(isReconnect);
+    };
     ws.onmessage = (msg) => {
       if (closed) return;
       try {

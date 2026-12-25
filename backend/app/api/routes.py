@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import math
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -18,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from PIL import Image
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ..adapters.finesub_adapter import FinesubDetector
 from ..adapters.nonoka_detector import NonokaDetector, is_nonoka_desktop_running
@@ -57,8 +59,15 @@ from ..pipeline.avatar import (
     download_image_bytes,
 )
 from ..pipeline.bilibili_auth import poll_tv_qrcode, request_tv_qrcode
+from ..pipeline.bilibili_season import add_video_to_bilibili_season, list_bilibili_seasons
 from ..pipeline.cleaner import ACTIVE_CLEANUP_BLOCKED_STATUSES, DiskCleaner
+from ..pipeline.downloader import normalize_rate_limit, sanitize_ytdlp_extra_args
+from ..pipeline.metadata import load_info_json, render_cover_badge
 from ..pipeline.monitor import (
+    compute_live_recheck_until,
+    friendly_live_wait_message,
+    infer_live_status_from_error,
+    is_live_or_upcoming_error,
     parse_youtube_video_id,
     probe_single_video_url,
     resolve_youtube_channel,
@@ -80,6 +89,7 @@ from ..pipeline.upload_orchestrator import (
 )
 from ..pipeline.voiceprint import (
     EMBEDDING_DIM,
+    detect_collab_vtubers,
     extract_embedding_via_nonoka,
     extract_wav_clip,
     pack_embedding,
@@ -102,6 +112,7 @@ from ..worker.scheduler import PollScheduler
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
 _ALLOWED_MEDIA_FILES = {
     "cover_marked.jpg",
+    "cover_custom.jpg",
     "source.jpg",
     "output.mp4",
     "source.mp4",
@@ -111,19 +122,53 @@ _ALLOWED_MEDIA_FILES = {
 
 
 class VideoReviewUpdate(BaseModel):
+    vtuber_id: int | None = None
+    collab_vtuber_ids: list[int] | None = None
     title_zh: str | None = None
     desc_zh: str | None = None
     keep_forever: bool | None = None
+    publish_template_id: int | None = None
+    bili_tid: int | None = None
+    bili_tags: list[str] | None = None
+    bili_season_id: int | None = None
+    bili_section_id: int | None = None
+    publish_mode: PublishMode | None = None
+    delay_hours: int | None = Field(default=None, ge=4, le=48)
+
+
+class VideoCoverUpdatePayload(BaseModel):
+    mode: str = Field(default="badge", pattern="^(badge|frame|upload|reset)$")
+    badge_text: str | None = None
+    accent_hex: str | None = None
+    position: str | None = Field(default=None, pattern="^(top-left|top-right|bottom-left|bottom-right)$")
+    timestamp_sec: float | None = Field(default=None, ge=0.0)
+    frame_source: str = Field(default="source", pattern="^(source|output)$")
+    image_base64: str | None = None
+
+
+class DetectCollabPayload(BaseModel):
+    apply: bool = True
 
 
 class ManualUploadPayload(BaseModel):
-    publish_mode: PublishMode = PublishMode.PRIVATE
-    delay_hours: int = 8
+    publish_mode: PublishMode | None = None
+    delay_hours: int | None = None
     tid: int | None = None
     tags: list[str] | None = None
+    season_id: int | None = None
+    section_id: int | None = None
+    publish_template_id: int | None = None
+    title_zh: str | None = None
+    desc_zh: str | None = None
     dry_run: bool = False
     force_reupload: bool = False
     line: str = ""
+
+
+class VideoSeasonAttachPayload(BaseModel):
+    season_id: int
+    section_id: int | None = None
+    title: str = ""
 
 
 class RenderEstimatePayload(BaseModel):
@@ -160,6 +205,14 @@ class NonokaSettingsUpdatePayload(BaseModel):
 class ManualCleanupPayload(BaseModel):
     video_row_ids: list[int] | None = None
     force: bool = True
+    delete_media: bool = True
+    delete_archives: bool = False
+
+
+class BatchDeleteVideosPayload(BaseModel):
+    video_row_ids: list[int] = Field(default_factory=list)
+    delete_files: bool = False
+    clean_failed_skipped_files: bool = False
 
 
 class VoiceprintEnrollPayload(BaseModel):
@@ -209,6 +262,8 @@ class EnqueueVideoUrlPayload(BaseModel):
     vtuber_id: int | None = None
     title: str = ""
     force_requeue: bool = False
+    allow_live_wait: bool = False
+    collab_vtuber_ids: list[int] | None = None
 
 
 class OpenNonokaPayload(BaseModel):
@@ -272,6 +327,91 @@ def create_router(
         if video.work_dir:
             return Path(video.work_dir)
         return config.videos_dir / f"{video.platform}_{video.video_id}"
+
+    def _serialize_video(video: Any) -> dict[str, Any]:
+        data = video.model_dump()
+        work_dir = _video_work_dir(video)
+        has_local_dir = False
+        has_video_file = False
+        try:
+            if work_dir.is_dir():
+                has_local_dir = True
+                for entry in work_dir.iterdir():
+                    if entry.is_file() and entry.suffix.lower() in _VIDEO_EXTENSIONS:
+                        has_video_file = True
+                        break
+        except OSError:
+            pass
+        data["has_local_dir"] = has_local_dir
+        data["has_video_file"] = has_video_file
+        return data
+
+    def _delete_video_work_dir(video: Any) -> bool:
+        work_dir = _video_work_dir(video)
+        try:
+            resolved_root = config.videos_dir.resolve()
+            resolved_work = work_dir.resolve()
+            if resolved_work != resolved_root and resolved_root in resolved_work.parents and resolved_work.is_dir():
+                shutil.rmtree(resolved_work, ignore_errors=True)
+                return not resolved_work.exists()
+        except OSError:
+            return False
+        return False
+
+    def _find_original_thumbnail(work_dir: Path) -> Path | None:
+        direct = work_dir / "source.jpg"
+        if direct.is_file():
+            return direct
+        if work_dir.is_dir():
+            for cand in work_dir.glob("source.*"):
+                if cand.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                    return cand
+        return None
+
+    def _resolve_cover_base(work_dir: Path) -> Path | None:
+        custom = work_dir / "cover_custom.jpg"
+        if custom.is_file():
+            return custom
+        return _find_original_thumbnail(work_dir)
+
+    def _read_cover_settings(work_dir: Path, vtuber: Any) -> dict[str, Any]:
+        default_badge = vtuber.badge_text if vtuber else ""
+        default_accent = vtuber.primary_color if vtuber else "#FF7EB6"
+        data: dict[str, Any] = {
+            "badge_text": default_badge,
+            "accent_hex": default_accent,
+            "position": "top-left",
+        }
+        settings_path = work_dir / "cover_settings.json"
+        if settings_path.is_file():
+            try:
+                loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    if isinstance(loaded.get("badge_text"), str):
+                        data["badge_text"] = loaded["badge_text"]
+                    if isinstance(loaded.get("accent_hex"), str) and loaded["accent_hex"].strip():
+                        data["accent_hex"] = loaded["accent_hex"].strip()
+                    if loaded.get("position") in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+                        data["position"] = loaded["position"]
+            except (OSError, json.JSONDecodeError):
+                pass
+        data["has_custom_base"] = (work_dir / "cover_custom.jpg").is_file()
+        return data
+
+    def _write_cover_settings(work_dir: Path, *, badge_text: str, accent_hex: str, position: str) -> None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "cover_settings.json").write_text(
+            json.dumps(
+                {
+                    "badge_text": badge_text,
+                    "accent_hex": accent_hex,
+                    "position": position,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     def _ensure_video_not_active(video: Any, action_label: str, *, strict_status: bool = True) -> None:
         snap = worker.snapshot()
@@ -687,7 +827,7 @@ def create_router(
         dest = config.cookies_dir / "youtube_cookies.txt"
         dest.unlink(missing_ok=True)
         dl_cfg = dict(repo.get_setting("download", {}) or {})
-        if dl_cfg.get("cookies_file") == str(dest):
+        if dl_cfg.get("cookies_file"):
             dl_cfg["cookies_file"] = ""
             repo.set_setting("download", dl_cfg)
         return _cookie_file_status(dest, is_json=False)
@@ -762,6 +902,21 @@ def create_router(
     @router.get("/api/bilibili/partitions")
     def get_bilibili_partitions() -> list[dict[str, object]]:
         return BILIBILI_PARTITIONS
+
+    @router.get("/api/bilibili/seasons")
+    def get_bilibili_seasons() -> dict[str, Any]:
+        cookies_path = config.cookies_dir / "biliup_cookies.json"
+        if not cookies_path.is_file():
+            return {"configured": False, "seasons": [], "error": ""}
+        try:
+            seasons = list_bilibili_seasons(cookies_path, proxy=resolve_effective_proxy(repo))
+            return {
+                "configured": True,
+                "seasons": [s.model_dump() for s in seasons],
+                "error": "",
+            }
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully for UI rendering
+            return {"configured": True, "seasons": [], "error": str(exc)}
 
     @router.get("/api/publish-templates")
     def list_publish_templates() -> list[dict[str, Any]]:
@@ -1039,6 +1194,24 @@ def create_router(
             "vtuber": _serialize_vtuber(latest) if latest else None,
         }
 
+    @router.post("/api/vtubers/{vtuber_id}/poll")
+    def poll_single_vtuber(vtuber_id: int) -> dict[str, Any]:
+        """Trigger immediate polling for a single VTuber channel and return updated poll health."""
+        if repo.get_vtuber(vtuber_id) is None:
+            raise HTTPException(status_code=404, detail="VTuber not found")
+        try:
+            discovered = scheduler.trigger_poll_vtuber(vtuber_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="VTuber not found") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"单频道追更失败：{exc}") from exc
+        latest = repo.get_vtuber(vtuber_id)
+        return {
+            "ok": True,
+            "discovered": discovered,
+            "vtuber": _serialize_vtuber(latest) if latest else None,
+        }
+
     # ------------------------------------------------------------------
     # Multi-VTB Voiceprint Bank (WeSpeaker ResNet34 256-dim)
     # ------------------------------------------------------------------
@@ -1139,8 +1312,54 @@ def create_router(
     # Videos, Review Workbench & Queue Management
     # ------------------------------------------------------------------
     @router.get("/api/videos")
-    def list_videos(status: VideoStatus | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        return [v.model_dump() for v in repo.list_videos(status=status, limit=limit)]
+    def list_videos(status: VideoStatus | None = None, limit: int = Query(500, ge=1, le=5000)) -> list[dict[str, Any]]:
+        return [_serialize_video(v) for v in repo.list_videos(status=status, limit=limit)]
+
+    @router.post("/api/videos/batch-delete")
+    def batch_delete_videos(payload: BatchDeleteVideosPayload) -> dict[str, Any]:
+        """Batch-delete multiple non-active video records (optionally removing their local folders)."""
+        seen: set[int] = set()
+        unique_ids: list[int] = []
+        for raw_id in payload.video_row_ids:
+            vid = int(raw_id)
+            if vid not in seen:
+                seen.add(vid)
+                unique_ids.append(vid)
+
+        snap = worker.snapshot()
+        active_vid = snap.get("active_video_id")
+        deleted_ids: list[int] = []
+        files_deleted_ids: list[int] = []
+        skipped_active_ids: list[int] = []
+
+        for vid in unique_ids:
+            video = repo.get_video(vid)
+            if video is None:
+                continue
+            is_running_here = active_vid == vid or worker.is_uploading(vid)
+            if is_running_here or video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES:
+                skipped_active_ids.append(vid)
+                continue
+            should_clean_files = payload.delete_files or (
+                payload.clean_failed_skipped_files
+                and video.status in {VideoStatus.FAILED, VideoStatus.SKIPPED}
+                and not video.keep_forever
+            )
+            if should_clean_files and _delete_video_work_dir(video):
+                files_deleted_ids.append(vid)
+            if repo.delete_video(vid):
+                deleted_ids.append(vid)
+
+        if unique_ids and not deleted_ids and skipped_active_ids:
+            raise HTTPException(
+                status_code=409,
+                detail="所选任务均正在执行中，请先取消等待停止后再批量删除。",
+            )
+        return {
+            "deleted_ids": deleted_ids,
+            "files_deleted_ids": files_deleted_ids,
+            "skipped_active_ids": skipped_active_ids,
+        }
 
     @router.get("/api/videos/{video_row_id}")
     def get_video(video_row_id: int) -> dict[str, Any]:
@@ -1148,7 +1367,7 @@ def create_router(
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
         return {
-            "video": video.model_dump(),
+            "video": _serialize_video(video),
             "runs": [r.model_dump() for r in repo.list_task_runs(video_row_id)],
         }
 
@@ -1185,6 +1404,7 @@ def create_router(
             "samples": samples,
             "files": files,
             "nonoka_sync": nonoka_sync,
+            "cover_settings": _read_cover_settings(work_dir, vtuber),
         }
 
     @router.get("/api/videos/{video_row_id}/media/{filename}")
@@ -1201,11 +1421,271 @@ def create_router(
 
     @router.patch("/api/videos/{video_row_id}")
     def patch_video(video_row_id: int, payload: VideoReviewUpdate) -> dict[str, Any]:
-        fields = payload.model_dump(exclude_none=True)
+        existing = repo.get_video(video_row_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        raw_fields = payload.model_dump(exclude_unset=True)
+        nullable_fields = {
+            "vtuber_id",
+            "collab_vtuber_ids",
+            "publish_template_id",
+            "bili_tid",
+            "bili_tags",
+            "bili_season_id",
+            "bili_section_id",
+            "publish_mode",
+            "delay_hours",
+        }
+        fields: dict[str, Any] = {}
+        for key, val in raw_fields.items():
+            if val is None and key not in nullable_fields:
+                continue
+            fields[key] = val
+
+        new_vtuber = None
+        if "vtuber_id" in fields and fields["vtuber_id"] is not None:
+            new_vtuber = repo.get_vtuber(int(fields["vtuber_id"]))
+            if new_vtuber is None:
+                raise HTTPException(status_code=404, detail="所选 VTB 档案不存在")
+        if "collab_vtuber_ids" in fields and fields["collab_vtuber_ids"] is not None:
+            valid_ids = {v.id for v in repo.list_vtubers()}
+            deduped: list[int] = []
+            for raw_id in fields["collab_vtuber_ids"]:
+                cid = int(raw_id)
+                if cid in valid_ids and cid not in deduped:
+                    deduped.append(cid)
+            fields["collab_vtuber_ids"] = deduped
+        if "publish_template_id" in fields and fields["publish_template_id"] is not None:
+            if repo.get_publish_template(int(fields["publish_template_id"])) is None:
+                raise HTTPException(status_code=404, detail="发布模板不存在")
+
+        vtuber_changed = "vtuber_id" in fields and fields["vtuber_id"] != existing.vtuber_id
         updated = repo.update_video(video_row_id, **fields)
         if updated is None:
             raise HTTPException(status_code=404, detail="Video not found")
+
+        # Refresh cover badge when the associated VTuber profile changes in Review workbench
+        # while preserving any user-uploaded / frame-captured `cover_custom.jpg` and badge position.
+        if vtuber_changed:
+            work_dir = _video_work_dir(updated)
+            base_cover = _resolve_cover_base(work_dir)
+            if base_cover is not None and base_cover.is_file():
+                prev_cover_cfg = _read_cover_settings(work_dir, new_vtuber)
+                badge_text = new_vtuber.badge_text if new_vtuber else ""
+                accent_hex = new_vtuber.primary_color if new_vtuber else "#FF7EB6"
+                position = str(prev_cover_cfg.get("position") or "top-left")
+                try:
+                    render_cover_badge(
+                        base_cover,
+                        work_dir / "cover_marked.jpg",
+                        badge_text=badge_text,
+                        accent_hex=accent_hex,
+                        position=position,
+                    )
+                    _write_cover_settings(
+                        work_dir,
+                        badge_text=badge_text,
+                        accent_hex=accent_hex,
+                        position=position,
+                    )
+                except Exception:  # noqa: BLE001 - non-fatal cover refresh
+                    pass
         return updated.model_dump()
+
+    @router.post("/api/videos/{video_row_id}/cover")
+    def update_video_cover(video_row_id: int, payload: VideoCoverUpdatePayload) -> dict[str, Any]:
+        """Customize a video's cover via local image upload, video frame capture, badge styling, or reset."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+        work_dir = _video_work_dir(video)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        custom_path = work_dir / "cover_custom.jpg"
+        prev_cfg = _read_cover_settings(work_dir, vtuber)
+
+        if payload.mode == "upload":
+            raw_b64 = (payload.image_base64 or "").strip()
+            if not raw_b64:
+                raise HTTPException(status_code=400, detail="请提供封面图片数据")
+            if "," in raw_b64 and raw_b64[:40].lower().startswith("data:image/"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=False)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"封面图片 Base64 解码失败：{exc}") from exc
+            if len(raw_bytes) > 20 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="封面图片过大（请控制在 20 MB 以内）")
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    im.convert("RGB").save(custom_path, format="JPEG", quality=94)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"无法解析封面图片格式：{exc}") from exc
+            base_image = custom_path
+
+        elif payload.mode == "frame":
+            render_cfg = repo.get_setting("render", {}) or {}
+            ffmpeg_bin = (
+                resolve_tool_executable("ffmpeg", config.tools_dir, str(render_cfg.get("ffmpeg_bin") or ""))
+                or "ffmpeg"
+            )
+            source_candidates: list[Path] = []
+            output_mp4 = work_dir / "output.mp4"
+            source_mp4 = work_dir / "source.mp4"
+            extra_sources = [
+                p for p in work_dir.glob("source.*") if p.suffix.lower() in _VIDEO_EXTENSIONS and p != source_mp4
+            ]
+            if payload.frame_source == "output":
+                source_candidates = [output_mp4, source_mp4, *extra_sources]
+            else:
+                source_candidates = [source_mp4, *extra_sources, output_mp4]
+            media_file = next((p for p in source_candidates if p.is_file()), None)
+            if media_file is None:
+                raise HTTPException(status_code=404, detail="本地未找到可用视频文件，无法截取封面帧")
+            ts = max(0.0, float(payload.timestamp_sec or 0.0))
+            if video.duration_sec and video.duration_sec > 1:
+                ts = min(ts, max(0.0, float(video.duration_sec) - 0.1))
+            tmp_custom = work_dir / "cover_custom.tmp.jpg"
+            tmp_custom.unlink(missing_ok=True)
+            try:
+                completed = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-ss",
+                        f"{ts:.3f}",
+                        "-i",
+                        str(media_file),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "2",
+                        str(tmp_custom),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                tmp_custom.unlink(missing_ok=True)
+                raise HTTPException(status_code=500, detail=f"调用 FFmpeg 截帧失败：{exc}") from exc
+            if completed.returncode != 0 or not tmp_custom.is_file() or tmp_custom.stat().st_size <= 0:
+                tmp_custom.unlink(missing_ok=True)
+                err_tail = (completed.stderr or "").strip().splitlines()[-1:] or ["截帧未生成图像"]
+                raise HTTPException(status_code=400, detail=f"截取视频画面失败：{err_tail[0][:200]}")
+            tmp_custom.replace(custom_path)
+            base_image = custom_path
+
+        elif payload.mode == "reset":
+            custom_path.unlink(missing_ok=True)
+            base_image = _find_original_thumbnail(work_dir)
+            if base_image is None:
+                raise HTTPException(status_code=404, detail="未找到原始视频封面，无法恢复")
+
+        else:
+            base_image = _resolve_cover_base(work_dir)
+            if base_image is None:
+                raise HTTPException(status_code=404, detail="未找到封面原图，请先上传图片或从视频截取一帧")
+
+        if payload.mode == "reset":
+            badge_text = (
+                payload.badge_text
+                if payload.badge_text is not None
+                else (vtuber.badge_text if vtuber else "")
+            )
+            accent_hex = (
+                payload.accent_hex.strip()
+                if (payload.accent_hex is not None and payload.accent_hex.strip())
+                else (vtuber.primary_color if vtuber else "#FF7EB6")
+            )
+            position = payload.position or "top-left"
+        else:
+            badge_text = (
+                payload.badge_text
+                if payload.badge_text is not None
+                else str(prev_cfg.get("badge_text") or "")
+            )
+            accent_hex = (
+                payload.accent_hex.strip()
+                if (payload.accent_hex is not None and payload.accent_hex.strip())
+                else str(prev_cfg.get("accent_hex") or "#FF7EB6")
+            )
+            position = payload.position or str(prev_cfg.get("position") or "top-left")
+
+        try:
+            render_cover_badge(
+                base_image,
+                work_dir / "cover_marked.jpg",
+                badge_text=badge_text,
+                accent_hex=accent_hex,
+                position=position,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"生成封面失败：{exc}") from exc
+
+        _write_cover_settings(work_dir, badge_text=badge_text, accent_hex=accent_hex, position=position)
+        updated = repo.update_video(video.id, work_dir=str(work_dir)) or video
+        return {
+            "ok": True,
+            "cover_settings": {
+                "badge_text": badge_text,
+                "accent_hex": accent_hex,
+                "position": position,
+                "has_custom_base": custom_path.is_file(),
+            },
+            "updated_at": updated.updated_at,
+        }
+
+    @router.post("/api/videos/{video_row_id}/detect-collab")
+    def detect_video_collab(
+        video_row_id: int,
+        payload: DetectCollabPayload | None = None,
+    ) -> dict[str, Any]:
+        """Auto-detect participating VTubers from title, description, aliases, and channel handles."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        all_vtubers = repo.list_vtubers()
+        work_dir = _video_work_dir(video)
+        info = load_info_json(work_dir / "source.info.json")
+        combined_text = "\n".join(
+            part
+            for part in (
+                video.title_orig,
+                video.title_zh,
+                video.desc_orig,
+                video.desc_zh,
+                str(info.get("title") or ""),
+                str(info.get("description") or ""),
+            )
+            if part
+        )
+        detected_ids = detect_collab_vtubers(
+            combined_text,
+            all_vtubers,
+            host_vtuber_id=video.vtuber_id,
+        )
+        should_apply = True if payload is None else bool(payload.apply)
+        updated = (
+            repo.update_video(video.id, collab_vtuber_ids=detected_ids)
+            if should_apply
+            else video
+        ) or video
+        matched = [
+            {"id": v.id, "name": v.name, "primary_color": v.primary_color}
+            for v in all_vtubers
+            if v.id in detected_ids
+        ]
+        return {
+            "collab_vtuber_ids": detected_ids,
+            "matched_vtubers": matched,
+            "applied": should_apply,
+            "video": updated.model_dump(),
+        }
 
     @router.post("/api/videos/{video_row_id}/retry")
     def retry_video(
@@ -1274,17 +1754,7 @@ def create_router(
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
         _ensure_video_not_active(video, "删除")
-        files_deleted = False
-        if delete_files:
-            work_dir = _video_work_dir(video)
-            try:
-                resolved_root = config.videos_dir.resolve()
-                resolved_work = work_dir.resolve()
-                if resolved_work != resolved_root and resolved_root in resolved_work.parents and resolved_work.is_dir():
-                    shutil.rmtree(resolved_work, ignore_errors=True)
-                    files_deleted = not resolved_work.exists()
-            except OSError:
-                files_deleted = False
+        files_deleted = _delete_video_work_dir(video) if delete_files else False
         deleted = repo.delete_video(video_row_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Video not found")
@@ -1347,6 +1817,11 @@ def create_router(
                 delay_hours=payload.delay_hours,
                 tid=payload.tid,
                 tags=payload.tags,
+                season_id=payload.season_id,
+                section_id=payload.section_id,
+                publish_template_id=payload.publish_template_id,
+                title_zh=payload.title_zh,
+                desc_zh=payload.desc_zh,
                 dry_run=payload.dry_run,
                 force_reupload=payload.force_reupload,
                 line=payload.line,
@@ -1355,6 +1830,36 @@ def create_router(
             )
         except UploadPreconditionError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @router.post("/api/videos/{video_row_id}/season")
+    def attach_video_to_season(video_row_id: int, payload: VideoSeasonAttachPayload) -> dict[str, Any]:
+        """Attach an already-uploaded video (`video.bvid`) to a Bilibili collection/section."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        if not (video.bvid or "").strip():
+            raise HTTPException(status_code=400, detail="该视频尚未投稿获得 BVID，无法单独加入合集")
+        if payload.season_id <= 0:
+            raise HTTPException(status_code=400, detail="请选择有效的 B 站合集")
+        cookies_path = config.cookies_dir / "biliup_cookies.json"
+        try:
+            res = add_video_to_bilibili_season(
+                bvid=video.bvid,
+                season_id=payload.season_id,
+                section_id=payload.section_id,
+                title=payload.title or video.title_zh or video.title_orig or video.bvid,
+                cookies_path=cookies_path,
+                proxy=resolve_effective_proxy(repo),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        repo.update_video(
+            video.id,
+            bili_season_id=payload.season_id,
+            bili_section_id=payload.section_id if (payload.section_id and payload.section_id > 0) else None,
+            error_msg="",
+        )
+        return res
 
     @router.post("/api/queue/pause")
     def pause_queue() -> dict[str, Any]:
@@ -1421,22 +1926,38 @@ def create_router(
                 detail="未检测到 yt-dlp，无法解析非 YouTube 链接；请先前往「环境配置」一键下载 yt-dlp。",
             )
 
-        # Reject private / unavailable / live streams when metadata is available or stderr explicitly reports it
+        # Reject private / unavailable videos; handle live/upcoming streams with optional 1-click waiting queue
         live_status = str(meta.get("live_status") or "")
         availability = str(meta.get("availability") or "")
-        if live_status in {"is_live", "is_upcoming", "post_live"}:
-            raise HTTPException(
-                status_code=400,
-                detail="该视频当前正在直播、尚未开播或刚结束转码，请等待回放生成后再加入队列。",
-            )
         if availability in {"subscriber_only", "private", "premium_only"}:
             raise HTTPException(
                 status_code=400,
                 detail=f"该视频权限受限（{availability}），无法自动下载处理。",
             )
-        if not meta and probe_err:
+
+        is_live_stream = live_status in {"is_live", "is_upcoming", "post_live"} or (
+            not meta and bool(probe_err) and is_live_or_upcoming_error(probe_err)
+        )
+        target_status = VideoStatus.QUEUED_DOWNLOAD
+        cooldown_until = ""
+        wait_msg = ""
+
+        if is_live_stream:
+            if not payload.allow_live_wait:
+                raise HTTPException(
+                    status_code=400,
+                    detail="该视频当前尚未开播、正在直播或刚结束转码，请等待直播结束并生成回放后再加入队列。",
+                )
+            if not live_status:
+                live_status = infer_live_status_from_error(probe_err)
+            mon = scheduler.get_monitor_config()
+            recheck_min = min(15, max(5, int(mon.get("poll_interval_minutes", 15))))
+            target_status = VideoStatus.WAITING_COOLDOWN
+            cooldown_until = compute_live_recheck_until(recheck_min)
+            wait_msg = friendly_live_wait_message(live_status)
+        elif not meta and probe_err:
             low_err = probe_err.lower()
-            if any(k in low_err for k in ("private video", "members-only", "video unavailable", "premieres in")):
+            if any(k in low_err for k in ("private video", "members-only", "video unavailable")):
                 raise HTTPException(status_code=400, detail=f"无法获取该视频：{probe_err.splitlines()[-1][:200]}")
 
         if yt_vid:
@@ -1450,10 +1971,11 @@ def create_router(
             detail = probe_err.splitlines()[-1][:200] if probe_err else "未能识别该视频链接，请确认链接有效且网络/代理可用。"
             raise HTTPException(status_code=400, detail=f"视频链接解析失败：{detail}")
 
+        all_vtubers = repo.list_vtubers()
         # Auto-match VTuber profile by YouTube channel_id when user did not explicitly select one
         if vtuber is None and meta.get("channel_id"):
             meta_cid = str(meta["channel_id"]).strip()
-            for candidate_vtb in repo.list_vtubers():
+            for candidate_vtb in all_vtubers:
                 if candidate_vtb.channel_id == meta_cid:
                     vtuber = candidate_vtb
                     break
@@ -1477,6 +1999,25 @@ def create_router(
         desc_orig = str(meta.get("description") or "")
         duration_sec = int(round(float(meta.get("duration") or 0)))
 
+        # Resolve participating collab VTubers (explicit selection or auto-detect from title + description)
+        resolved_collab_ids: list[int] | None = None
+        if payload.collab_vtuber_ids is not None:
+            valid_vtb_ids = {v.id for v in all_vtubers}
+            deduped_collab: list[int] = []
+            for raw_cid in payload.collab_vtuber_ids:
+                cid = int(raw_cid)
+                if cid in valid_vtb_ids and cid not in deduped_collab:
+                    deduped_collab.append(cid)
+            resolved_collab_ids = deduped_collab
+        else:
+            detected_collab = detect_collab_vtubers(
+                f"{title_orig}\n{desc_orig}",
+                all_vtubers,
+                host_vtuber_id=vtuber.id if vtuber else None,
+            )
+            if len(detected_collab) >= 2 or (vtuber is None and len(detected_collab) >= 1):
+                resolved_collab_ids = detected_collab
+
         # Deduplication & safe re-queue handling
         existing = repo.get_video_by_external_id(platform, video_id)
         if existing is not None:
@@ -1488,19 +2029,22 @@ def create_router(
                 )
             if payload.force_requeue:
                 _ensure_video_not_active(existing, "重新入队")
-            updated = repo.update_video(
-                existing.id,
-                vtuber_id=vtuber.id if vtuber else existing.vtuber_id,
-                title_orig=title_orig or existing.title_orig,
-                desc_orig=desc_orig or existing.desc_orig,
-                published_at=published_at or existing.published_at,
-                duration_sec=duration_sec or existing.duration_sec,
-                live_status=live_status or existing.live_status,
-                status=VideoStatus.QUEUED_DOWNLOAD,
-                retry_count=0,
-                next_retry_at="",
-                error_msg="",
-            ) or existing
+            update_kwargs: dict[str, Any] = {
+                "vtuber_id": vtuber.id if vtuber else existing.vtuber_id,
+                "title_orig": title_orig or existing.title_orig,
+                "desc_orig": desc_orig or existing.desc_orig,
+                "published_at": published_at or existing.published_at,
+                "duration_sec": duration_sec or existing.duration_sec,
+                "live_status": live_status or existing.live_status,
+                "status": target_status,
+                "cooldown_until": cooldown_until,
+                "retry_count": 0,
+                "next_retry_at": "",
+                "error_msg": wait_msg,
+            }
+            if resolved_collab_ids is not None:
+                update_kwargs["collab_vtuber_ids"] = resolved_collab_ids
+            updated = repo.update_video(existing.id, **update_kwargs) or existing
             events.publish(
                 "monitor.polled",
                 {"source": "manual_url_requeue", "video_id": updated.video_id, "row_id": updated.id},
@@ -1509,6 +2053,8 @@ def create_router(
                 "video": updated.model_dump(),
                 "requeued": True,
                 "matched_vtuber": vtuber.name if vtuber else "",
+                "waiting_live": target_status == VideoStatus.WAITING_COOLDOWN,
+                "collab_vtuber_ids": updated.collab_vtuber_ids,
             }
 
         rec, _ = repo.upsert_discovered_video(
@@ -1521,9 +2067,17 @@ def create_router(
             published_at=published_at,
             duration_sec=duration_sec,
             live_status=live_status,
-            status=VideoStatus.QUEUED_DOWNLOAD,
+            status=target_status,
+            cooldown_until=cooldown_until,
             keep_forever=vtuber.keep_forever if vtuber else False,
         )
+        patch_extra: dict[str, Any] = {}
+        if wait_msg:
+            patch_extra["error_msg"] = wait_msg
+        if resolved_collab_ids is not None:
+            patch_extra["collab_vtuber_ids"] = resolved_collab_ids
+        if patch_extra:
+            rec = repo.update_video(rec.id, **patch_extra) or rec
         events.publish(
             "monitor.polled",
             {"source": "manual_url", "video_id": rec.video_id, "row_id": rec.id},
@@ -1532,6 +2086,8 @@ def create_router(
             "video": rec.model_dump(),
             "requeued": False,
             "matched_vtuber": vtuber.name if vtuber else "",
+            "waiting_live": target_status == VideoStatus.WAITING_COOLDOWN,
+            "collab_vtuber_ids": rec.collab_vtuber_ids,
         }
 
     # ------------------------------------------------------------------
@@ -1674,7 +2230,12 @@ def create_router(
                         status_code=409,
                         detail=f"视频「{rec.title_zh or rec.title_orig or rec.video_id}」正在处理或投稿上传中，请等待完成或先取消任务后再清理缓存。",
                     )
-            report = cleaner.clean_video_ids(payload.video_row_ids, force=payload.force)
+            report = cleaner.clean_video_ids(
+                payload.video_row_ids,
+                force=payload.force,
+                delete_media=payload.delete_media,
+                delete_archives=payload.delete_archives,
+            )
         else:
             report = cleaner.run_policy()
         if report.freed_bytes > 0:
@@ -1693,16 +2254,32 @@ def create_router(
         # Validate all known structured keys before persisting any change (atomic validation).
         staged: list[tuple[str, Any]] = []
         reschedule_poll: int | None = None
+        structured_dict_keys = {
+            "cleanup_policy",
+            "monitor",
+            "download",
+            "render",
+            "ai",
+            "upload",
+            "timeouts",
+            "retry",
+            "auto_update",
+            "notify",
+            "nonoka",
+            "finesub",
+            "subtitle_style",
+            "onboarding",
+        }
         for key, value in payload.values.items():
+            if key in structured_dict_keys and not isinstance(value, dict):
+                raise HTTPException(status_code=400, detail=f"{key} 必须是 JSON 对象")
             if key == "cleanup_policy":
-                if not isinstance(value, dict):
-                    raise HTTPException(status_code=400, detail="cleanup_policy 必须是 JSON 对象")
                 try:
                     validated = CleanupPolicy(**value)
                 except (ValidationError, TypeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail=f"清理策略参数无效：{exc}") from exc
                 staged.append((key, validated.model_dump()))
-            elif key == "monitor" and isinstance(value, dict):
+            elif key == "monitor":
                 try:
                     raw_poll = value.get("poll_interval_minutes")
                     poll_min = 15 if raw_poll in (None, "") else int(raw_poll)
@@ -1722,6 +2299,41 @@ def create_router(
                     )
                 )
                 reschedule_poll = poll_min
+            elif key == "download":
+                dl = dict(value)
+                try:
+                    raw_h = dl.get("max_height", 1080)
+                    max_h = 1080 if raw_h in (None, "") else int(raw_h)
+                    dl["max_height"] = 0 if max_h <= 0 else max(144, min(4320, max_h))
+
+                    raw_fps = dl.get("max_fps", 0)
+                    max_fps = 0 if raw_fps in (None, "") else int(raw_fps)
+                    dl["max_fps"] = 0 if max_fps <= 0 else max(15, min(120, max_fps))
+
+                    codec_pref = str(dl.get("codec_preference") or "auto").strip().lower()
+                    if codec_pref not in {"auto", "compact", "h264", "vp9", "av1"}:
+                        raise ValueError(f"不支持的编码偏好：{codec_pref}")
+                    dl["codec_preference"] = codec_pref
+
+                    audio_q = str(dl.get("audio_quality") or "best").strip().lower()
+                    if audio_q not in {"best", "128k"}:
+                        raise ValueError(f"不支持的音频策略：{audio_q}")
+                    dl["audio_quality"] = audio_q
+
+                    raw_mb = dl.get("max_filesize_mb", 0)
+                    max_mb = 0 if raw_mb in (None, "") else int(raw_mb)
+                    dl["max_filesize_mb"] = max(0, min(102400, max_mb))
+
+                    raw_frag = dl.get("concurrent_fragments", 4)
+                    frag = 4 if raw_frag in (None, "") else int(raw_frag)
+                    dl["concurrent_fragments"] = max(1, min(16, frag))
+
+                    dl["limit_rate"] = normalize_rate_limit(str(dl.get("limit_rate") or ""))
+                    cleaned_extra = sanitize_ytdlp_extra_args(str(dl.get("extra_args") or ""))
+                    dl["extra_args"] = shlex.join(cleaned_extra) if cleaned_extra else ""
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"下载参数无效：{exc}") from exc
+                staged.append(("download", dl))
             else:
                 staged.append((key, value))
 

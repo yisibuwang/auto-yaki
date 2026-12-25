@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS vtubers (
     badge_text TEXT NOT NULL DEFAULT 'AI熟肉',
     bili_tid INTEGER NOT NULL DEFAULT 21,
     bili_tags_json TEXT NOT NULL DEFAULT '["VTuber","AI熟肉"]',
+    bili_season_id INTEGER,
+    bili_section_id INTEGER,
     max_auto_duration_sec INTEGER NOT NULL DEFAULT 2700,
     long_video_policy TEXT NOT NULL DEFAULT 'subtitle_only',
     allow_repost_confirmed INTEGER NOT NULL DEFAULT 0,
@@ -31,6 +33,10 @@ CREATE TABLE IF NOT EXISTS vtubers (
     publish_template_id INTEGER,
     avatar_url TEXT NOT NULL DEFAULT '',
     auto_upload INTEGER NOT NULL DEFAULT 0,
+    aliases TEXT NOT NULL DEFAULT '',
+    last_poll_at TEXT NOT NULL DEFAULT '',
+    last_poll_status TEXT NOT NULL DEFAULT '',
+    last_poll_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, channel_id)
@@ -44,6 +50,8 @@ CREATE TABLE IF NOT EXISTS publish_templates (
     desc_template TEXT NOT NULL DEFAULT '',
     bili_tid INTEGER NOT NULL DEFAULT 21,
     bili_tags_json TEXT NOT NULL DEFAULT '["VTuber","AI熟肉"]',
+    bili_season_id INTEGER,
+    bili_section_id INTEGER,
     publish_mode TEXT NOT NULL DEFAULT 'private',
     delay_hours INTEGER NOT NULL DEFAULT 8,
     is_default INTEGER NOT NULL DEFAULT 0,
@@ -77,8 +85,18 @@ CREATE TABLE IF NOT EXISTS videos (
     vtuber_id INTEGER,
     title_orig TEXT NOT NULL DEFAULT '',
     title_zh TEXT NOT NULL DEFAULT '',
+    title_zh_raw TEXT NOT NULL DEFAULT '',
     desc_orig TEXT NOT NULL DEFAULT '',
     desc_zh TEXT NOT NULL DEFAULT '',
+    summary_zh_raw TEXT NOT NULL DEFAULT '',
+    publish_template_id INTEGER,
+    bili_tid INTEGER,
+    bili_tags_json TEXT NOT NULL DEFAULT '',
+    bili_season_id INTEGER,
+    bili_section_id INTEGER,
+    collab_vtuber_ids_json TEXT NOT NULL DEFAULT '',
+    publish_mode TEXT NOT NULL DEFAULT '',
+    delay_hours INTEGER,
     source_url TEXT NOT NULL,
     published_at TEXT NOT NULL DEFAULT '',
     duration_sec INTEGER NOT NULL DEFAULT 0,
@@ -155,11 +173,27 @@ class Database:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
             if "auto_upload" not in cols:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN auto_upload INTEGER NOT NULL DEFAULT 0")
+            if "bili_season_id" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN bili_season_id INTEGER")
+            if "bili_section_id" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN bili_section_id INTEGER")
+            if "aliases" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN aliases TEXT NOT NULL DEFAULT ''")
+            if "last_poll_at" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN last_poll_at TEXT NOT NULL DEFAULT ''")
+            if "last_poll_status" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN last_poll_status TEXT NOT NULL DEFAULT ''")
+            if "last_poll_error" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN last_poll_error TEXT NOT NULL DEFAULT ''")
             tpl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(publish_templates)").fetchall()}
             if "title_template" not in tpl_cols:
                 conn.execute(
                     "ALTER TABLE publish_templates ADD COLUMN title_template TEXT NOT NULL DEFAULT '{prefix}{vtuber_name}｜{title_zh}'"
                 )
+            if "bili_season_id" not in tpl_cols:
+                conn.execute("ALTER TABLE publish_templates ADD COLUMN bili_season_id INTEGER")
+            if "bili_section_id" not in tpl_cols:
+                conn.execute("ALTER TABLE publish_templates ADD COLUMN bili_section_id INTEGER")
             vid_cols = {row["name"] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
             if "nonoka_task_id" not in vid_cols:
                 conn.execute("ALTER TABLE videos ADD COLUMN nonoka_task_id TEXT NOT NULL DEFAULT ''")
@@ -169,6 +203,26 @@ class Database:
                 conn.execute("ALTER TABLE videos ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
             if "next_retry_at" not in vid_cols:
                 conn.execute("ALTER TABLE videos ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''")
+            if "title_zh_raw" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN title_zh_raw TEXT NOT NULL DEFAULT ''")
+            if "summary_zh_raw" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN summary_zh_raw TEXT NOT NULL DEFAULT ''")
+            if "publish_template_id" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN publish_template_id INTEGER")
+            if "bili_tid" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN bili_tid INTEGER")
+            if "bili_tags_json" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN bili_tags_json TEXT NOT NULL DEFAULT ''")
+            if "publish_mode" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN publish_mode TEXT NOT NULL DEFAULT ''")
+            if "delay_hours" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN delay_hours INTEGER")
+            if "bili_season_id" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN bili_season_id INTEGER")
+            if "bili_section_id" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN bili_section_id INTEGER")
+            if "collab_vtuber_ids_json" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN collab_vtuber_ids_json TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

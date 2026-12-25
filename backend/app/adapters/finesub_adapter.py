@@ -270,7 +270,7 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     if len(tail) > 30:
                         tail = tail[-30:]
                     with self._lock:
-                        state["events"].append({"cursor": cursor, "type": "log", "message": line})
+                        state["events"].append({"cursor": cursor, "type": "log", "payload": {"message": line}})
                 rc = proc.wait()
                 with self._lock:
                     if state.get("cancelled"):

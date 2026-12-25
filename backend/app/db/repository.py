@@ -77,6 +77,7 @@ class Repository:
     # ------------------------------------------------------------------
     @staticmethod
     def _row_to_vtuber(row: Any) -> VtuberRecord:
+        keys = set(row.keys())
         return VtuberRecord(
             id=row["id"],
             name=row["name"],
@@ -89,14 +90,20 @@ class Repository:
             badge_text=row["badge_text"],
             bili_tid=row["bili_tid"],
             bili_tags=json.loads(row["bili_tags_json"] or "[]") or [],
+            bili_season_id=row["bili_season_id"] if "bili_season_id" in keys else None,
+            bili_section_id=row["bili_section_id"] if "bili_section_id" in keys else None,
             max_auto_duration_sec=row["max_auto_duration_sec"],
             long_video_policy=row["long_video_policy"],
             allow_repost_confirmed=bool(row["allow_repost_confirmed"]),
             keep_forever=bool(row["keep_forever"]),
             enabled=bool(row["enabled"]),
             publish_template_id=row["publish_template_id"],
-            avatar_url=row["avatar_url"] if "avatar_url" in row.keys() else "",
-            auto_upload=bool(row["auto_upload"]) if "auto_upload" in row.keys() else False,
+            avatar_url=row["avatar_url"] if "avatar_url" in keys else "",
+            auto_upload=bool(row["auto_upload"]) if "auto_upload" in keys else False,
+            aliases=row["aliases"] if "aliases" in keys else "",
+            last_poll_at=row["last_poll_at"] if "last_poll_at" in keys else "",
+            last_poll_status=row["last_poll_status"] if "last_poll_status" in keys else "",
+            last_poll_error=row["last_poll_error"] if "last_poll_error" in keys else "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -109,9 +116,11 @@ class Repository:
                 INSERT INTO vtubers (
                     name, channel_id, channel_url, platform, primary_color, secondary_color,
                     knowledge_subject, badge_text, bili_tid, bili_tags_json,
+                    bili_season_id, bili_section_id,
                     max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
-                    keep_forever, enabled, publish_template_id, avatar_url, auto_upload, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    keep_forever, enabled, publish_template_id, avatar_url, auto_upload,
+                    aliases, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -124,6 +133,8 @@ class Repository:
                     data.badge_text,
                     data.bili_tid,
                     json.dumps(data.bili_tags, ensure_ascii=False),
+                    data.bili_season_id,
+                    data.bili_section_id,
                     data.max_auto_duration_sec,
                     data.long_video_policy,
                     int(data.allow_repost_confirmed),
@@ -132,6 +143,7 @@ class Repository:
                     data.publish_template_id,
                     data.avatar_url,
                     int(data.auto_upload),
+                    data.aliases,
                     now,
                     now,
                 ),
@@ -161,7 +173,7 @@ class Repository:
         assignments: list[str] = []
         values: list[Any] = []
         for key, value in fields.items():
-            if value is None and key != "publish_template_id":
+            if value is None and key not in {"publish_template_id", "bili_season_id", "bili_section_id"}:
                 continue
             if key == "bili_tags":
                 assignments.append("bili_tags_json = ?")
@@ -180,6 +192,19 @@ class Repository:
             row = conn.execute("SELECT * FROM vtubers WHERE id = ?", (vtuber_id,)).fetchone()
         return self._row_to_vtuber(row) if row else None
 
+    def update_vtuber_poll_health(self, vtuber_id: int, *, status: str, error: str = "") -> None:
+        """Record per-channel YouTube polling health without bumping user-facing updated_at."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE vtubers
+                SET last_poll_at = ?, last_poll_status = ?, last_poll_error = ?
+                WHERE id = ?
+                """,
+                (now, status.strip()[:32], (error or "").strip()[:400], vtuber_id),
+            )
+
     def delete_vtuber(self, vtuber_id: int) -> bool:
         with self.db.transaction() as conn:
             cur = conn.execute("DELETE FROM vtubers WHERE id = ?", (vtuber_id,))
@@ -190,6 +215,32 @@ class Repository:
     # ------------------------------------------------------------------
     @staticmethod
     def _row_to_video(row: Any) -> VideoRecord:
+        keys = set(row.keys())
+        raw_tags_json = str(row["bili_tags_json"] or "") if "bili_tags_json" in keys else ""
+        parsed_tags: list[str] | None = None
+        if raw_tags_json.strip():
+            try:
+                loaded = json.loads(raw_tags_json)
+                if isinstance(loaded, list):
+                    parsed_tags = [str(x) for x in loaded]
+            except json.JSONDecodeError:
+                parsed_tags = None
+        raw_collab_json = str(row["collab_vtuber_ids_json"] or "") if "collab_vtuber_ids_json" in keys else ""
+        parsed_collab: list[int] | None = None
+        if raw_collab_json.strip():
+            try:
+                loaded_collab = json.loads(raw_collab_json)
+                if isinstance(loaded_collab, list):
+                    parsed_collab = [int(x) for x in loaded_collab if str(x).isdigit() or isinstance(x, int)]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_collab = None
+        raw_pub_mode = str(row["publish_mode"] or "").strip() if "publish_mode" in keys else ""
+        parsed_pub_mode: PublishMode | None = None
+        if raw_pub_mode:
+            try:
+                parsed_pub_mode = PublishMode(raw_pub_mode)
+            except ValueError:
+                parsed_pub_mode = None
         return VideoRecord(
             id=row["id"],
             platform=row["platform"],
@@ -197,8 +248,18 @@ class Repository:
             vtuber_id=row["vtuber_id"],
             title_orig=row["title_orig"],
             title_zh=row["title_zh"],
+            title_zh_raw=row["title_zh_raw"] if "title_zh_raw" in keys else "",
             desc_orig=row["desc_orig"],
             desc_zh=row["desc_zh"],
+            summary_zh_raw=row["summary_zh_raw"] if "summary_zh_raw" in keys else "",
+            publish_template_id=row["publish_template_id"] if "publish_template_id" in keys else None,
+            bili_tid=row["bili_tid"] if "bili_tid" in keys else None,
+            bili_tags=parsed_tags,
+            bili_season_id=row["bili_season_id"] if "bili_season_id" in keys else None,
+            bili_section_id=row["bili_section_id"] if "bili_section_id" in keys else None,
+            collab_vtuber_ids=parsed_collab,
+            publish_mode=parsed_pub_mode,
+            delay_hours=row["delay_hours"] if "delay_hours" in keys else None,
             source_url=row["source_url"],
             published_at=row["published_at"],
             duration_sec=row["duration_sec"],
@@ -206,13 +267,13 @@ class Repository:
             status=VideoStatus(row["status"]),
             work_dir=row["work_dir"],
             nonoka_video_id=row["nonoka_video_id"],
-            nonoka_task_id=row["nonoka_task_id"] if "nonoka_task_id" in row.keys() else "",
-            nonoka_task_sig=row["nonoka_task_sig"] if "nonoka_task_sig" in row.keys() else "",
+            nonoka_task_id=row["nonoka_task_id"] if "nonoka_task_id" in keys else "",
+            nonoka_task_sig=row["nonoka_task_sig"] if "nonoka_task_sig" in keys else "",
             bvid=row["bvid"],
             keep_forever=bool(row["keep_forever"]),
             cooldown_until=row["cooldown_until"],
-            retry_count=int(row["retry_count"]) if "retry_count" in row.keys() else 0,
-            next_retry_at=row["next_retry_at"] if "next_retry_at" in row.keys() else "",
+            retry_count=int(row["retry_count"]) if "retry_count" in keys else 0,
+            next_retry_at=row["next_retry_at"] if "next_retry_at" in keys else "",
             error_msg=row["error_msg"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -286,7 +347,7 @@ class Repository:
             row = conn.execute("SELECT * FROM videos WHERE id = ?", (cur.lastrowid,)).fetchone()
         return self._row_to_video(row), True
 
-    def list_videos(self, status: VideoStatus | None = None, limit: int = 100) -> list[VideoRecord]:
+    def list_videos(self, status: VideoStatus | None = None, limit: int = 500) -> list[VideoRecord]:
         sql = "SELECT * FROM videos"
         params: list[Any] = []
         if status is not None:
@@ -340,8 +401,18 @@ class Repository:
             "vtuber_id",
             "title_orig",
             "title_zh",
+            "title_zh_raw",
             "desc_orig",
             "desc_zh",
+            "summary_zh_raw",
+            "publish_template_id",
+            "bili_tid",
+            "bili_tags",
+            "bili_season_id",
+            "bili_section_id",
+            "collab_vtuber_ids",
+            "publish_mode",
+            "delay_hours",
             "published_at",
             "duration_sec",
             "live_status",
@@ -366,6 +437,31 @@ class Repository:
                 value = value.value
             elif key == "keep_forever":
                 value = int(bool(value))
+            elif key == "bili_tags":
+                assignments.append("bili_tags_json = ?")
+                values.append("" if value is None else json.dumps(list(value), ensure_ascii=False))
+                continue
+            elif key == "collab_vtuber_ids":
+                assignments.append("collab_vtuber_ids_json = ?")
+                if value is None:
+                    values.append("")
+                else:
+                    dedup: list[int] = []
+                    for item in value:
+                        iv = int(item)
+                        if iv > 0 and iv not in dedup:
+                            dedup.append(iv)
+                    values.append(json.dumps(dedup))
+                continue
+            elif key == "publish_mode":
+                assignments.append("publish_mode = ?")
+                if value is None or value == "":
+                    values.append("")
+                elif isinstance(value, PublishMode):
+                    values.append(value.value)
+                else:
+                    values.append(str(value))
+                continue
             assignments.append(f"{key} = ?")
             values.append(value)
         assignments.append("updated_at = ?")
@@ -529,11 +625,12 @@ class Repository:
             return cur.rowcount > 0
 
     def load_voiceprint_rows(self) -> list[dict[str, Any]]:
-        """Load voiceprint BLOBs joined with VTuber names & primary colors."""
+        """Load voiceprint BLOBs joined with VTuber names, aliases & primary colors."""
         with self.db.read() as conn:
             rows = conn.execute(
                 """
-                SELECT vp.vtuber_id, v.name AS vtuber_name, v.primary_color, vp.embedding_blob
+                SELECT vp.vtuber_id, v.name AS vtuber_name, v.aliases AS vtuber_aliases,
+                       v.primary_color, vp.embedding_blob
                 FROM voiceprints vp
                 JOIN vtubers v ON v.id = vp.vtuber_id
                 ORDER BY vp.id ASC
@@ -555,6 +652,8 @@ class Repository:
             desc_template=row["desc_template"],
             bili_tid=row["bili_tid"],
             bili_tags=json.loads(row["bili_tags_json"] or "[]") or [],
+            bili_season_id=row["bili_season_id"] if "bili_season_id" in keys else None,
+            bili_section_id=row["bili_section_id"] if "bili_section_id" in keys else None,
             publish_mode=PublishMode(row["publish_mode"]),
             delay_hours=row["delay_hours"],
             is_default=bool(row["is_default"]),
@@ -571,8 +670,9 @@ class Repository:
                 """
                 INSERT INTO publish_templates (
                     name, title_prefix, title_template, desc_template, bili_tid, bili_tags_json,
+                    bili_season_id, bili_section_id,
                     publish_mode, delay_hours, is_default, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -581,6 +681,8 @@ class Repository:
                     data.desc_template,
                     data.bili_tid,
                     json.dumps(data.bili_tags, ensure_ascii=False),
+                    data.bili_season_id,
+                    data.bili_section_id,
                     data.publish_mode.value,
                     data.delay_hours,
                     int(data.is_default),
@@ -607,7 +709,25 @@ class Repository:
         return self._row_to_template(row) if row else None
 
     def update_publish_template(self, template_id: int, patch: PublishTemplateUpdate) -> PublishTemplateRecord | None:
-        fields = patch.model_dump(exclude_none=True)
+        allowed_keys = {
+            "name",
+            "title_prefix",
+            "title_template",
+            "desc_template",
+            "bili_tid",
+            "bili_tags",
+            "bili_season_id",
+            "bili_section_id",
+            "publish_mode",
+            "delay_hours",
+            "is_default",
+        }
+        raw_fields = patch.model_dump(exclude_unset=True)
+        fields = {
+            k: v
+            for k, v in raw_fields.items()
+            if k in allowed_keys and (v is not None or k in {"bili_season_id", "bili_section_id"})
+        }
         if not fields:
             return self.get_publish_template(template_id)
         assignments: list[str] = []
@@ -641,6 +761,7 @@ class Repository:
     def delete_publish_template(self, template_id: int) -> bool:
         with self.db.transaction() as conn:
             conn.execute("UPDATE vtubers SET publish_template_id = NULL WHERE publish_template_id = ?", (template_id,))
+            conn.execute("UPDATE videos SET publish_template_id = NULL WHERE publish_template_id = ?", (template_id,))
             cur = conn.execute("DELETE FROM publish_templates WHERE id = ?", (template_id,))
             return cur.rowcount > 0
 

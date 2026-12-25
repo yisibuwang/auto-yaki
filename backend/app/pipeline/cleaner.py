@@ -32,6 +32,7 @@ class VideoStorageEntry(BaseModel):
     vtuber_keep_forever: bool
     reclaimable_bytes: int
     archive_bytes: int
+    has_local_dir: bool = True
     updated_at: str
 
 
@@ -126,11 +127,13 @@ class DiskCleaner:
         for v in videos:
             wdir = Path(v.work_dir) if v.work_dir else (self.videos_dir / f"{v.platform}_{v.video_id}")
             raw_b, rend_b, arch_b = inspect_work_dir(wdir)
+            reclaimable = raw_b + rend_b
+            if reclaimable == 0 and arch_b == 0:
+                continue
             total_raw += raw_b
             total_rendered += rend_b
             total_archive += arch_b
             vtb_pin = bool(vtb_pins.get(v.vtuber_id or -1, False))
-            reclaimable = raw_b + rend_b
             if v.status == VideoStatus.UPLOADED and not v.keep_forever and not vtb_pin:
                 total_reclaimable += reclaimable
             entries.append(
@@ -143,6 +146,7 @@ class DiskCleaner:
                     vtuber_keep_forever=vtb_pin,
                     reclaimable_bytes=reclaimable,
                     archive_bytes=arch_b,
+                    has_local_dir=wdir.is_dir(),
                     updated_at=v.updated_at,
                 )
             )
@@ -157,8 +161,42 @@ class DiskCleaner:
             items=entries,
         )
 
-    def clean_video(self, video: VideoRecord, *, force: bool = False) -> int:
-        """Delete large media files for one video while preserving subtitle/metadata archives."""
+    def _prune_empty_dirs(self, work_dir: Path) -> None:
+        """Remove empty subdirectories inside `work_dir` and remove `work_dir` itself if empty."""
+        try:
+            resolved_root = self.videos_dir.resolve()
+            resolved_work = work_dir.resolve()
+        except OSError:
+            return
+        if resolved_work == resolved_root or resolved_root not in resolved_work.parents:
+            return
+        if not resolved_work.is_dir():
+            return
+        try:
+            subdirs = sorted((p for p in resolved_work.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True)
+            for sub in subdirs:
+                try:
+                    sub.rmdir()
+                except OSError:
+                    pass
+            try:
+                resolved_work.rmdir()
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def clean_video(
+        self,
+        video: VideoRecord,
+        *,
+        force: bool = False,
+        delete_media: bool = True,
+        delete_archives: bool = False,
+    ) -> int:
+        """Delete large media files and/or subtitle/metadata archive files for one video."""
+        if not delete_media and not delete_archives:
+            return 0
         if video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES:
             return 0
         vtb_pins = self._vtuber_pin_map()
@@ -168,19 +206,37 @@ class DiskCleaner:
         if not wdir.is_dir():
             return 0
         freed = 0
+        has_remaining_media = False
         for item in list(wdir.rglob("*")):
-            if _is_large_reclaimable(item):
+            if not item.is_file():
+                continue
+            is_large = _is_large_reclaimable(item)
+            should_delete = (delete_media and is_large) or (delete_archives and not is_large)
+            if should_delete:
                 try:
                     size = item.stat().st_size
                     item.unlink()
                     freed += size
                 except OSError:
+                    if is_large:
+                        has_remaining_media = True
                     continue
-        if freed > 0 and video.status == VideoStatus.UPLOADED:
+            elif is_large:
+                has_remaining_media = True
+        if freed > 0:
+            self._prune_empty_dirs(wdir)
+        if freed > 0 and video.status == VideoStatus.UPLOADED and not has_remaining_media:
             self.repo.update_video(video.id, status=VideoStatus.CLEANED)
         return freed
 
-    def clean_video_ids(self, video_row_ids: list[int], *, force: bool = True) -> CleanupReport:
+    def clean_video_ids(
+        self,
+        video_row_ids: list[int],
+        *,
+        force: bool = True,
+        delete_media: bool = True,
+        delete_archives: bool = False,
+    ) -> CleanupReport:
         """Manual cleanup invoked from the Storage UI."""
         cleaned: list[int] = []
         freed = 0
@@ -188,7 +244,12 @@ class DiskCleaner:
             video = self.repo.get_video(row_id)
             if video is None:
                 continue
-            bytes_freed = self.clean_video(video, force=force)
+            bytes_freed = self.clean_video(
+                video,
+                force=force,
+                delete_media=delete_media,
+                delete_archives=delete_archives,
+            )
             if bytes_freed > 0:
                 cleaned.append(row_id)
                 freed += bytes_freed
@@ -233,7 +294,7 @@ class DiskCleaner:
             for v in uploaded:
                 ts = _parse_iso_utc(v.updated_at)
                 if ts is not None and ts <= cutoff:
-                    freed = self.clean_video(v, force=False)
+                    freed = self.clean_video(v, force=False, delete_archives=policy.delete_archives)
                     if freed > 0:
                         cleaned_ids.append(v.id)
                         freed_total += freed
@@ -250,7 +311,7 @@ class DiskCleaner:
                 for v in uploaded:
                     if current_bytes <= target_bytes:
                         break
-                    freed = self.clean_video(v, force=False)
+                    freed = self.clean_video(v, force=False, delete_archives=policy.delete_archives)
                     if freed > 0:
                         cleaned_ids.append(v.id)
                         freed_total += freed

@@ -101,7 +101,7 @@ def create_app(
             worker.stop()
             nonoka_sessions.shutdown()
 
-    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.2.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

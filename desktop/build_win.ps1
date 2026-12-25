@@ -1,7 +1,7 @@
 # Build standalone Windows package for Auto-Yaki (strictly decoupled from Nonoka Sub X & FineSub)
 param(
     [switch]$Release,
-    [string]$Version = "V1.1"
+    [string]$Version = "V1.2"
 )
 $ErrorActionPreference = "Stop"
 

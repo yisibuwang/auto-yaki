@@ -1,9 +1,11 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import type { AppUpdateState, SystemStatus, UpdateCheckResult, Vtuber } from "../api/types";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
+import { MdLinearProgress } from "../components/MdLinearProgress";
+import { MdSwitch } from "../components/MdSwitch";
 
 interface Props {
   system: SystemStatus | null;
@@ -101,7 +103,7 @@ export const AboutPage: React.FC<Props> = ({
   onToast,
 }) => {
   const developerMode = Boolean(system?.developer_mode);
-  const appVersion = system?.app_version || "V1.1";
+  const appVersion = system?.app_version || "V1.2";
   const autoUpdateEnabled = system?.auto_update?.enabled ?? true;
   const autoApplyWhenIdle = system?.auto_update?.auto_apply_when_idle ?? true;
   const uState = updateState?.state || "idle";
@@ -111,6 +113,28 @@ export const AboutPage: React.FC<Props> = ({
   const [exportingDiag, setExportingDiag] = useState(false);
   const [savingUpdatePref, setSavingUpdatePref] = useState(false);
   const lastTapRef = useRef<number>(0);
+  const unlockDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!unlockDialogOpen) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      const btn = unlockDialogRef.current?.querySelector<HTMLButtonElement>("button.filled");
+      (btn ?? unlockDialogRef.current)?.focus();
+    }, 20);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setUnlockDialogOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKey);
+      if (prev && prev.isConnected) prev.focus();
+    };
+  }, [unlockDialogOpen]);
 
   const handleToggleAutoUpdate = async (patch: { enabled?: boolean; auto_apply_when_idle?: boolean }) => {
     setSavingUpdatePref(true);
@@ -296,19 +320,19 @@ export const AboutPage: React.FC<Props> = ({
           gap: 12,
         }}
       >
-        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 12 }}>
-          <div>
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 14 }}>
+          <div style={{ flex: 1, minWidth: 240 }}>
             <div style={{ fontWeight: 600, fontSize: 15 }}>发现新版本自动下载并替换更新</div>
             <div className="md-card-subtitle">
               启动或手动检查到 GitHub 新版本时自动拉取压缩包并校验，当前无烤肉/投稿任务时倒计时安全替换重启（完整保留 data 目录与配置）。
             </div>
           </div>
-          <button
-            type="button"
+          <MdSwitch
+            checked={autoUpdateEnabled}
             disabled={savingUpdatePref}
-            className={`md-switch ${autoUpdateEnabled ? "checked" : ""}`}
-            onClick={() => handleToggleAutoUpdate({ enabled: !autoUpdateEnabled })}
+            label="发现新版本自动下载并替换更新"
             title="开启/关闭自动下载替换更新"
+            onChange={() => handleToggleAutoUpdate({ enabled: !autoUpdateEnabled })}
           />
         </div>
 
@@ -405,12 +429,10 @@ export const AboutPage: React.FC<Props> = ({
             </div>
 
             {["downloading", "extracting"].includes(uState) && (
-              <div className="md-progress-track">
-                <div
-                  className="md-progress-bar"
-                  style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
-                />
-              </div>
+              <MdLinearProgress
+                value={Math.max(4, Math.min(100, updateState?.progress_pct || 0))}
+                label="更新包下载进度"
+              />
             )}
 
             {updateInfo?.has_update && updateInfo.release_notes && (
@@ -486,13 +508,21 @@ export const AboutPage: React.FC<Props> = ({
       {unlockDialogOpen &&
         createPortal(
           <div className="md-dialog-scrim" onClick={() => setUnlockDialogOpen(false)}>
-            <div className="md-dialog" onClick={(e) => e.stopPropagation()}>
+            <div
+              ref={unlockDialogRef}
+              tabIndex={-1}
+              className="md-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="md-dev-unlock-title"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="md-row" style={{ gap: 12 }}>
                 <span
                   style={{
                     width: 44,
                     height: 44,
-                    borderRadius: 14,
+                    borderRadius: "var(--md-sys-shape-md)",
                     background: "var(--md-sys-color-primary-container)",
                     color: "var(--md-sys-color-on-primary-container)",
                     display: "inline-flex",
@@ -504,7 +534,9 @@ export const AboutPage: React.FC<Props> = ({
                   <Icon name="code" size={24} />
                 </span>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: 19 }}>你已进入开发者模式</h3>
+                  <h3 id="md-dev-unlock-title" className="md-title-large" style={{ fontSize: 19 }}>
+                    你已进入开发者模式
+                  </h3>
                   <div className="md-card-subtitle">Auto-Yaki {appVersion} · Developer Mode</div>
                 </div>
               </div>

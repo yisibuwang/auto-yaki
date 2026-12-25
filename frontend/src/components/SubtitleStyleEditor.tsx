@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { SubtitleLaneStyle, SubtitlePreset, SubtitleStyleConfig } from "../api/types";
 import { useDialog } from "./ConfirmDialog";
 import { Icon } from "./Icon";
+import { MdSlider } from "./MdSlider";
+import { MdSwitch } from "./MdSwitch";
 
 export const DEFAULT_ZH_LANE: SubtitleLaneStyle = {
   visible: true,
@@ -176,21 +178,22 @@ function buildPreviewStyle(lane: SubtitleLaneStyle, oshiHex: string, scale: numb
     posStyle.top = `${marginVPct}%`;
   } else {
     posStyle.top = "50%";
-    posStyle.transform = `translateY(calc(-50% + ${(lane.margin_v * scale * 0.3).toFixed(1)}px))`;
+    posStyle.transform = "translateY(-50%)";
   }
 
   return {
     ...posStyle,
     fontFamily: `"${lane.font}", "Noto Sans SC", "Microsoft YaHei", sans-serif`,
     fontSize: `${Math.max(10, lane.fontsize * scale)}px`,
-    letterSpacing: `${(lane.spacing * scale).toFixed(2)}px`,
+    letterSpacing: `${((Number.isFinite(lane.spacing) ? lane.spacing : 0) * scale).toFixed(2)}px`,
     fontWeight: lane.bold ? 700 : 400,
     fontStyle: lane.italic ? "italic" : "normal",
     textDecoration: decorations.length > 0 ? decorations.join(" ") : "none",
     color: textColor,
     textShadow: shadows.join(", "),
     lineHeight: 1.25,
-    whiteSpace: "nowrap",
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-word",
   };
 }
 
@@ -204,6 +207,25 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
   );
   const [savingPreset, setSavingPreset] = useState(false);
   const [previewOshi, setPreviewOshi] = useState(PREVIEW_OSHI_COLORS[0].hex);
+  const previewBoxRef = useRef<HTMLDivElement | null>(null);
+  const [previewWidth, setPreviewWidth] = useState(556);
+  const [spacingDraft, setSpacingDraft] = useState<string>(String(value.zh.spacing ?? 0));
+
+  useEffect(() => {
+    const el = previewBoxRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 40) setPreviewWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
 
   const loadPresets = async (preferredId?: number | null): Promise<SubtitlePreset[]> => {
     try {
@@ -239,6 +261,10 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
 
   const lane = value[activeLane];
   const { h, v } = splitAlignment(lane.alignment);
+
+  useEffect(() => {
+    setSpacingDraft(String(Number.isFinite(lane.spacing) ? lane.spacing : 0));
+  }, [activeLane, lane.spacing]);
 
   const updateLane = (patch: Partial<SubtitleLaneStyle>) => {
     onChange({
@@ -374,8 +400,9 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
     onToast("已互换译文与原文的上下位置");
   };
 
-  // Preview canvas assumes ~520px width -> scale relative to 1920x1080 PlayRes
-  const previewScale = 0.29;
+  // Scale relative to 1920x1080 PlayRes based on live measured preview box width
+  const previewScale = Math.max(0.14, previewWidth / 1920);
+  const safeHex = (raw: string, fallback: string) => (/^#[0-9A-Fa-f]{6}$/.test(raw) ? raw : fallback);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -426,17 +453,19 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
           )}
         </div>
 
-        <div className="md-segmented">
+        <div className="md-btn-group" role="group" aria-label="编辑字幕轨道">
           <button
             type="button"
-            className={`md-segmented-item ${activeLane === "ja" ? "active" : ""}`}
+            aria-pressed={activeLane === "ja"}
+            className={`md-btn-group-item ${activeLane === "ja" ? "active" : ""}`}
             onClick={() => setActiveLane("ja")}
           >
             原文 {!value.ja.visible && "（已隐藏）"}
           </button>
           <button
             type="button"
-            className={`md-segmented-item ${activeLane === "zh" ? "active" : ""}`}
+            aria-pressed={activeLane === "zh"}
+            className={`md-btn-group-item ${activeLane === "zh" ? "active" : ""}`}
             onClick={() => setActiveLane("zh")}
           >
             译文 {!value.zh.visible && "（已隐藏）"}
@@ -449,6 +478,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
         {/* Left: Live 16:9 Stage Preview */}
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div
+            ref={previewBoxRef}
             style={{
               position: "relative",
               width: "100%",
@@ -559,10 +589,10 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                   <div style={{ fontWeight: 600, fontSize: 13 }}>显示译文（中文）</div>
                   <div className="md-card-subtitle">控制译文轨道压制开关</div>
                 </div>
-                <button
-                  type="button"
-                  className={`md-switch ${value.zh.visible ? "checked" : ""}`}
-                  onClick={() => onChange({ ...value, zh: { ...value.zh, visible: !value.zh.visible } })}
+                <MdSwitch
+                  checked={value.zh.visible}
+                  label="显示译文（中文）"
+                  onChange={() => onChange({ ...value, zh: { ...value.zh, visible: !value.zh.visible } })}
                 />
               </div>
 
@@ -570,7 +600,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 className="md-row-between"
                 style={{
                   padding: "10px 12px",
-                  borderRadius: 12,
+                  borderRadius: "var(--md-sys-shape-md)",
                   background: "var(--md-sys-color-surface-container-lowest)",
                   border: "1px solid var(--md-sys-color-outline-variant)",
                 }}
@@ -579,10 +609,10 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                   <div style={{ fontWeight: 600, fontSize: 13 }}>显示原文（外文）</div>
                   <div className="md-card-subtitle">关闭则仅压制单语译文</div>
                 </div>
-                <button
-                  type="button"
-                  className={`md-switch ${value.ja.visible ? "checked" : ""}`}
-                  onClick={() => onChange({ ...value, ja: { ...value.ja, visible: !value.ja.visible } })}
+                <MdSwitch
+                  checked={value.ja.visible}
+                  label="显示原文（外文）"
+                  onChange={() => onChange({ ...value, ja: { ...value.ja, visible: !value.ja.visible } })}
                 />
               </div>
             </div>
@@ -633,14 +663,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 字号
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={20}
                 max={120}
                 step={1}
+                label="字幕字号"
                 style={{ flex: 1 }}
                 value={lane.fontsize}
-                onChange={(e) => updateLane({ fontsize: Number(e.target.value) })}
+                onChange={(val) => updateLane({ fontsize: val })}
               />
               <input
                 type="number"
@@ -658,14 +688,17 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 字间距
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={-4}
                 max={20}
                 step={0.5}
+                label="字幕字间距"
                 style={{ flex: 1 }}
-                value={lane.spacing}
-                onChange={(e) => updateLane({ spacing: Number(e.target.value) })}
+                value={Number.isFinite(lane.spacing) ? lane.spacing : 0}
+                onChange={(val) => {
+                  setSpacingDraft(String(val));
+                  updateLane({ spacing: val });
+                }}
               />
               <input
                 type="number"
@@ -674,19 +707,19 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 step={0.5}
                 className="md-input tabular-nums"
                 style={{ width: 72, padding: "6px 10px" }}
-                value={Number.isNaN(lane.spacing) ? "" : lane.spacing}
+                value={spacingDraft}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  if (raw === "" || raw === "-") {
-                    updateLane({ spacing: NaN });
-                    return;
-                  }
+                  setSpacingDraft(raw);
+                  if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
                   const n = Number(raw);
                   if (Number.isFinite(n)) updateLane({ spacing: n });
                 }}
                 onBlur={() => {
-                  const n = Number.isFinite(lane.spacing) ? lane.spacing : 0;
-                  updateLane({ spacing: Math.max(-10, Math.min(40, n)) });
+                  const n = Number(spacingDraft);
+                  const clamped = Number.isFinite(n) ? Math.max(-10, Math.min(40, n)) : 0;
+                  setSpacingDraft(String(clamped));
+                  updateLane({ spacing: clamped });
                 }}
               />
             </div>
@@ -741,7 +774,7 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 对齐方式
               </span>
-              <div className="md-segmented">
+              <div className="md-btn-group sm" role="group" aria-label="水平对齐">
                 {(
                   [
                     { id: "left", label: "左" },
@@ -752,15 +785,15 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                   <button
                     key={item.id}
                     type="button"
-                    className={`md-segmented-item ${h === item.id ? "active" : ""}`}
-                    style={{ padding: "0 12px", height: 32 }}
+                    aria-pressed={h === item.id}
+                    className={`md-btn-group-item ${h === item.id ? "active" : ""}`}
                     onClick={() => updateLane({ alignment: combineAlignment(item.id, v) })}
                   >
                     {item.label}
                   </button>
                 ))}
               </div>
-              <div className="md-segmented">
+              <div className="md-btn-group sm" role="group" aria-label="垂直对齐">
                 {(
                   [
                     { id: "top", label: "顶" },
@@ -771,8 +804,8 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                   <button
                     key={item.id}
                     type="button"
-                    className={`md-segmented-item ${v === item.id ? "active" : ""}`}
-                    style={{ padding: "0 12px", height: 32 }}
+                    aria-pressed={v === item.id}
+                    className={`md-btn-group-item ${v === item.id ? "active" : ""}`}
                     onClick={() => updateLane({ alignment: combineAlignment(h, item.id) })}
                   >
                     {item.label}
@@ -786,14 +819,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 垂直边距
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={0}
                 max={420}
                 step={2}
+                label="垂直边距"
                 style={{ flex: 1 }}
                 value={lane.margin_v}
-                onChange={(e) => updateLane({ margin_v: Number(e.target.value) })}
+                onChange={(val) => updateLane({ margin_v: val })}
               />
               <input
                 type="number"
@@ -810,14 +843,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 左右边距
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={0}
                 max={300}
                 step={2}
+                label="左右边距"
                 style={{ flex: 1 }}
                 value={lane.margin_lr}
-                onChange={(e) => updateLane({ margin_lr: Number(e.target.value) })}
+                onChange={(val) => updateLane({ margin_lr: val })}
               />
               <input
                 type="number"
@@ -842,19 +875,19 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
             <div className="md-row-between" style={{ flexWrap: "wrap", gap: 8 }}>
               <span className="md-field-label">文字颜色</span>
               <div className="md-row" style={{ gap: 8 }}>
-                <div className="md-segmented">
+                <div className="md-btn-group sm" role="group" aria-label="文字颜色模式">
                   <button
                     type="button"
-                    className={`md-segmented-item ${lane.text_color_mode === "fixed" ? "active" : ""}`}
-                    style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+                    aria-pressed={lane.text_color_mode === "fixed"}
+                    className={`md-btn-group-item ${lane.text_color_mode === "fixed" ? "active" : ""}`}
                     onClick={() => updateLane({ text_color_mode: "fixed" })}
                   >
                     固定色
                   </button>
                   <button
                     type="button"
-                    className={`md-segmented-item ${lane.text_color_mode === "oshi" ? "active" : ""}`}
-                    style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+                    aria-pressed={lane.text_color_mode === "oshi"}
+                    className={`md-btn-group-item ${lane.text_color_mode === "oshi" ? "active" : ""}`}
                     onClick={() => updateLane({ text_color_mode: "oshi" })}
                   >
                     跟随应援色
@@ -863,8 +896,9 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 {lane.text_color_mode === "fixed" && (
                   <input
                     type="color"
-                    value={lane.text_color}
-                    onChange={(e) => updateLane({ text_color: e.target.value })}
+                    aria-label="文字固定色"
+                    value={safeHex(lane.text_color, "#FFFFFF")}
+                    onChange={(e) => updateLane({ text_color: e.target.value.toUpperCase() })}
                     style={{ width: 34, height: 30, border: "none", background: "transparent", cursor: "pointer" }}
                   />
                 )}
@@ -874,19 +908,19 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
             <div className="md-row-between" style={{ flexWrap: "wrap", gap: 8 }}>
               <span className="md-field-label">描边颜色</span>
               <div className="md-row" style={{ gap: 8 }}>
-                <div className="md-segmented">
+                <div className="md-btn-group sm" role="group" aria-label="描边颜色模式">
                   <button
                     type="button"
-                    className={`md-segmented-item ${lane.outline_color_mode === "oshi" ? "active" : ""}`}
-                    style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+                    aria-pressed={lane.outline_color_mode === "oshi"}
+                    className={`md-btn-group-item ${lane.outline_color_mode === "oshi" ? "active" : ""}`}
                     onClick={() => updateLane({ outline_color_mode: "oshi" })}
                   >
                     跟随应援色
                   </button>
                   <button
                     type="button"
-                    className={`md-segmented-item ${lane.outline_color_mode === "fixed" ? "active" : ""}`}
-                    style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+                    aria-pressed={lane.outline_color_mode === "fixed"}
+                    className={`md-btn-group-item ${lane.outline_color_mode === "fixed" ? "active" : ""}`}
                     onClick={() => updateLane({ outline_color_mode: "fixed" })}
                   >
                     固定色
@@ -895,8 +929,9 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
                 {lane.outline_color_mode === "fixed" && (
                   <input
                     type="color"
-                    value={lane.outline_color}
-                    onChange={(e) => updateLane({ outline_color: e.target.value })}
+                    aria-label="描边固定色"
+                    value={safeHex(lane.outline_color, "#181818")}
+                    onChange={(e) => updateLane({ outline_color: e.target.value.toUpperCase() })}
                     style={{ width: 34, height: 30, border: "none", background: "transparent", cursor: "pointer" }}
                   />
                 )}
@@ -907,14 +942,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 描边粗细
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={0}
                 max={10}
                 step={0.5}
+                label="描边粗细"
                 style={{ flex: 1 }}
                 value={lane.outline}
-                onChange={(e) => updateLane({ outline: Number(e.target.value) })}
+                onChange={(val) => updateLane({ outline: val })}
               />
               <input
                 type="number"
@@ -932,14 +967,14 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               <span className="md-field-label" style={{ width: 58 }}>
                 阴影深度
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={0}
                 max={8}
                 step={0.2}
+                label="阴影深度"
                 style={{ flex: 1 }}
                 value={lane.shadow}
-                onChange={(e) => updateLane({ shadow: Number(e.target.value) })}
+                onChange={(val) => updateLane({ shadow: val })}
               />
               <input
                 type="number"
@@ -959,22 +994,22 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
               </span>
               <input
                 type="color"
-                value={lane.back_color}
-                onChange={(e) => updateLane({ back_color: e.target.value })}
+                aria-label="阴影颜色"
+                value={safeHex(lane.back_color, "#000000")}
+                onChange={(e) => updateLane({ back_color: e.target.value.toUpperCase() })}
                 style={{ width: 34, height: 30, border: "none", background: "transparent", cursor: "pointer" }}
               />
               <span className="md-field-label" style={{ marginLeft: 4 }}>
                 不透明度
               </span>
-              <input
-                type="range"
+              <MdSlider
                 min={0}
                 max={100}
                 step={5}
+                label="阴影不透明度"
                 style={{ flex: 1 }}
                 value={Math.round(((255 - lane.shadow_alpha) / 255) * 100)}
-                onChange={(e) => {
-                  const pct = Number(e.target.value);
+                onChange={(pct) => {
                   updateLane({ shadow_alpha: Math.round(((100 - pct) / 100) * 255) });
                 }}
               />

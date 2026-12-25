@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { CookieStatusItem, EngineBackend, SystemStatus, ToolCatalogItem } from "../api/types";
 import { Icon } from "../components/Icon";
+import { MdLinearProgress } from "../components/MdLinearProgress";
 import { NonokaStatusPill } from "../components/StatusPill";
 
 interface Props {
@@ -31,6 +32,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
   const [ytCookieStatus, setYtCookieStatus] = useState<CookieStatusItem | null>(null);
   const [ytCookieDraft, setYtCookieDraft] = useState("");
   const [savingCookie, setSavingCookie] = useState(false);
+  const ytCookieFileRef = useRef<HTMLInputElement | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -204,10 +206,11 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           </div>
           <div className="md-row" style={{ flexWrap: "wrap" }}>
             {activeDet && <NonokaStatusPill status={activeDet.status} backend={engineBackend} />}
-            <div className="md-segmented">
+            <div className="md-btn-group" role="group" aria-label="AI 字幕引擎选择">
               <button
                 type="button"
-                className={`md-segmented-item ${engineBackend === "nonoka" ? "active" : ""}`}
+                aria-pressed={engineBackend === "nonoka"}
+                className={`md-btn-group-item ${engineBackend === "nonoka" ? "active" : ""}`}
                 onClick={() => setEngineBackend("nonoka")}
               >
                 {engineBackend === "nonoka" && <Icon name="check" size={16} />}
@@ -215,7 +218,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               </button>
               <button
                 type="button"
-                className={`md-segmented-item ${engineBackend === "finesub" ? "active" : ""}`}
+                aria-pressed={engineBackend === "finesub"}
+                className={`md-btn-group-item ${engineBackend === "finesub" ? "active" : ""}`}
                 onClick={() => setEngineBackend("finesub")}
               >
                 {engineBackend === "finesub" && <Icon name="check" size={16} />}
@@ -274,7 +278,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
             </div>
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: "var(--md-sys-color-on-surface-variant)" }}>
               <li>Nonoka 底层开源核心的纯 Python CLI 版本，体积极轻，无需安装桌面端。</li>
-              <li><strong>无可视化编辑器与媒体库</strong>（不能在审片阶段跳转 Nonoka 编辑），需自行维护外部 `.venv`、CUDA 依赖与环境变量密钥。</li>
+              <li><strong>无可视化编辑器与媒体库</strong>（不能在审片阶段跳转 Nonoka 编辑），需自行维护外部 <code>.venv</code>、CUDA 依赖与环境变量密钥。</li>
               <li>适合只想全自动纯命令行跑 Whisper + 翻译压制、不需要手动精修时间轴的进阶用户。</li>
             </ul>
           </div>
@@ -375,10 +379,11 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
                     }）`
                   : "当前：未开启系统代理（直连）"}
             </span>
-            <div className="md-segmented">
+            <div className="md-btn-group" role="group" aria-label="网络代理模式">
               <button
                 type="button"
-                className={`md-segmented-item ${proxyMode === "system" ? "active" : ""}`}
+                aria-pressed={proxyMode === "system"}
+                className={`md-btn-group-item ${proxyMode === "system" ? "active" : ""}`}
                 onClick={() => setProxyMode("system")}
               >
                 {proxyMode === "system" && <Icon name="check" size={15} />}
@@ -386,7 +391,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               </button>
               <button
                 type="button"
-                className={`md-segmented-item ${proxyMode === "custom" ? "active" : ""}`}
+                aria-pressed={proxyMode === "custom"}
+                className={`md-btn-group-item ${proxyMode === "custom" ? "active" : ""}`}
                 onClick={() => setProxyMode("custom")}
               >
                 {proxyMode === "custom" && <Icon name="check" size={15} />}
@@ -394,7 +400,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               </button>
               <button
                 type="button"
-                className={`md-segmented-item ${proxyMode === "none" ? "active" : ""}`}
+                aria-pressed={proxyMode === "none"}
+                className={`md-btn-group-item ${proxyMode === "none" ? "active" : ""}`}
                 onClick={() => setProxyMode("none")}
               >
                 {proxyMode === "none" && <Icon name="check" size={15} />}
@@ -449,7 +456,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           <div>
             <h3 className="md-card-title">3. 环境工具链与一键下载</h3>
             <p className="md-card-subtitle">
-              自动下载官方 Windows x64 二进制到 `data/tools/`（自动沿用上方网络代理设置），无需手动配置系统环境变量。
+              自动下载官方 Windows x64 二进制到 <code>data/tools/</code>（自动沿用上方网络代理设置），无需手动配置系统环境变量。
             </p>
           </div>
         </div>
@@ -457,8 +464,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
         <div className="md-grid-2">
           {tools.map((tool) => (
             <div key={tool.id} className="md-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-              <div className="md-row-between">
-                <div>
+              <div className="md-row-between" style={{ alignItems: "flex-start" }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 600 }}>{tool.name}</div>
                   <div className="md-card-subtitle">{tool.description}</div>
                 </div>
@@ -482,10 +489,11 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
                 </div>
               )}
               {tool.install_state.running && (
-                <div>
-                  <div className="md-progress-track">
-                    <div className="md-progress-bar" style={{ width: `${Math.max(5, tool.install_state.progress)}%` }} />
-                  </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <MdLinearProgress
+                    value={Math.max(5, tool.install_state.progress)}
+                    label={`${tool.name} 下载进度`}
+                  />
                   <div className="md-card-subtitle">{tool.install_state.message}</div>
                 </div>
               )}
@@ -522,7 +530,7 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
           <div>
             <h3 className="md-card-title">4. YouTube 下载鉴权（Cookies 与 PO Token）</h3>
             <p className="md-card-subtitle">
-              用于绕过 YouTube 下载风控与 403 限流；支持直接粘贴 Netscape `cookies.txt` 原文或导入文件，保存后不回显明文。
+              用于绕过 YouTube 下载风控与 403 限流；支持直接粘贴 Netscape <code>cookies.txt</code> 原文或导入文件，保存后不回显明文。
             </p>
           </div>
           <span className={`md-status-pill ${ytCookieStatus?.configured ? "success" : "neutral"}`}>
@@ -558,19 +566,24 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               >
                 保存 YouTube Cookies
               </button>
-              <label className="md-btn tonal sm">
+              <button
+                type="button"
+                className="md-btn tonal sm"
+                onClick={() => ytCookieFileRef.current?.click()}
+              >
                 导入 .txt
-                <input
-                  type="file"
-                  accept=".txt"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) readFileInto(f, setYtCookieDraft);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
+              </button>
+              <input
+                ref={ytCookieFileRef}
+                type="file"
+                accept=".txt"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) readFileInto(f, setYtCookieDraft);
+                  e.target.value = "";
+                }}
+              />
               {ytCookieStatus?.configured && (
                 <button type="button" className="md-btn text sm" onClick={handleClearYoutubeCookies}>
                   清除 Cookies

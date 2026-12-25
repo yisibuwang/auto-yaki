@@ -33,7 +33,7 @@ import httpx
 from .process import hidden_subprocess_kwargs
 from .proxy import apply_httpx_proxy_kwargs
 
-APP_VERSION = "V1.1"
+APP_VERSION = "V1.2"
 GITHUB_REPO = "yisibuwang/auto-yaki"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
@@ -493,6 +493,7 @@ class AppUpdateManager:
         self._countdown_seconds = max(0, int(countdown_seconds))
 
         self._lock = threading.Lock()
+        self._run_gen: int = 0
         self._cancel_event = threading.Event()
         self._stage_root: Path | None = None
         self._payload_dir: Path | None = None
@@ -532,8 +533,16 @@ class AppUpdateManager:
             snap["worker_busy"] = bool(self._is_busy_fn())
             return snap
 
-    def _publish(self, **updates: Any) -> dict[str, Any]:
+    def _is_current_run(self, expected_gen: int | None) -> bool:
+        if expected_gen is None:
+            return True
         with self._lock:
+            return self._run_gen == expected_gen
+
+    def _publish(self, *, expected_gen: int | None = None, **updates: Any) -> dict[str, Any]:
+        with self._lock:
+            if expected_gen is not None and self._run_gen != expected_gen:
+                return dict(self._state)
             self._state.update(updates)
             self._state["self_update_supported"] = self._can_self_replace()
             snap = dict(self._state)
@@ -546,8 +555,10 @@ class AppUpdateManager:
 
     def cancel(self) -> dict[str, Any]:
         """Cancel an in-flight download, idle wait, or pre-restart countdown cleanly."""
-        self._cancel_event.set()
         with self._lock:
+            self._cancel_event.set()
+            self._run_gen += 1
+            self._cancel_event = threading.Event()
             cur_state = self._state.get("state")
             if cur_state in {"countdown", "waiting_for_idle"} and self._payload_dir and self._payload_dir.is_dir():
                 self._state["state"] = "ready_to_apply"
@@ -594,13 +605,26 @@ class AppUpdateManager:
             ):
                 # Already downloaded and verified for this version!
                 if auto_apply and cur == "ready_to_apply" and self._can_self_replace():
-                    self._cancel_event.clear()
+                    self._cancel_event.set()
+                    self._run_gen += 1
+                    run_gen = self._run_gen
+                    run_cancel = threading.Event()
+                    self._cancel_event = run_cancel
                     self._state["state"] = "waiting_for_idle"
                     self._state["auto_apply"] = True
-                    threading.Thread(target=self._wait_and_auto_apply, name="auto-yaki-update-apply", daemon=True).start()
+                    threading.Thread(
+                        target=self._wait_and_auto_apply,
+                        kwargs={"run_gen": run_gen, "cancel_event": run_cancel},
+                        name="auto-yaki-update-apply",
+                        daemon=True,
+                    ).start()
                 return dict(self._state)
 
-            self._cancel_event.clear()
+            self._cancel_event.set()
+            self._run_gen += 1
+            run_gen = self._run_gen
+            run_cancel = threading.Event()
+            self._cancel_event = run_cancel
             self._state.update(
                 {
                     "state": "downloading",
@@ -634,6 +658,8 @@ class AppUpdateManager:
                 "asset_sha256": asset_sha256,
                 "proxy": proxy,
                 "auto_apply": bool(auto_apply),
+                "run_gen": run_gen,
+                "cancel_event": run_cancel,
             },
             name="auto-yaki-update-dl",
             daemon=True,
@@ -650,6 +676,8 @@ class AppUpdateManager:
         asset_sha256: str,
         proxy: str,
         auto_apply: bool,
+        run_gen: int,
+        cancel_event: threading.Event,
     ) -> None:
         stage_root = Path(tempfile.mkdtemp(prefix="AutoYaki-Update-"))
         zip_path = stage_root / asset_name
@@ -680,7 +708,7 @@ class AppUpdateManager:
 
                     with zip_path.open("wb") as fout:
                         for chunk in resp.iter_bytes(chunk_size=1024 * 128):
-                            if self._cancel_event.is_set():
+                            if cancel_event.is_set() or not self._is_current_run(run_gen):
                                 break
                             if not chunk:
                                 continue
@@ -695,13 +723,14 @@ class AppUpdateManager:
                                 mb_tot = total / (1024 * 1024) if total > 0 else 0.0
                                 size_txt = f"{mb_done:.1f} / {mb_tot:.1f} MB" if mb_tot > 0 else f"{mb_done:.1f} MB"
                                 self._publish(
+                                    expected_gen=run_gen,
                                     progress_pct=pct,
                                     downloaded_bytes=downloaded,
                                     total_bytes=total,
                                     message=f"正在下载新版本 {version}（{size_txt}）...",
                                 )
 
-            if self._cancel_event.is_set():
+            if cancel_event.is_set() or not self._is_current_run(run_gen):
                 shutil.rmtree(stage_root, ignore_errors=True)
                 return
 
@@ -711,6 +740,7 @@ class AppUpdateManager:
                     raise RuntimeError(f"更新包 SHA-256 校验失败（期望 {asset_sha256[:12]}，实际 {got_sha[:12]}）")
 
             self._publish(
+                expected_gen=run_gen,
                 state="extracting",
                 progress_pct=88.0,
                 downloaded_bytes=downloaded,
@@ -718,7 +748,7 @@ class AppUpdateManager:
                 message=f"下载完成，正在解压并校验 {version} 更新包...",
             )
             payload_dir = safe_extract_update_zip(zip_path, extract_dir)
-            if self._cancel_event.is_set():
+            if cancel_event.is_set() or not self._is_current_run(run_gen):
                 shutil.rmtree(stage_root, ignore_errors=True)
                 return
             try:
@@ -727,6 +757,9 @@ class AppUpdateManager:
                 pass
 
             with self._lock:
+                if self._run_gen != run_gen or cancel_event.is_set():
+                    shutil.rmtree(stage_root, ignore_errors=True)
+                    return
                 # Clean previous staging dir if any
                 if self._stage_root and self._stage_root != stage_root and self._stage_root.exists():
                     shutil.rmtree(self._stage_root, ignore_errors=True)
@@ -735,6 +768,7 @@ class AppUpdateManager:
 
             if not self._can_self_replace():
                 self._publish(
+                    expected_gen=run_gen,
                     state="ready_to_apply",
                     progress_pct=100.0,
                     message=f"新版本 {version} 已下载并校验通过（当前为源码开发环境，已跳过覆盖替换；打包版 .exe 可自动替换重启）。",
@@ -742,48 +776,59 @@ class AppUpdateManager:
                 return
 
             if auto_apply:
-                self._wait_and_auto_apply()
+                self._wait_and_auto_apply(run_gen=run_gen, cancel_event=cancel_event)
             else:
                 self._publish(
+                    expected_gen=run_gen,
                     state="ready_to_apply",
                     progress_pct=100.0,
                     message=f"新版本 {version} 已下载并校验就绪，点击「立即重启更新」完成替换（保留全部用户数据）。",
                 )
         except Exception as exc:  # noqa: BLE001
             shutil.rmtree(stage_root, ignore_errors=True)
-            self._publish(
-                state="error",
-                countdown_sec=0,
-                error=str(exc),
-                message=f"自动更新失败：{exc}",
-            )
+            if not cancel_event.is_set() and self._is_current_run(run_gen):
+                self._publish(
+                    expected_gen=run_gen,
+                    state="error",
+                    countdown_sec=0,
+                    error=str(exc),
+                    message=f"自动更新失败：{exc}",
+                )
 
-    def _wait_and_auto_apply(self) -> None:
+    def _wait_and_auto_apply(
+        self,
+        *,
+        run_gen: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Wait for active pipeline/upload tasks to finish, run a short cancellable countdown, then apply."""
-        if self._cancel_event.is_set():
+        ev = cancel_event or self._cancel_event
+        if ev.is_set() or not self._is_current_run(run_gen):
             return
         version = str(self.get_status().get("version") or "")
         if self._is_busy_fn():
             self._publish(
+                expected_gen=run_gen,
                 state="waiting_for_idle",
                 progress_pct=100.0,
                 countdown_sec=0,
                 message=f"新版本 {version} 已下载就绪；当前有任务执行中，完成后将自动替换并重启（绝不中断任务）。",
             )
             while self._is_busy_fn():
-                if self._cancel_event.is_set():
+                if ev.is_set() or not self._is_current_run(run_gen):
                     return
                 time.sleep(2.0)
 
         # Short cancellable countdown before automatic restart
         for sec in range(self._countdown_seconds, 0, -1):
-            if self._cancel_event.is_set():
+            if ev.is_set() or not self._is_current_run(run_gen):
                 return
             if self._is_busy_fn():
                 # A new task started during countdown -> go back to waiting_for_idle safely!
-                self._wait_and_auto_apply()
+                self._wait_and_auto_apply(run_gen=run_gen, cancel_event=ev)
                 return
             self._publish(
+                expected_gen=run_gen,
                 state="countdown",
                 progress_pct=100.0,
                 countdown_sec=sec,
@@ -791,17 +836,21 @@ class AppUpdateManager:
             )
             time.sleep(1.0)
 
-        if self._cancel_event.is_set():
+        if ev.is_set() or not self._is_current_run(run_gen):
             return
         try:
             self.apply_update(force=False)
         except Exception as exc:  # noqa: BLE001
-            self._publish(
-                state="ready_to_apply",
-                countdown_sec=0,
-                error=str(exc),
-                message=f"暂未能自动重启更新（{exc}），可稍后手动点击重启更新。",
-            )
+            with self._lock:
+                already_applying = self._state.get("state") == "applying"
+            if not already_applying and not ev.is_set() and self._is_current_run(run_gen):
+                self._publish(
+                    expected_gen=run_gen,
+                    state="ready_to_apply",
+                    countdown_sec=0,
+                    error=str(exc),
+                    message=f"暂未能自动重启更新（{exc}），可稍后手动点击重启更新。",
+                )
 
     def apply_update(self, *, force: bool = False, spawn_updater: bool = True) -> dict[str, Any]:
         """Spawn the hidden detached transactional updater script and request graceful app shutdown."""

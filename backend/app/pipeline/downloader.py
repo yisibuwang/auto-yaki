@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -18,6 +19,55 @@ from ..system.proxy import ytdlp_proxy_args
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 _FORMAT_INTERMEDIATE_RE = re.compile(r"^source\.f[A-Za-z0-9_-]+\.", re.IGNORECASE)
+_RATE_LIMIT_RE = re.compile(r"^\d+(?:\.\d+)?[KMGkmg]?$")
+_BLOCKED_YTDLP_FLAGS = {
+    "--exec",
+    "--exec-before-download",
+    "-o",
+    "--output",
+    "--paths",
+    "-P",
+    "--config-location",
+    "--batch-file",
+    "-a",
+    "--print-to-file",
+}
+
+
+def sanitize_ytdlp_extra_args(raw: str) -> list[str]:
+    """Parse user-supplied extra yt-dlp flags safely while blocking shell-exec / output overrides."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"自定义 yt-dlp 参数引号不匹配：{exc}") from exc
+    cleaned: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        flag = tok.split("=", 1)[0].strip()
+        if flag in _BLOCKED_YTDLP_FLAGS:
+            if "=" not in tok:
+                skip_next = True
+            continue
+        cleaned.append(tok)
+    return cleaned
+
+
+def normalize_rate_limit(raw: str) -> str:
+    """Validate and normalize yt-dlp `--limit-rate` value (e.g. '5M', '800K', '' = unlimited)."""
+    val = (raw or "").strip().replace(" ", "")
+    if not val:
+        return ""
+    # Strip optional trailing '/s' or 'B/s'
+    val = re.sub(r"[bB]?/[sS]$", "", val)
+    if not _RATE_LIMIT_RE.match(val):
+        raise ValueError("下载限速格式无效，请填写如 5M、10M、800K 或留空不限")
+    return val.upper()
 
 
 class DownloadCancelledError(RuntimeError):
@@ -63,8 +113,14 @@ class DownloadConfig(BaseModel):
     pot_server_home: str = ""
     pot_plugin_dir: str = ""
     node_bin: str = ""
-    max_height: int = 1080
-    concurrent_fragments: int = 4
+    max_height: int = 1080  # 0 = unlimited
+    max_fps: int = 0  # 0 = unlimited, e.g. 30 / 60
+    codec_preference: str = "auto"  # auto | compact | h264 | vp9 | av1
+    audio_quality: str = "best"  # best | 128k
+    max_filesize_mb: int = 0  # 0 = unlimited; auto-steps down format to stay under cap
+    concurrent_fragments: int = 4  # 1..16
+    limit_rate: str = ""  # e.g. "5M", "10M", "" = unlimited
+    extra_args: str = ""
     timeout_sec: int = 14400  # 0 = unlimited total duration (default 4h)
     stall_timeout_sec: int = 900  # 0 = disable stall check (default 15m without output)
 
@@ -95,6 +151,53 @@ class YouTubeDownloader:
 
     def build_command(self, url: str, work_dir: Path) -> tuple[list[str], dict[str, str], bool]:
         output_template = str(work_dir / "source.%(ext)s")
+        max_h = max(0, int(self.config.max_height or 0))
+        max_fps = max(0, int(self.config.max_fps or 0))
+        max_mb = max(0, int(self.config.max_filesize_mb or 0))
+        codec_pref = (self.config.codec_preference or "auto").strip().lower()
+        audio_q = (self.config.audio_quality or "best").strip().lower()
+        fragments = max(1, min(16, int(self.config.concurrent_fragments or 4)))
+
+        video_filters: list[str] = []
+        if max_h > 0:
+            video_filters.append(f"[height<={max_h}]")
+        if max_fps > 0:
+            video_filters.append(f"[fps<={max_fps}]")
+        vf = "".join(video_filters)
+        af = "ba[abr<=140]/ba" if audio_q == "128k" else "ba"
+
+        if max_mb > 0:
+            # Reserve ~15% for audio when picking video stream under the target filesize cap,
+            # with graceful fallback to filesize_approx and smallest available stream.
+            v_mb = max(20, int(round(max_mb * 0.85)))
+            fmt_expr = (
+                f"bv*{vf}[filesize<={v_mb}M]+{af}"
+                f"/bv*{vf}[filesize_approx<={v_mb}M]+{af}"
+                f"/b{vf}[filesize<={max_mb}M]"
+                f"/b{vf}[filesize_approx<={max_mb}M]"
+                f"/wv*{vf}+{af}/b"
+            )
+        else:
+            fmt_expr = f"bv*{vf}+{af}/b{vf}/bv*+ba/b" if (vf or audio_q == "128k") else "bv*+ba/b"
+
+        sort_parts: list[str] = []
+        if max_h > 0:
+            sort_parts.append(f"res:{max_h}")
+        elif codec_pref == "compact":
+            sort_parts.append("res")
+        if max_fps > 0:
+            sort_parts.append(f"fps:{max_fps}")
+        if codec_pref == "compact":
+            # Prefer compact video codecs (AV1/VP9) and lower video bitrate (+vbr)
+            # without downgrading resolution or audio-only bitrate (ba).
+            sort_parts.extend(["vcodec:av01,vp9", "+vbr"])
+        elif codec_pref == "h264":
+            sort_parts.append("vcodec:h264")
+        elif codec_pref == "vp9":
+            sort_parts.append("vcodec:vp9")
+        elif codec_pref == "av1":
+            sort_parts.append("vcodec:av01")
+
         cmd = [
             self.config.yt_dlp_bin,
             "--no-playlist",
@@ -107,14 +210,15 @@ class YouTubeDownloader:
             "--merge-output-format",
             "mp4",
             "-f",
-            "bv*+ba/b",
-            "-S",
-            f"res:{self.config.max_height}",
-            "-N",
-            str(self.config.concurrent_fragments),
-            "-o",
-            output_template,
+            fmt_expr,
         ]
+        if sort_parts:
+            cmd.extend(["-S", ",".join(sort_parts)])
+        cmd.extend(["-N", str(fragments)])
+        rate = normalize_rate_limit(self.config.limit_rate)
+        if rate:
+            cmd.extend(["--limit-rate", rate])
+        cmd.extend(["-o", output_template])
         cmd.extend(ytdlp_proxy_args(self.config.proxy))
         if self.config.ffmpeg_bin and Path(self.config.ffmpeg_bin).is_file():
             cmd.extend(["--ffmpeg-location", str(Path(self.config.ffmpeg_bin).parent)])
@@ -144,6 +248,9 @@ class YouTubeDownloader:
                     if existing_pp
                     else self.config.pot_plugin_dir
                 )
+
+        if self.config.extra_args:
+            cmd.extend(sanitize_ytdlp_extra_args(self.config.extra_args))
 
         cmd.append(url)
         return cmd, env, four_gates_ready

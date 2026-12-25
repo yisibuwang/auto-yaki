@@ -30,6 +30,7 @@ EMBEDDING_DIM = 256
 class VoiceprintEntry(BaseModel):
     vtuber_id: int
     vtuber_name: str
+    vtuber_aliases: str = ""
     primary_color: str
     embedding: list[float]
 
@@ -441,38 +442,91 @@ def extract_embeddings_batch_via_nonoka(
     return result
 
 
-def extract_vtuber_aliases(name: str) -> list[str]:
-    """Extract matchable core aliases from a VTuber channel name.
+def extract_vtuber_aliases(name: str, extra_aliases: str = "") -> list[str]:
+    """Extract matchable core aliases from a VTuber channel name and user-defined aliases.
 
     Example: `'ルンルン / Lunlun【にじさんじ】'` -> `['ルンルン / lunlun【にじさんじ】', 'ルンルン', 'lunlun']`
     Example: `'黒井しば【にじさんじの犬】'` -> `['黒井しば【にじさんじの犬】', '黒井しば']`
     """
+    out: list[str] = []
+
+    def _add_token(tok: str) -> None:
+        cleaned = tok.strip().lower()
+        if not cleaned or cleaned in out:
+            return
+        is_ascii = all(ord(ch) < 128 for ch in cleaned)
+        if (is_ascii and len(cleaned) >= 3) or (not is_ascii and len(cleaned) >= 2):
+            out.append(cleaned)
+
     raw = (name or "").strip()
-    if not raw:
-        return []
-    out: list[str] = [raw.lower()]
-    stripped = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", " ", raw).strip()
-    if stripped:
-        low_stripped = re.sub(r"\s+", " ", stripped).lower()
-        if low_stripped not in out:
-            out.append(low_stripped)
-        for part in re.split(r"[/|｜・•,，、]+", stripped):
-            tok = part.strip().lower()
-            if not tok or tok in out:
-                continue
-            # Require >=2 chars for CJK/Kana, >=3 chars for pure ASCII so short particles never false-match
-            is_ascii = all(ord(ch) < 128 for ch in tok)
-            if (is_ascii and len(tok) >= 3) or (not is_ascii and len(tok) >= 2):
-                out.append(tok)
+    if raw:
+        _add_token(raw)
+        stripped = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", " ", raw).strip()
+        if stripped:
+            _add_token(re.sub(r"\s+", " ", stripped))
+            for part in re.split(r"[/|｜・•,，、]+", stripped):
+                _add_token(part)
+
+    for raw_alias in re.split(r"[,，、;；/|｜\r\n]+", extra_aliases or ""):
+        _add_token(raw_alias)
+
     return out
 
 
-def is_vtuber_mentioned(name: str, mentioned_text: str) -> bool:
-    """Return True if any core alias of `name` appears in `mentioned_text`."""
-    if not name or not mentioned_text:
+def _extract_channel_handle(channel_url: str) -> str:
+    m = re.search(r"youtube\.com/(@[0-9A-Za-z._-]{2,})", channel_url or "", re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+def _alias_matches_text(alias: str, low_text: str) -> bool:
+    if not alias:
+        return False
+    is_ascii = all(ord(ch) < 128 for ch in alias)
+    if is_ascii:
+        return re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low_text) is not None
+    return alias in low_text
+
+
+def is_vtuber_mentioned(name: str, mentioned_text: str, *, aliases: str = "", channel_id: str = "", channel_url: str = "") -> bool:
+    """Return True if any core alias, custom nickname, channel ID, or @handle appears in `mentioned_text`."""
+    if not mentioned_text:
         return False
     low = mentioned_text.lower()
-    return any(alias in low for alias in extract_vtuber_aliases(name))
+    if channel_id and channel_id.strip().lower() in low:
+        return True
+    handle = _extract_channel_handle(channel_url)
+    if handle and _alias_matches_text(handle, low):
+        return True
+    if not name and not aliases:
+        return False
+    return any(_alias_matches_text(alias, low) for alias in extract_vtuber_aliases(name, aliases))
+
+
+def detect_collab_vtubers(
+    text: str,
+    vtubers: Sequence[Any],
+    *,
+    host_vtuber_id: int | None = None,
+) -> list[int]:
+    """Auto-detect participating VTuber IDs from title/description via channel links, @handles, names, and aliases."""
+    detected: list[int] = []
+    if host_vtuber_id is not None:
+        detected.append(int(host_vtuber_id))
+
+    if not (text or "").strip():
+        return detected
+
+    for v in vtubers:
+        vid = int(getattr(v, "id", 0) or 0)
+        if vid <= 0 or vid in detected:
+            continue
+        v_name = str(getattr(v, "name", "") or "")
+        v_aliases = str(getattr(v, "aliases", "") or "")
+        v_cid = str(getattr(v, "channel_id", "") or "")
+        v_url = str(getattr(v, "channel_url", "") or "")
+        if is_vtuber_mentioned(v_name, text, aliases=v_aliases, channel_id=v_cid, channel_url=v_url):
+            detected.append(vid)
+    return detected
 
 
 def pick_best_segment_for_track(segments: Sequence[Mapping[str, Any]], *, max_duration_sec: float = 16.0) -> tuple[float, float] | None:
@@ -556,15 +610,15 @@ def match_tracks_to_vtubers(
         return {}
 
     # Aggregate multiple enrolled samples per VTuber into one normalized centroid
-    by_vtb: dict[int, tuple[str, str, list[list[float]]]] = {}
+    by_vtb: dict[int, tuple[str, str, str, list[list[float]]]] = {}
     for entry in voiceprint_bank:
         if entry.vtuber_id not in by_vtb:
-            by_vtb[entry.vtuber_id] = (entry.vtuber_name, entry.primary_color, [])
-        by_vtb[entry.vtuber_id][2].append(list(entry.embedding))
+            by_vtb[entry.vtuber_id] = (entry.vtuber_name, entry.vtuber_aliases, entry.primary_color, [])
+        by_vtb[entry.vtuber_id][3].append(list(entry.embedding))
 
     centroids = [
-        (vid, name, color, average_embeddings(vecs), is_vtuber_mentioned(name, mentioned_text))
-        for vid, (name, color, vecs) in by_vtb.items()
+        (vid, name, color, average_embeddings(vecs), is_vtuber_mentioned(name, mentioned_text, aliases=aliases))
+        for vid, (name, aliases, color, vecs) in by_vtb.items()
     ]
 
     results: dict[str, TrackMatchResult] = {}

@@ -58,12 +58,16 @@ def acquire_single_instance_mutex() -> int | None:
     """Acquire a Windows named mutex; returns handle or None if another instance exists."""
     if sys.platform != "win32":
         return 1
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
     handle = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
     if not handle:
         return 1
-    if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
+    if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
         return None
     return int(handle)
 
@@ -73,7 +77,10 @@ def release_single_instance_mutex(handle: int | None) -> None:
     if sys.platform != "win32" or not handle or handle == 1:
         return
     try:
-        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
     except Exception:  # noqa: BLE001
         pass
 
@@ -190,6 +197,7 @@ def main() -> int:
 
     try:
         if webview is not None:
+            tray_icon = None
             try:
                 window_title = "Auto-Yaki · VTB 熟肉自动化工作台"
                 window = webview.create_window(
@@ -204,7 +212,6 @@ def main() -> int:
                     args=(window_title,),
                     daemon=True,
                 ).start()
-                tray_icon = None
                 should_quit = threading.Event()
 
                 def _quit() -> None:

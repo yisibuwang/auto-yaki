@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { RenderEstimateResult, SubtitleStyleConfig, VideoRecord } from "../api/types";
 import { Icon } from "../components/Icon";
+import { MdSlider } from "../components/MdSlider";
+import { MdSwitch } from "../components/MdSwitch";
 import {
   DEFAULT_JA_LANE,
   DEFAULT_ZH_LANE,
@@ -92,7 +94,7 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
     const timer = window.setTimeout(() => {
       api
         .estimateRenderSize({
-          duration_sec: Math.max(60, Math.round(estMinutes * 60)),
+          duration_sec: Math.max(60, Math.round((Number.isFinite(estMinutes) ? estMinutes : 30) * 60)),
           video_row_id: refVideoId ? Number(refVideoId) : null,
           source_height: estSourceHeight,
           scale_height: renderScaleHeight,
@@ -101,7 +103,7 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
           prefer_nvenc: preferNvenc,
           preset: renderPreset,
           audio_bitrate: audioBitrate,
-          max_bitrate_kbps: maxBitrateKbps,
+          max_bitrate_kbps: Number.isFinite(maxBitrateKbps) ? Math.max(0, Math.round(maxBitrateKbps)) : 0,
           complexity: estComplexity,
         })
         .then((res) => {
@@ -216,10 +218,10 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                 <div style={{ fontWeight: 600 }}>NVENC 硬件压制</div>
                 <div className="md-card-subtitle">优先使用硬件编码加速，不可用时自动降级 libx264</div>
               </div>
-              <button
-                type="button"
-                className={`md-switch ${preferNvenc ? "checked" : ""}`}
-                onClick={() => setPreferNvenc(!preferNvenc)}
+              <MdSwitch
+                checked={preferNvenc}
+                label="优先使用 NVENC 硬件压制"
+                onChange={() => setPreferNvenc(!preferNvenc)}
               />
             </div>
 
@@ -230,19 +232,20 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                   CRF {renderCrf}
                 </strong>
               </div>
-              <input
-                type="range"
+              <MdSlider
                 min={16}
                 max={30}
                 step={1}
+                label="画质系数 CRF"
                 value={renderCrf}
-                onChange={(e) => setRenderCrf(Number(e.target.value))}
+                onChange={(val) => setRenderCrf(val)}
               />
               <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
                 {CRF_PRESETS.map((p) => (
                   <button
                     key={p.val}
                     type="button"
+                    aria-pressed={renderCrf === p.val}
                     className={`md-chip ${renderCrf === p.val ? "selected" : ""}`}
                     style={{ height: 28, fontSize: 12 }}
                     onClick={() => setRenderCrf(p.val)}
@@ -304,6 +307,7 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                   <button
                     key={b.val}
                     type="button"
+                    aria-pressed={maxBitrateKbps === b.val}
                     className={`md-chip ${maxBitrateKbps === b.val ? "selected" : ""}`}
                     style={{ height: 28, fontSize: 12 }}
                     onClick={() => setMaxBitrateKbps(b.val)}
@@ -318,8 +322,13 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                   step={500}
                   className="md-input tabular-nums"
                   style={{ width: 108, padding: "5px 10px" }}
-                  value={maxBitrateKbps}
-                  onChange={(e) => setMaxBitrateKbps(Math.max(0, Number(e.target.value) || 0))}
+                  value={Number.isNaN(maxBitrateKbps) ? "" : maxBitrateKbps}
+                  onChange={(e) => setMaxBitrateKbps(e.target.value === "" ? NaN : Number(e.target.value))}
+                  onBlur={() =>
+                    setMaxBitrateKbps((v) =>
+                      Number.isFinite(v) ? Math.max(0, Math.min(50000, Math.round(v))) : 0
+                    )
+                  }
                   placeholder="kbps"
                 />
               </div>
@@ -377,6 +386,7 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
                   <button
                     key={d.min}
                     type="button"
+                    aria-pressed={!refVideoId && estMinutes === d.min}
                     className={`md-chip ${!refVideoId && estMinutes === d.min ? "selected" : ""}`}
                     style={{ height: 28, fontSize: 12 }}
                     onClick={() => {

@@ -9,6 +9,7 @@ import type {
   Vtuber,
 } from "./api/types";
 import { Icon, type IconName } from "./components/Icon";
+import { MdLinearProgress } from "./components/MdLinearProgress";
 import { OnboardingDepsDialog, buildDependencyChecks } from "./components/OnboardingDepsDialog";
 import { NonokaStatusPill } from "./components/StatusPill";
 import { AboutPage } from "./pages/AboutPage";
@@ -34,18 +35,38 @@ type TabId =
   | "settings"
   | "about";
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; icon: IconName }> = [
-  { id: "dashboard", label: "仪表盘", icon: "dashboard" },
-  { id: "vtubers", label: "VTB 档案", icon: "groups" },
-  { id: "queue", label: "任务队列", icon: "queue" },
-  { id: "review", label: "审片台", icon: "review" },
-  { id: "subtitle", label: "字幕压制", icon: "subtitles" },
-  { id: "bilibili", label: "B 站投稿", icon: "tv" },
-  { id: "storage", label: "存储清理", icon: "storage" },
-  { id: "environment", label: "环境配置", icon: "build" },
-  { id: "settings", label: "模型设置", icon: "settings" },
-  { id: "about", label: "关于", icon: "info" },
+const NAV_SECTIONS: Array<{
+  title: string;
+  items: Array<{ id: TabId; label: string; icon: IconName }>;
+}> = [
+  {
+    title: "核心工作台",
+    items: [
+      { id: "dashboard", label: "仪表盘", icon: "dashboard" },
+      { id: "vtubers", label: "VTB 档案", icon: "groups" },
+      { id: "queue", label: "任务队列", icon: "queue" },
+      { id: "review", label: "审片台", icon: "review" },
+    ],
+  },
+  {
+    title: "压制与发布",
+    items: [
+      { id: "subtitle", label: "字幕压制", icon: "subtitles" },
+      { id: "bilibili", label: "B 站投稿", icon: "tv" },
+      { id: "storage", label: "存储清理", icon: "storage" },
+    ],
+  },
+  {
+    title: "系统配置",
+    items: [
+      { id: "environment", label: "环境配置", icon: "build" },
+      { id: "settings", label: "模型设置", icon: "settings" },
+      { id: "about", label: "关于", icon: "info" },
+    ],
+  },
 ];
+
+const NAV_ITEMS = NAV_SECTIONS.flatMap((s) => s.items);
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("dashboard");
@@ -69,7 +90,16 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<string>("");
   const [polling, setPolling] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [topBarScrolled, setTopBarScrolled] = useState(false);
+  const pageScrollRef = useRef<HTMLElement | null>(null);
   const onboardingCheckedRef = useRef(false);
+
+  useEffect(() => {
+    if (pageScrollRef.current) {
+      pageScrollRef.current.scrollTop = 0;
+    }
+    setTopBarScrolled(false);
+  }, [tab]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -192,7 +222,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshAll();
     const timer = window.setInterval(refreshAll, 8000);
-    const connectedAtMs = Date.now();
+    let connectedAtMs = Date.now();
     const seenEventKeys = new Set<string>();
     let refreshDebounce: number | undefined;
     const scheduleRefresh = () => {
@@ -202,96 +232,107 @@ export const App: React.FC = () => {
         refreshAll();
       }, 250);
     };
-    const disconnect = connectEventStream((ev) => {
-      const evKey = `${ev.timestamp}|${ev.type}|${JSON.stringify(ev.payload || {})}`;
-      if (seenEventKeys.has(evKey)) return;
-      seenEventKeys.add(evKey);
-      if (seenEventKeys.size > 400) {
-        const first = seenEventKeys.values().next().value;
-        if (first !== undefined) seenEventKeys.delete(first);
-      }
-      const evMs = Date.parse(ev.timestamp || "");
-      const isLiveEvent = Number.isNaN(evMs) || evMs >= connectedAtMs - 1500;
-      setEvents((prev) => [...prev.slice(-120), ev]);
-      if (ev.type === "app.update_status" && ev.payload) {
-        const nextSt = ev.payload as unknown as AppUpdateState;
-        setUpdateState(nextSt);
-        if (isLiveEvent && nextSt.state !== "idle") {
-          setUpdateBannerDismissed(false);
+    const disconnect = connectEventStream(
+      (ev) => {
+        const evKey = `${ev.timestamp}|${ev.type}|${JSON.stringify(ev.payload || {})}`;
+        if (seenEventKeys.has(evKey)) return;
+        seenEventKeys.add(evKey);
+        if (seenEventKeys.size > 400) {
+          const first = seenEventKeys.values().next().value;
+          if (first !== undefined) seenEventKeys.delete(first);
         }
-      }
-      if (ev.type === "task.progress") {
-        const p = ev.payload || {};
-        const vid = typeof p.video_id === "number" ? p.video_id : null;
-        const stage = String(p.stage || "");
-        const substage = String(p.substage || "");
-        const pct = typeof p.progress_pct === "number" ? p.progress_pct : undefined;
-        const line = String(p.line || "");
-        setSystem((prev) => {
-          if (!prev) return prev;
-          const nextWorker = { ...prev.worker };
-          if (stage === "upload" && vid != null) {
-            nextWorker.active_upload = {
-              video_id: vid,
-              progress_pct: pct ?? prev.worker.active_upload?.progress_pct ?? 0,
-              line: line || prev.worker.active_upload?.line || "",
-              file_size_bytes: prev.worker.active_upload?.file_size_bytes || 0,
-              started_at: prev.worker.active_upload?.started_at || "",
+        const evMs = Date.parse(ev.timestamp || "");
+        const isLiveEvent = Number.isNaN(evMs) || evMs >= connectedAtMs - 1500;
+        setEvents((prev) => [...prev.slice(-120), ev]);
+        if (isLiveEvent && ev.type === "app.update_status" && ev.payload) {
+          const nextSt = ev.payload as unknown as AppUpdateState;
+          setUpdateState(nextSt);
+          if (nextSt.state !== "idle") {
+            setUpdateBannerDismissed(false);
+          }
+        }
+        if (isLiveEvent && ev.type === "task.progress") {
+          const p = ev.payload || {};
+          const vid = typeof p.video_id === "number" ? p.video_id : null;
+          const stage = String(p.stage || "");
+          const substage = String(p.substage || "");
+          const pct = typeof p.progress_pct === "number" ? p.progress_pct : undefined;
+          const line = String(p.line || "");
+          setSystem((prev) => {
+            if (!prev) return prev;
+            const nextWorker = { ...prev.worker };
+            if (stage === "upload" && vid != null) {
+              nextWorker.active_upload = {
+                video_id: vid,
+                progress_pct: pct ?? prev.worker.active_upload?.progress_pct ?? 0,
+                line: line || prev.worker.active_upload?.line || "",
+                file_size_bytes: prev.worker.active_upload?.file_size_bytes || 0,
+                started_at: prev.worker.active_upload?.started_at || "",
+              };
+            }
+            if (!prev.worker.active_video_id || prev.worker.active_video_id === vid) {
+              nextWorker.active_video_id = vid ?? prev.worker.active_video_id;
+              nextWorker.active_stage = substage ? `${stage}:${substage}` : stage || prev.worker.active_stage;
+              if (pct !== undefined) nextWorker.active_progress = pct;
+              if (line) nextWorker.active_line = line;
+            }
+            return { ...prev, worker: nextWorker };
+          });
+        }
+        if (isLiveEvent && ev.type === "monitor.polled" && ev.payload?.source === "startup") {
+          const disc = ev.payload?.discovered as Record<string, string[]> | undefined;
+          const total = disc
+            ? Object.values(disc).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+            : 0;
+          if (total > 0) {
+            showToast(`启动自动追更完成：发现 ${total} 条新视频已加入任务队列`);
+          }
+        }
+        if (isLiveEvent && ev.type === "task.paused") {
+          const vid = typeof ev.payload?.video_id === "number" ? ev.payload.video_id : null;
+          setSystem((prev) => {
+            if (!prev) return prev;
+            if (vid != null && prev.worker.active_video_id !== vid) return prev;
+            return {
+              ...prev,
+              worker: {
+                ...prev.worker,
+                active_video_id: null,
+                active_stage: "",
+                active_progress: 0,
+                active_line: "",
+              },
             };
-          }
-          if (!prev.worker.active_video_id || prev.worker.active_video_id === vid) {
-            nextWorker.active_video_id = vid ?? prev.worker.active_video_id;
-            nextWorker.active_stage = substage ? `${stage}:${substage}` : stage || prev.worker.active_stage;
-            if (pct !== undefined) nextWorker.active_progress = pct;
-            if (line) nextWorker.active_line = line;
-          }
-          return { ...prev, worker: nextWorker };
-        });
-      }
-      if (isLiveEvent && ev.type === "monitor.polled" && ev.payload?.source === "startup") {
-        const disc = ev.payload?.discovered as Record<string, string[]> | undefined;
-        const total = disc ? Object.values(disc).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0) : 0;
-        if (total > 0) {
-          showToast(`启动自动追更完成：发现 ${total} 条新视频已加入任务队列`);
+          });
+        }
+        if (
+          isLiveEvent &&
+          [
+            "task.started",
+            "task.completed",
+            "task.failed",
+            "task.cancelled",
+            "task.deferred",
+            "task.paused",
+            "task.retry_scheduled",
+            "task.auto_retried",
+            "upload.auto_skipped",
+            "worker.state",
+            "monitor.polled",
+            "storage.cleaned",
+            "vtuber.avatar_updated",
+          ].includes(ev.type)
+        ) {
+          scheduleRefresh();
+        }
+      },
+      (isReconnect) => {
+        connectedAtMs = Date.now();
+        if (isReconnect) {
+          scheduleRefresh();
         }
       }
-      if (ev.type === "task.paused") {
-        const vid = typeof ev.payload?.video_id === "number" ? ev.payload.video_id : null;
-        setSystem((prev) => {
-          if (!prev) return prev;
-          if (vid != null && prev.worker.active_video_id !== vid) return prev;
-          return {
-            ...prev,
-            worker: {
-              ...prev.worker,
-              active_video_id: null,
-              active_stage: "",
-              active_progress: 0,
-              active_line: "",
-            },
-          };
-        });
-      }
-      if (
-        isLiveEvent &&
-        [
-          "task.started",
-          "task.completed",
-          "task.failed",
-          "task.cancelled",
-          "task.paused",
-          "task.retry_scheduled",
-          "task.auto_retried",
-          "upload.auto_skipped",
-          "worker.state",
-          "monitor.polled",
-          "storage.cleaned",
-          "vtuber.avatar_updated",
-        ].includes(ev.type)
-      ) {
-        scheduleRefresh();
-      }
-    });
+    );
     return () => {
       window.clearInterval(timer);
       if (refreshDebounce !== undefined) window.clearTimeout(refreshDebounce);
@@ -336,16 +377,21 @@ export const App: React.FC = () => {
     }
   };
 
-  const pendingReviewCount = videos.filter((v) => v.status === "PENDING_REVIEW").length;
+  const pendingReviewCount = videos.filter(
+    (v) => v.status === "PENDING_REVIEW" && v.has_video_file !== false
+  ).length;
   const activeNav = NAV_ITEMS.find((i) => i.id === tab)!;
 
   return (
     <div className="md-app-shell">
-      {/* MD3 Navigation Rail / Expandable Drawer */}
-      <aside className={`md-nav-rail ${drawerOpen ? "expanded" : ""}`}>
+      {/* MD3 Navigation Rail / Expandable Rail */}
+      <aside className={`md-nav-rail ${drawerOpen ? "expanded" : ""}`} aria-label="主导航">
         <div className="md-nav-brand">
           <button
+            type="button"
             className="md-icon-btn"
+            aria-expanded={drawerOpen}
+            aria-label={drawerOpen ? "收起导航栏" : "展开导航栏"}
             onClick={() => setDrawerOpen((v) => !v)}
             title="展开/收起导航栏"
           >
@@ -360,32 +406,51 @@ export const App: React.FC = () => {
         </div>
 
         <nav className="md-nav-items">
-          {NAV_ITEMS.map((item) => {
-            const active = item.id === tab;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`md-nav-item ${active ? "active" : ""}`}
-                onClick={() => setTab(item.id)}
-              >
-                <span className="md-nav-pill">
-                  <Icon name={item.icon} size={22} />
-                </span>
-                <span className="md-nav-label">{item.label}</span>
-                {drawerOpen && item.id === "review" && pendingReviewCount > 0 && (
-                  <span className="md-nav-badge tabular-nums">{pendingReviewCount}</span>
-                )}
-                {drawerOpen && item.id === "about" && updateInfo?.has_update && (
-                  <span className="md-nav-badge">NEW</span>
-                )}
-              </button>
-            );
-          })}
+          {NAV_SECTIONS.map((section, sIdx) => (
+            <React.Fragment key={section.title}>
+              {sIdx > 0 && <div className="md-nav-section-divider" aria-hidden="true" />}
+              <div className="md-nav-section-title">{section.title}</div>
+              {section.items.map((item) => {
+                const active = item.id === tab;
+                const hasReviewBadge = item.id === "review" && pendingReviewCount > 0;
+                const hasUpdateBadge = item.id === "about" && Boolean(updateInfo?.has_update);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    className={`md-nav-item ${active ? "active" : ""}`}
+                    onClick={() => setTab(item.id)}
+                  >
+                    <span className="md-nav-pill">
+                      <Icon name={item.icon} size={22} filled={active} />
+                      {!drawerOpen && hasReviewBadge && (
+                        <span className="md-nav-pill-badge tabular-nums">
+                          {pendingReviewCount > 99 ? "99+" : pendingReviewCount}
+                        </span>
+                      )}
+                      {!drawerOpen && hasUpdateBadge && (
+                        <span className="md-nav-pill-badge dot" aria-label="发现新版本" />
+                      )}
+                    </span>
+                    <span className="md-nav-label">{item.label}</span>
+                    {drawerOpen && hasReviewBadge && (
+                      <span className="md-nav-badge tabular-nums">{pendingReviewCount}</span>
+                    )}
+                    {drawerOpen && hasUpdateBadge && (
+                      <span className="md-nav-badge info">NEW</span>
+                    )}
+                  </button>
+                );
+              })}
+            </React.Fragment>
+          ))}
         </nav>
 
         <button
+          type="button"
           className="md-icon-btn"
+          aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
           onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           title="切换浅色 / 深色主题"
         >
@@ -395,7 +460,7 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="md-main-col">
-        <header className="md-top-bar">
+        <header className={`md-top-bar ${topBarScrolled ? "scrolled" : ""}`}>
           <h1 className="md-top-bar-title">{activeNav.label}</h1>
           <div className="md-top-bar-actions">
             {system && (
@@ -405,14 +470,21 @@ export const App: React.FC = () => {
                 onClick={() => setTab("environment")}
               />
             )}
-            <button className="md-btn tonal sm" disabled={polling} onClick={handlePollNow}>
+            <button type="button" className="md-btn tonal sm" disabled={polling} onClick={handlePollNow}>
               <Icon name="refresh" size={16} className={polling ? "md-spin" : undefined} />
               {polling ? "轮询中..." : "立即追更"}
             </button>
           </div>
         </header>
 
-        <main className="md-page-scroll">
+        <main
+          ref={pageScrollRef}
+          className="md-page-scroll"
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 4;
+            if (next !== topBarScrolled) setTopBarScrolled(next);
+          }}
+        >
           {/* Auto-Detected GitHub Release Update Banner */}
           {(updateInfo?.has_update || (updateState && updateState.state !== "idle")) && !updateBannerDismissed && (() => {
             const uState = updateState?.state || "idle";
@@ -468,7 +540,7 @@ export const App: React.FC = () => {
                         </strong>
                         <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.92 }}>
                           {updateState?.message ||
-                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.1"}）${
+                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.2"}）${
                               updateInfo?.release_name ? `· ${updateInfo.release_name}` : ""
                             }`}
                         </span>
@@ -523,12 +595,11 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                   {showProgress && (
-                    <div className="md-progress-track">
-                      <div
-                        className="md-progress-bar"
-                        style={{ width: `${Math.max(4, Math.min(100, updateState?.progress_pct || 0))}%` }}
-                      />
-                    </div>
+                    <MdLinearProgress
+                      value={Math.max(4, Math.min(100, updateState?.progress_pct || 0))}
+                      label="应用更新下载进度"
+                      onContainer
+                    />
                   )}
                 </div>
               </div>
@@ -609,6 +680,7 @@ export const App: React.FC = () => {
             {tab === "review" && (
               <ReviewPage
                 videos={videos}
+                vtubers={vtubers}
                 system={system}
                 selectedVideoId={reviewVideoId}
                 onSelectVideo={setReviewVideoId}
@@ -689,7 +761,19 @@ export const App: React.FC = () => {
         />
       )}
 
-      {toast && <div className="md-snackbar">{toast}</div>}
+      {toast && (
+        <div className="md-snackbar" role="status" aria-live="polite">
+          <span>{toast}</span>
+          <button
+            type="button"
+            className="md-snackbar-close"
+            aria-label="关闭通知"
+            onClick={() => setToast("")}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

@@ -50,6 +50,7 @@ class CleanupPolicy(BaseModel):
     max_size_gb: float = Field(default=100.0, gt=0)
     target_watermark_ratio: float = Field(default=0.85, gt=0.1, le=0.99)
     max_age_days: int = Field(default=7, ge=1)
+    delete_archives: bool = False
 
 
 DEFAULT_TITLE_TEMPLATE = "{prefix}{vtuber_name}｜{title_zh}"
@@ -90,6 +91,8 @@ class PublishTemplateCreate(BaseModel):
     desc_template: str = Field(default=DEFAULT_DESC_TEMPLATE, max_length=2000)
     bili_tid: int = Field(default=21)
     bili_tags: list[str] = Field(default_factory=lambda: ["VTuber", "AI熟肉"])
+    bili_season_id: int | None = Field(default=None)
+    bili_section_id: int | None = Field(default=None)
     publish_mode: PublishMode = PublishMode.PRIVATE
     delay_hours: int = Field(default=8, ge=4, le=48)
     is_default: bool = Field(default=False)
@@ -102,6 +105,8 @@ class PublishTemplateUpdate(BaseModel):
     desc_template: str | None = Field(default=None, max_length=2000)
     bili_tid: int | None = None
     bili_tags: list[str] | None = None
+    bili_season_id: int | None = None
+    bili_section_id: int | None = None
     publish_mode: PublishMode | None = None
     delay_hours: int | None = Field(default=None, ge=4, le=48)
     is_default: bool | None = None
@@ -142,6 +147,8 @@ class VtuberCreate(BaseModel):
     badge_text: str = Field(default="", max_length=24)  # 留空则不贴角标
     bili_tid: int = Field(default=21)
     bili_tags: list[str] = Field(default_factory=lambda: ["VTuber", "AI熟肉"])
+    bili_season_id: int | None = Field(default=None)
+    bili_section_id: int | None = Field(default=None)
     max_auto_duration_sec: int = Field(default=2700, ge=60)
     long_video_policy: str = Field(default="subtitle_only")
     allow_repost_confirmed: bool = Field(default=False)
@@ -150,6 +157,7 @@ class VtuberCreate(BaseModel):
     publish_template_id: int | None = Field(default=None)
     avatar_url: str = Field(default="", max_length=1024)  # 频道主页头像（本地缓存于 data/avatars）
     auto_upload: bool = Field(default=False)  # 成品就绪后自动按缓冲模式投稿至 B 站
+    aliases: str = Field(default="", max_length=512)  # 联动检测别名/昵称（逗号分隔）
 
 
 class VtuberUpdate(BaseModel):
@@ -161,6 +169,8 @@ class VtuberUpdate(BaseModel):
     badge_text: str | None = Field(default=None, max_length=24)
     bili_tid: int | None = None
     bili_tags: list[str] | None = None
+    bili_season_id: int | None = None
+    bili_section_id: int | None = None
     max_auto_duration_sec: int | None = Field(default=None, ge=60)
     long_video_policy: str | None = None
     allow_repost_confirmed: bool | None = None
@@ -169,10 +179,14 @@ class VtuberUpdate(BaseModel):
     publish_template_id: int | None = None
     avatar_url: str | None = Field(default=None, max_length=1024)
     auto_upload: bool | None = None
+    aliases: str | None = Field(default=None, max_length=512)
 
 
 class VtuberRecord(VtuberCreate):
     id: int
+    last_poll_at: str = ""
+    last_poll_status: str = ""
+    last_poll_error: str = ""
     created_at: str
     updated_at: str
 
@@ -184,8 +198,18 @@ class VideoRecord(BaseModel):
     vtuber_id: int | None = None
     title_orig: str = ""
     title_zh: str = ""
+    title_zh_raw: str = ""
     desc_orig: str = ""
     desc_zh: str = ""
+    summary_zh_raw: str = ""
+    publish_template_id: int | None = None
+    bili_tid: int | None = None
+    bili_tags: list[str] | None = None
+    bili_season_id: int | None = None
+    bili_section_id: int | None = None
+    collab_vtuber_ids: list[int] | None = None
+    publish_mode: PublishMode | None = None
+    delay_hours: int | None = None
     source_url: str
     published_at: str = ""
     duration_sec: int = 0

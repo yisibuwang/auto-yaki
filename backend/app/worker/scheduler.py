@@ -7,9 +7,10 @@ import threading
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from ..config import AppConfig
+from ..db.models import VideoStatus
 from ..db.repository import Repository
 from ..pipeline.cleaner import DiskCleaner
-from ..pipeline.monitor import YouTubeMonitor
+from ..pipeline.monitor import YouTubeMonitor, format_poll_error, is_live_or_upcoming_error
 from ..pipeline.tool_installer import resolve_tool_executable
 from ..system.proxy import resolve_effective_proxy
 from .runner import EventHub
@@ -107,12 +108,49 @@ class PollScheduler:
                 proxy=proxy,
                 cookies_file=cookies_file,
                 cooldown_minutes=mon["post_stream_cooldown_minutes"],
+                live_recheck_minutes=min(15, max(5, mon["poll_interval_minutes"])),
             )
             summary = monitor.poll_all()
             self.events.publish("monitor.polled", {"discovered": summary, "source": source})
             return summary
         finally:
             self._poll_lock.release()
+
+    def trigger_poll_vtuber(self, vtuber_id: int) -> list[str]:
+        """Poll a single VTuber channel immediately and update its poll health status."""
+        vtuber = self.repo.get_vtuber(vtuber_id)
+        if vtuber is None:
+            raise KeyError("VTuber not found")
+        with self._poll_lock:
+            proxy = resolve_effective_proxy(self.repo)
+            dl_cfg = self.repo.get_setting("download", {}) or {}
+            mon = self.get_monitor_config()
+            yt_dlp_bin = resolve_tool_executable(
+                "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
+            ) or "yt-dlp"
+            in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
+            cookies_file = str(dl_cfg.get("cookies_file") or "")
+            if not cookies_file and in_app_cookies.is_file():
+                cookies_file = str(in_app_cookies)
+            monitor = YouTubeMonitor(
+                self.repo,
+                yt_dlp_bin=yt_dlp_bin,
+                proxy=proxy,
+                cookies_file=cookies_file,
+                cooldown_minutes=mon["post_stream_cooldown_minutes"],
+                live_recheck_minutes=min(15, max(5, mon["poll_interval_minutes"])),
+            )
+            try:
+                discovered = monitor.poll_vtuber(vtuber)
+            except Exception as exc:  # noqa: BLE001
+                friendly = format_poll_error(exc)
+                self.repo.update_vtuber_poll_health(vtuber.id, status="error", error=friendly)
+                raise RuntimeError(friendly) from exc
+            self.events.publish(
+                "monitor.polled",
+                {"discovered": {vtuber.name: discovered}, "source": "single_channel", "vtuber_id": vtuber.id},
+            )
+            return discovered
 
     def trigger_startup_poll_async(
         self,
@@ -132,7 +170,12 @@ class PollScheduler:
             if stop_event is not None and stop_event.is_set():
                 return
             try:
-                if not any(v.enabled for v in self.repo.list_vtubers()):
+                has_enabled_vtb = any(v.enabled for v in self.repo.list_vtubers())
+                has_recoverable_live = any(
+                    v.live_status in {"is_live", "is_upcoming", "post_live"} or is_live_or_upcoming_error(v.error_msg)
+                    for v in self.repo.list_videos(status=VideoStatus.FAILED, limit=500)
+                )
+                if not has_enabled_vtb and not has_recoverable_live:
                     return
                 self.trigger_poll_now(skip_if_busy=True, source="startup")
             except Exception as exc:  # noqa: BLE001 - never crash startup on transient network error

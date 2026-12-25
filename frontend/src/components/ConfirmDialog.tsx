@@ -76,6 +76,8 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const activeRef = useRef<PendingDialog | null>(null);
   const [promptVal, setPromptVal] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
 
   const settle = useCallback((result: unknown) => {
     const prev = activeRef.current;
@@ -132,20 +134,60 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   useEffect(() => {
     if (!active) return;
-    if (active.kind === "prompt") {
-      window.setTimeout(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }, 30);
-    }
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      if (active.kind === "prompt" && inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.select();
+      } else {
+        const focusables = dialogRef.current?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables && focusables.length > 0) {
+          focusables[focusables.length - 1].focus();
+        } else {
+          dialogRef.current?.focus();
+        }
+      }
+    }, 20);
+
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
         settle(active.kind === "confirm" ? false : null);
+        return;
+      }
+      if (ev.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const cur = document.activeElement as HTMLElement | null;
+        if (ev.shiftKey) {
+          if (!cur || cur === first || !dialogRef.current.contains(cur)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (!cur || cur === last || !dialogRef.current.contains(cur)) {
+          ev.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKey);
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [active, settle]);
 
   const tone: DialogTone =
@@ -163,13 +205,21 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             className="md-dialog-scrim"
             onClick={() => settle(active.kind === "confirm" ? false : null)}
           >
-            <div className="md-dialog" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div
+              ref={dialogRef}
+              tabIndex={-1}
+              className="md-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="md-confirm-dialog-title"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="md-row" style={{ gap: 12, alignItems: "flex-start" }}>
                 <span
                   style={{
                     width: 42,
                     height: 42,
-                    borderRadius: 14,
+                    borderRadius: "var(--md-sys-shape-md)",
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
@@ -177,10 +227,12 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     ...iconContainerStyle(tone),
                   }}
                 >
-                  <Icon name={iconName} size={22} />
+                  <Icon name={iconName} size={22} filled />
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <h3 style={{ margin: 0, fontSize: 18, lineHeight: 1.35 }}>{active.opts.title}</h3>
+                  <h3 id="md-confirm-dialog-title" className="md-title-large" style={{ fontSize: 18 }}>
+                    {active.opts.title}
+                  </h3>
                   {active.opts.message && (
                     <p
                       className="md-card-subtitle"
@@ -221,10 +273,12 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   placeholder={active.opts.placeholder || ""}
                   onChange={(e) => setPromptVal(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       const trimmed = promptVal.trim();
-                      settle(trimmed || null);
+                      if (trimmed) {
+                        settle(trimmed);
+                      }
                     }
                   }}
                 />

@@ -1,12 +1,65 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
 import { useDialog } from "../components/ConfirmDialog";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
+import { MdSwitch } from "../components/MdSwitch";
 import { VideoStatusPill } from "../components/StatusPill";
 import { VtuberAvatar } from "../components/VtuberAvatar";
 import { formatDuration } from "../theme/color";
+
+type QueueSortBy =
+  | "created_at"
+  | "updated_at"
+  | "published_at"
+  | "status_priority"
+  | "duration_sec"
+  | "title";
+type QueueSortDir = "desc" | "asc";
+
+const STATUS_PRIORITY_RANK: Record<VideoStatus, number> = {
+  UPLOADING: 1,
+  DOWNLOADING: 2,
+  PROCESSING_AI: 3,
+  COLORING_ASS: 4,
+  RENDERING: 5,
+  POST_PROCESSING: 6,
+  PENDING_REVIEW: 7,
+  QUEUED_AI: 8,
+  QUEUED_DOWNLOAD: 9,
+  WAITING_COOLDOWN: 10,
+  DISCOVERED: 11,
+  FAILED: 12,
+  UPLOADED: 13,
+  SKIPPED: 14,
+  CLEANED: 15,
+};
+
+function parseTimestampMs(raw?: string): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  // Normalize YYYY-MM-DD (no time) safely as UTC start-of-day
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00:00Z` : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function formatShortTime(raw?: string, dateOnly = false): string {
+  const ms = parseTimestampMs(raw);
+  if (!ms) return "-";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const mm = pad(d.getMonth() + 1);
+  const dd = pad(d.getDate());
+  if (dateOnly) {
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+  const nowYear = new Date().getFullYear();
+  const datePart = d.getFullYear() === nowYear ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`;
+  return `${datePart} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 interface Props {
   videos: VideoRecord[];
@@ -53,14 +106,38 @@ export const QueuePage: React.FC<Props> = ({
 }) => {
   const dialog = useDialog();
   const [filter, setFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [vtuberFilter, setVtuberFilter] = useState<string>("all");
+  const [sortBy, setSortBy] = useState<QueueSortBy>(() => {
+    const saved = window.localStorage.getItem("ay_queue_sort_by");
+    if (
+      saved === "created_at" ||
+      saved === "updated_at" ||
+      saved === "published_at" ||
+      saved === "status_priority" ||
+      saved === "duration_sec" ||
+      saved === "title"
+    ) {
+      return saved;
+    }
+    return "created_at";
+  });
+  const [sortDir, setSortDir] = useState<QueueSortDir>(() => {
+    const saved = window.localStorage.getItem("ay_queue_sort_dir");
+    return saved === "asc" ? "asc" : "desc";
+  });
   const [showUrlForm, setShowUrlForm] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [urlVtuberId, setUrlVtuberId] = useState("");
+  const [urlCollabIds, setUrlCollabIds] = useState<number[]>([]);
+  const [urlAllowLiveWait, setUrlAllowLiveWait] = useState(false);
   const [urlTitle, setUrlTitle] = useState("");
   const [submittingUrl, setSubmittingUrl] = useState(false);
   const [showDevImport, setShowDevImport] = useState(false);
   const [expandedErrId, setExpandedErrId] = useState<number | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleExportDiagnostics = async () => {
@@ -74,7 +151,15 @@ export const QueuePage: React.FC<Props> = ({
       setExportingDiag(false);
     }
   };
-  const vtbMap = new Map(vtubers.map((v) => [v.id, v]));
+  const vtbMap = useMemo(() => new Map(vtubers.map((v) => [v.id, v])), [vtubers]);
+
+  useEffect(() => {
+    window.localStorage.setItem("ay_queue_sort_by", sortBy);
+  }, [sortBy]);
+
+  useEffect(() => {
+    window.localStorage.setItem("ay_queue_sort_dir", sortDir);
+  }, [sortDir]);
   const ACTIVE_STATUSES = new Set<VideoStatus>([
     "WAITING_COOLDOWN",
     "QUEUED_DOWNLOAD",
@@ -95,40 +180,264 @@ export const QueuePage: React.FC<Props> = ({
     }
   }, [autoOpenUrlForm, onConsumeAutoOpen]);
 
-  const handleEnqueueUrl = async () => {
+  const handleEnqueueUrl = async (forceAllowLiveWait?: boolean) => {
     const trimmed = urlInput.trim();
     if (!trimmed) {
       onToast("请粘贴要处理的视频链接（如 YouTube 视频链接）");
       return;
     }
+    const allowLive = forceAllowLiveWait ?? urlAllowLiveWait;
     setSubmittingUrl(true);
     try {
       const res = await api.enqueueVideoUrl({
         url: trimmed,
         vtuber_id: urlVtuberId ? Number(urlVtuberId) : null,
         title: urlTitle.trim(),
+        allow_live_wait: allowLive,
+        collab_vtuber_ids: urlCollabIds.length > 0 ? urlCollabIds : undefined,
       });
       setUrlInput("");
       setUrlTitle("");
+      setUrlCollabIds([]);
       setShowUrlForm(false);
       await onRefresh();
       const matchHint = res.matched_vtuber ? `（已绑定 VTB：${res.matched_vtuber}）` : "";
-      onToast(
-        res.requeued
-          ? `已重新入队并开始全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}`
-          : `已加入全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}`
-      );
+      const collabHint =
+        res.collab_vtuber_ids && res.collab_vtuber_ids.length >= 2
+          ? `（已识别 ${res.collab_vtuber_ids.length} 位联动 VTB）`
+          : "";
+      if (res.waiting_live) {
+        onToast(
+          `已托管等待下播：${res.video.title_orig || res.video.video_id}${matchHint}${collabHint}（下播生成回放后将自动下载烤肉）`
+        );
+      } else {
+        onToast(
+          res.requeued
+            ? `已重新入队并开始全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}${collabHint}`
+            : `已加入全自动流程：${res.video.title_orig || res.video.video_id}${matchHint}${collabHint}`
+        );
+      }
     } catch (err) {
-      onToast(`添加失败：${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      const isLiveErr =
+        !allowLive &&
+        (msg.includes("尚未开播") ||
+          msg.includes("正在直播") ||
+          msg.includes("刚结束转码") ||
+          msg.includes("等待回放"));
+      if (isLiveErr) {
+        setSubmittingUrl(false);
+        const ok = await dialog.confirm({
+          title: "检测到未开播 / 直播中视频",
+          message: "该链接当前尚未开播、正在直播或刚结束转码，是否将其加入自动托管等待队列？",
+          details: [
+            "系统将每隔数分钟自动检测一次直播状态",
+            "待直播结束并生成回放后，自动触发下载、听译、分色压制全流程",
+          ],
+          confirmLabel: "一键托管等待下播",
+          cancelLabel: "暂不添加",
+          icon: "refresh",
+        });
+        if (ok) {
+          await handleEnqueueUrl(true);
+        }
+        return;
+      }
+      onToast(`添加失败：${msg}`);
     } finally {
       setSubmittingUrl(false);
     }
   };
 
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const f of FILTERS) {
+      counts[f.id] = f.statuses
+        ? videos.filter((v) => f.statuses!.includes(v.status)).length
+        : videos.length;
+    }
+    return counts;
+  }, [videos]);
+
   const currentFilter = FILTERS.find((f) => f.id === filter);
-  const filtered = currentFilter?.statuses
-    ? videos.filter((v) => currentFilter.statuses!.includes(v.status))
-    : videos;
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = videos.filter((v) => {
+      if (currentFilter?.statuses && !currentFilter.statuses.includes(v.status)) {
+        return false;
+      }
+      if (vtuberFilter === "none") {
+        if (v.vtuber_id != null) return false;
+      } else if (vtuberFilter !== "all") {
+        if (v.vtuber_id !== Number(vtuberFilter)) return false;
+      }
+      if (q) {
+        const vtbName = (v.vtuber_id != null ? vtbMap.get(v.vtuber_id)?.name : "") || "";
+        const hay = `${v.title_zh} ${v.title_orig} ${v.video_id} ${v.bvid} ${vtbName} ${v.error_msg}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === "status_priority") {
+        const ra = STATUS_PRIORITY_RANK[a.status] ?? 99;
+        const rb = STATUS_PRIORITY_RANK[b.status] ?? 99;
+        // For status priority, "desc" means highest priority first (rank 1 -> 15)
+        cmp = sortDir === "desc" ? ra - rb : rb - ra;
+        if (cmp === 0) {
+          cmp = parseTimestampMs(b.updated_at) - parseTimestampMs(a.updated_at);
+        }
+        return cmp !== 0 ? cmp : b.id - a.id;
+      }
+      if (sortBy === "created_at") {
+        cmp = (parseTimestampMs(a.created_at) - parseTimestampMs(b.created_at)) * dir;
+      } else if (sortBy === "updated_at") {
+        cmp = (parseTimestampMs(a.updated_at) - parseTimestampMs(b.updated_at)) * dir;
+      } else if (sortBy === "published_at") {
+        const ta = parseTimestampMs(a.published_at) || parseTimestampMs(a.created_at);
+        const tb = parseTimestampMs(b.published_at) || parseTimestampMs(b.created_at);
+        cmp = (ta - tb) * dir;
+      } else if (sortBy === "duration_sec") {
+        cmp = ((a.duration_sec || 0) - (b.duration_sec || 0)) * dir;
+      } else if (sortBy === "title") {
+        const ta = (a.title_zh || a.title_orig || a.video_id).toLowerCase();
+        const tb = (b.title_zh || b.title_orig || b.video_id).toLowerCase();
+        cmp = ta.localeCompare(tb, "zh-CN") * dir;
+      }
+      return cmp !== 0 ? cmp : (a.id - b.id) * dir;
+    });
+  }, [videos, currentFilter, vtuberFilter, searchQuery, sortBy, sortDir, vtbMap]);
+
+  const hasActiveFilters = filter !== "all" || vtuberFilter !== "all" || searchQuery.trim() !== "";
+
+  useEffect(() => {
+    const validIds = new Set(videos.filter((v) => !ACTIVE_STATUSES.has(v.status)).map((v) => v.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [videos]);
+
+  const selectableFilteredIds = useMemo(
+    () => filtered.filter((v) => !ACTIVE_STATUSES.has(v.status)).map((v) => v.id),
+    [filtered]
+  );
+  const selectableFilteredSet = useMemo(() => new Set(selectableFilteredIds), [selectableFilteredIds]);
+  const visibleSelectedIds = useMemo(
+    () => selectedIds.filter((id) => selectableFilteredSet.has(id)),
+    [selectedIds, selectableFilteredSet]
+  );
+  const allSelected =
+    selectableFilteredIds.length > 0 &&
+    selectableFilteredIds.every((id) => visibleSelectedIds.includes(id));
+  const someSelected = visibleSelectedIds.length > 0 && !allSelected;
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !selectableFilteredSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...selectableFilteredIds])));
+    }
+  };
+
+  const handleOpenFolder = async (v: VideoRecord) => {
+    try {
+      await api.openVideoFolder(v.id);
+    } catch (err) {
+      onToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (visibleSelectedIds.length === 0 || batchDeleting) return;
+    const selectedVideos = filtered.filter((v) => visibleSelectedIds.includes(v.id));
+    const hasLocalFiles = selectedVideos.some(
+      (v) => v.has_local_dir === true || (v.has_local_dir === undefined && Boolean(v.work_dir))
+    );
+    const hasFinishedOrPinned = selectedVideos.some(
+      (v) => (v.status !== "FAILED" && v.status !== "SKIPPED") || v.keep_forever
+    );
+
+    let deleteFiles = false;
+    if (!hasLocalFiles) {
+      const ok = await dialog.confirm({
+        title: "批量移除任务记录",
+        message: `确定从任务队列移除已勾选的 ${selectedVideos.length} 条任务记录吗？`,
+        confirmLabel: "确认删除",
+        tone: "danger",
+        icon: "delete",
+      });
+      if (!ok) return;
+    } else {
+      const choice = await dialog.choose({
+        title: "批量删除任务",
+        message: hasFinishedOrPinned
+          ? `已勾选 ${selectedVideos.length} 条任务（包含已投稿、待审片或永久锁定记录），请选择删除方式：`
+          : `已勾选 ${selectedVideos.length} 条失败/跳过任务，请选择删除方式：`,
+        details: hasFinishedOrPinned
+          ? [
+              "「仅移除记录」仅从队列删除记录，保留本地视频与字幕目录",
+              "「删除记录并清理本地文件」会一并删除这些任务的本地目录（不可撤销）",
+            ]
+          : [
+              "「删除并清理缓存」会同时移除所选任务的本地缓存文件夹（不可撤销）",
+              "「仅移除记录」仅删除队列记录，保留本地缓存文件",
+            ],
+        tone: "danger",
+        icon: "delete",
+        actions: [
+          { id: "cancel", label: "取消", variant: "text" },
+          { id: "records_only", label: "仅移除记录", variant: "outlined" },
+          {
+            id: "with_files",
+            label: hasFinishedOrPinned ? "删除记录并清理本地文件" : "删除并清理缓存",
+            variant: "danger",
+          },
+        ],
+      });
+      if (!choice || choice === "cancel") return;
+      deleteFiles = choice === "with_files";
+    }
+
+    setBatchDeleting(true);
+    try {
+      const res = await api.batchDeleteVideos({
+        video_row_ids: visibleSelectedIds,
+        delete_files: deleteFiles,
+      });
+      const deletedSet = new Set(res.deleted_ids);
+      setSelectedIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      const filesHint =
+        res.files_deleted_ids.length > 0 ? `（其中 ${res.files_deleted_ids.length} 条已清理本地文件夹）` : "";
+      const skippedHint =
+        res.skipped_active_ids.length > 0 ? `，跳过 ${res.skipped_active_ids.length} 条正在执行的任务` : "";
+      onToast(`已批量删除 ${res.deleted_ids.length} 条任务${filesHint}${skippedHint}`);
+      await onRefresh();
+    } catch (err) {
+      onToast(`批量删除失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
+  const handleSortHeaderClick = (col: QueueSortBy) => {
+    if (sortBy === col) {
+      setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    } else {
+      setSortBy(col);
+      setSortDir(col === "title" ? "asc" : "desc");
+    }
+  };
+
+  const sortIndicator = (col: QueueSortBy) =>
+    sortBy === col ? (sortDir === "desc" ? " ↓" : " ↑") : "";
 
   const handleRetry = async (v: VideoRecord, fresh = false) => {
     try {
@@ -265,13 +574,127 @@ export const QueuePage: React.FC<Props> = ({
             <button
               key={f.id}
               type="button"
+              aria-pressed={filter === f.id}
               className={`md-chip ${filter === f.id ? "selected" : ""}`}
               onClick={() => setFilter(f.id)}
             >
               {filter === f.id && <Icon name="check" size={14} />}
               {f.label}
+              <span className="tabular-nums" style={{ opacity: 0.72, fontSize: 11.5 }}>
+                {statusCounts[f.id] ?? 0}
+              </span>
             </button>
           ))}
+        </div>
+      </div>
+
+      {/* Search, VTuber Filter & Multi-mode Sorting Bar */}
+      <div
+        className="md-card outlined md-row-between"
+        style={{ padding: "12px 14px", gap: 10, flexWrap: "wrap", alignItems: "center" }}
+      >
+        <div className="md-row" style={{ flex: 1, minWidth: 240, gap: 8, flexWrap: "wrap" }}>
+          <div style={{ position: "relative", flex: 1, minWidth: 210 }}>
+            <input
+              className="md-input"
+              style={{ width: "100%", paddingRight: searchQuery ? 30 : 12 }}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索标题 / 视频 ID / BVID / VTB / 备注..."
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="md-icon-btn"
+                style={{
+                  position: "absolute",
+                  right: 4,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  width: 24,
+                  height: 24,
+                }}
+                onClick={() => setSearchQuery("")}
+                title="清空搜索"
+              >
+                <Icon name="close" size={14} />
+              </button>
+            )}
+          </div>
+
+          <select
+            className="md-select"
+            style={{ width: 175 }}
+            value={vtuberFilter}
+            onChange={(e) => setVtuberFilter(e.target.value)}
+            title="按 VTB 档案筛选"
+          >
+            <option value="all">全部 VTB 档案</option>
+            <option value="none">未绑定 VTB</option>
+            {vtubers.map((v) => (
+              <option key={v.id} value={String(v.id)}>
+                {v.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="md-row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <select
+            className="md-select"
+            style={{ width: 175 }}
+            value={sortBy}
+            onChange={(e) => {
+              const next = e.target.value as QueueSortBy;
+              setSortBy(next);
+              setSortDir(next === "title" ? "asc" : "desc");
+            }}
+            title="任务列表排序方式"
+          >
+            <option value="created_at">按入队时间排序</option>
+            <option value="updated_at">按最近更新排序</option>
+            <option value="status_priority">按任务状态优先级</option>
+            <option value="published_at">按原视频发布时间</option>
+            <option value="duration_sec">按视频时长排序</option>
+            <option value="title">按标题名称排序</option>
+          </select>
+
+          <button
+            type="button"
+            className="md-btn outlined sm"
+            onClick={() => setSortDir((d) => (d === "desc" ? "asc" : "desc"))}
+            title="切换升序 / 降序"
+          >
+            {sortBy === "status_priority"
+              ? sortDir === "desc"
+                ? "紧急优先 ↓"
+                : "已完成优先 ↑"
+              : sortBy === "title"
+                ? sortDir === "asc"
+                  ? "A→Z ↑"
+                  : "Z→A ↓"
+                : sortDir === "desc"
+                  ? "降序 ↓"
+                  : "升序 ↑"}
+          </button>
+
+          <span className="md-card-subtitle tabular-nums" style={{ whiteSpace: "nowrap" }}>
+            {filtered.length} / {videos.length} 条
+          </span>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="md-btn text sm"
+              onClick={() => {
+                setFilter("all");
+                setVtuberFilter("all");
+                setSearchQuery("");
+              }}
+            >
+              重置筛选
+            </button>
+          )}
         </div>
       </div>
 
@@ -292,13 +715,13 @@ export const QueuePage: React.FC<Props> = ({
                 输入视频链接加入全自动流程
               </h3>
               <p className="md-card-subtitle">
-                自动探测标题、时长与频道归属（自动去重并拦截直播中/私密视频），随即按序执行下载 → AI 听译 → 分色硬压 → 审片。
+                自动探测标题、时长与频道归属（支持未开播/直播中一键托管等待下播，及自动识别联动参与 VTB），随即按序执行下载 → AI 听译 → 分色硬压 → 审片。
               </p>
             </div>
           </div>
 
           <div className="md-grid-3">
-            <label className="md-field" style={{ gridColumn: "span 2" }}>
+            <label className="md-field md-col-span-2">
               <span className="md-field-label">视频链接 *（支持 YouTube 普通视频 / Shorts / 直播回放等链接）</span>
               <input
                 ref={urlInputRef}
@@ -306,7 +729,7 @@ export const QueuePage: React.FC<Props> = ({
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !submittingUrl) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !submittingUrl) {
                     e.preventDefault();
                     handleEnqueueUrl();
                   }
@@ -332,6 +755,53 @@ export const QueuePage: React.FC<Props> = ({
             </label>
           </div>
 
+          {vtubers.length > 1 && (
+            <div className="md-field">
+              <span className="md-field-label">
+                联动参与 VTB（可选；留空则自动根据标题 / 简介 / 别名识别）
+              </span>
+              <div className="md-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                {vtubers.map((v) => {
+                  const selected = urlCollabIds.includes(v.id);
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      aria-pressed={selected}
+                      className={`md-chip ${selected ? "selected" : ""}`}
+                      style={{ height: 28, fontSize: 12 }}
+                      onClick={() =>
+                        setUrlCollabIds((prev) =>
+                          prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]
+                        )
+                      }
+                    >
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: "50%",
+                          background: v.primary_color,
+                          display: "inline-block",
+                        }}
+                      />
+                      {v.name}
+                    </button>
+                  );
+                })}
+                {urlCollabIds.length > 0 && (
+                  <button
+                    type="button"
+                    className="md-btn text sm"
+                    onClick={() => setUrlCollabIds([])}
+                  >
+                    恢复自动识别
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
             <input
               className="md-input"
@@ -340,11 +810,23 @@ export const QueuePage: React.FC<Props> = ({
               onChange={(e) => setUrlTitle(e.target.value)}
               placeholder="可选：自定义原标题（留空自动通过 yt-dlp 获取原视频标题）"
             />
+            <div
+              className="md-row"
+              style={{ gap: 8, fontSize: 12.5, userSelect: "none" }}
+              title="开启后若链接处于未开播/直播中/转码期，将直接加入等待队列并在下播后自动下载"
+            >
+              <MdSwitch
+                checked={urlAllowLiveWait}
+                label="未开播/直播中直接托管等待"
+                onChange={() => setUrlAllowLiveWait((v) => !v)}
+              />
+              <span>未开播/直播中直接托管等待</span>
+            </div>
             <button
               type="button"
               className="md-btn filled"
               disabled={submittingUrl || !urlInput.trim()}
-              onClick={handleEnqueueUrl}
+              onClick={() => handleEnqueueUrl()}
             >
               <Icon
                 name={submittingUrl ? "refresh" : "play"}
@@ -369,6 +851,43 @@ export const QueuePage: React.FC<Props> = ({
       )}
 
       <div className="md-card outlined" style={{ padding: 0, overflowX: "auto" }}>
+        {filtered.length > 0 && (
+          <div
+            className="md-row-between"
+            style={{
+              padding: "12px 16px",
+              borderBottom: "1px solid var(--md-sys-color-outline-variant)",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div className="md-row" style={{ gap: 10, flexWrap: "wrap" }}>
+              <span className="md-card-subtitle tabular-nums" style={{ fontSize: 13 }}>
+                {visibleSelectedIds.length > 0
+                  ? `已勾选 ${visibleSelectedIds.length} / ${selectableFilteredIds.length} 条可删除任务`
+                  : `共 ${filtered.length} 条任务（勾选复选框可批量删除）`}
+              </span>
+              {visibleSelectedIds.length > 0 && (
+                <button
+                  type="button"
+                  className="md-btn text sm"
+                  onClick={() => setSelectedIds((prev) => prev.filter((id) => !selectableFilteredSet.has(id)))}
+                >
+                  取消勾选
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              className="md-btn danger sm"
+              disabled={batchDeleting || visibleSelectedIds.length === 0}
+              onClick={handleBatchDelete}
+            >
+              <Icon name="delete" size={16} />
+              {batchDeleting ? "删除中..." : `批量删除 (${visibleSelectedIds.length})`}
+            </button>
+          </div>
+        )}
         {filtered.length === 0 ? (
           <div style={{ padding: 40, textAlign: "center" }} className="md-card-subtitle">
             当前筛选条件下暂无任务记录。
@@ -377,10 +896,61 @@ export const QueuePage: React.FC<Props> = ({
           <table className="md-table">
             <thead>
               <tr>
-                <th>视频标题 / ID</th>
+                <th style={{ width: 42, textAlign: "center" }}>
+                  <input
+                    type="checkbox"
+                    className="md-checkbox"
+                    aria-label="全选当前列表可删除任务"
+                    title={
+                      selectableFilteredIds.length > 0
+                        ? "全选 / 取消全选当前列表可删除任务"
+                        : "当前列表暂无可删除任务"
+                    }
+                    disabled={selectableFilteredIds.length === 0}
+                    checked={allSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = someSelected;
+                    }}
+                    onChange={toggleSelectAll}
+                  />
+                </th>
+                <th
+                  style={{ cursor: "pointer", userSelect: "none" }}
+                  onClick={() => handleSortHeaderClick("title")}
+                  title="点击按标题排序"
+                >
+                  视频标题 / ID{sortIndicator("title")}
+                </th>
                 <th>VTB</th>
-                <th>时长</th>
-                <th>状态</th>
+                <th
+                  style={{ cursor: "pointer", userSelect: "none" }}
+                  onClick={() => handleSortHeaderClick("duration_sec")}
+                  title="点击按时长排序"
+                >
+                  时长{sortIndicator("duration_sec")}
+                </th>
+                <th
+                  style={{ cursor: "pointer", userSelect: "none" }}
+                  onClick={() => handleSortHeaderClick("status_priority")}
+                  title="点击按任务状态优先级排序"
+                >
+                  状态{sortIndicator("status_priority")}
+                </th>
+                <th
+                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+                  onClick={() =>
+                    handleSortHeaderClick(
+                      sortBy === "updated_at" || sortBy === "published_at" ? sortBy : "created_at"
+                    )
+                  }
+                  title="点击按时间排序"
+                >
+                  {sortBy === "published_at"
+                    ? `发布时间${sortIndicator("published_at")}`
+                    : sortBy === "updated_at"
+                      ? `更新时间${sortIndicator("updated_at")}`
+                      : `入队时间${sortIndicator("created_at")}`}
+                </th>
                 <th>BVID / 备注</th>
                 <th style={{ textAlign: "right" }}>操作</th>
               </tr>
@@ -388,8 +958,25 @@ export const QueuePage: React.FC<Props> = ({
             <tbody>
               {filtered.map((v) => {
                 const vtb = v.vtuber_id != null ? vtbMap.get(v.vtuber_id) : undefined;
+                const canDelete = !ACTIVE_STATUSES.has(v.status);
+                const isChecked = canDelete && visibleSelectedIds.includes(v.id);
+                const hasFolder =
+                  v.has_local_dir === true || (v.has_local_dir === undefined && Boolean(v.work_dir));
                 return (
-                  <tr key={v.id}>
+                  <tr key={v.id} className={isChecked ? "selected" : undefined}>
+                    <td style={{ textAlign: "center" }}>
+                      <input
+                        type="checkbox"
+                        className="md-checkbox"
+                        aria-label={`选择删除 ${v.title_zh || v.title_orig || v.video_id}`}
+                        disabled={!canDelete}
+                        title={
+                          canDelete ? "勾选用于批量删除" : "运行中或排队中的任务请先取消后再删除"
+                        }
+                        checked={isChecked}
+                        onChange={() => toggleSelect(v.id)}
+                      />
+                    </td>
                     <td style={{ maxWidth: 360 }}>
                       <div style={{ fontWeight: 600 }}>{v.title_zh || v.title_orig || v.video_id}</div>
                       {v.source_url.startsWith("http") ? (
@@ -407,31 +994,61 @@ export const QueuePage: React.FC<Props> = ({
                       )}
                     </td>
                     <td>
-                      {vtb ? (
-                        <span className="md-row" style={{ gap: 8 }}>
-                          {vtb.avatar_cached ? (
-                            <VtuberAvatar vtuber={vtb} size={24} />
-                          ) : (
-                            <span
-                              style={{
-                                width: 10,
-                                height: 10,
-                                borderRadius: "50%",
-                                background: vtb.primary_color,
-                                display: "inline-block",
-                              }}
-                            />
-                          )}
-                          {vtb.name}
-                        </span>
-                      ) : (
-                        <span className="md-card-subtitle">-</span>
-                      )}
+                      {(() => {
+                        const guests = (v.collab_vtuber_ids || [])
+                          .filter((cid) => cid !== v.vtuber_id)
+                          .map((cid) => vtbMap.get(cid))
+                          .filter((x): x is Vtuber => Boolean(x));
+                        return (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {vtb ? (
+                              <span className="md-row" style={{ gap: 8 }}>
+                                {vtb.avatar_cached ? (
+                                  <VtuberAvatar vtuber={vtb} size={24} />
+                                ) : (
+                                  <span
+                                    style={{
+                                      width: 10,
+                                      height: 10,
+                                      borderRadius: "50%",
+                                      background: vtb.primary_color,
+                                      display: "inline-block",
+                                    }}
+                                  />
+                                )}
+                                {vtb.name}
+                              </span>
+                            ) : (
+                              <span className="md-card-subtitle">-</span>
+                            )}
+                            {guests.length > 0 && (
+                              <span
+                                className="md-status-pill primary"
+                                style={{ fontSize: 11, padding: "1px 7px", width: "fit-content" }}
+                                title={`联动参与：${guests.map((g) => g.name).join("、")}`}
+                              >
+                                +{guests.length} 联动：{guests.map((g) => g.name).join("、").slice(0, 14)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
-                    <td className="tabular-nums">{formatDuration(v.duration_sec)}</td>
+                    <td className="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                      {formatDuration(v.duration_sec)}
+                    </td>
                     <td>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
-                        <VideoStatusPill status={v.status} />
+                        <VideoStatusPill status={v.status} liveStatus={v.live_status} />
+                        {v.status === "WAITING_COOLDOWN" && v.cooldown_until && (
+                          <span
+                            className="md-status-pill neutral tabular-nums"
+                            style={{ fontSize: 11, padding: "2px 8px" }}
+                            title={`下次自动检测/下载时间：${v.cooldown_until}`}
+                          >
+                            下次检测 · {new Date(v.cooldown_until).toLocaleTimeString()}
+                          </span>
+                        )}
                         {v.status === "FAILED" && v.next_retry_at && (
                           <span
                             className="md-status-pill primary tabular-nums"
@@ -442,6 +1059,24 @@ export const QueuePage: React.FC<Props> = ({
                           </span>
                         )}
                       </div>
+                    </td>
+                    <td
+                      className="tabular-nums"
+                      style={{ whiteSpace: "nowrap", fontSize: 12 }}
+                      title={`入队：${v.created_at || "-"}\n更新：${v.updated_at || "-"}\n原视频发布：${v.published_at || "-"}`}
+                    >
+                      <div>
+                        {sortBy === "published_at"
+                          ? formatShortTime(v.published_at, true)
+                          : sortBy === "updated_at"
+                            ? formatShortTime(v.updated_at)
+                            : formatShortTime(v.created_at)}
+                      </div>
+                      {sortBy !== "published_at" && v.published_at && (
+                        <div className="md-card-subtitle" style={{ fontSize: 11 }}>
+                          发布 {formatShortTime(v.published_at, true)}
+                        </div>
+                      )}
                     </td>
                     <td style={{ maxWidth: 240 }}>
                       {v.bvid ? (
@@ -475,7 +1110,7 @@ export const QueuePage: React.FC<Props> = ({
                     </td>
                     <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                       <div className="md-row" style={{ justifyContent: "flex-end", gap: 6 }}>
-                        {v.status === "PENDING_REVIEW" && (
+                        {v.status === "PENDING_REVIEW" && v.has_video_file !== false && (
                           <button className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
                             审片
                           </button>
@@ -531,11 +1166,23 @@ export const QueuePage: React.FC<Props> = ({
                             )}
                           </>
                         )}
+                        <button
+                          type="button"
+                          className="md-icon-btn"
+                          disabled={!hasFolder}
+                          onClick={() => handleOpenFolder(v)}
+                          title={hasFolder ? "打开当前任务所在文件夹" : "本地任务文件夹尚未创建或已被清理"}
+                          aria-label="打开当前任务所在文件夹"
+                        >
+                          <Icon name="folder" size={16} />
+                        </button>
                         {!ACTIVE_STATUSES.has(v.status) && v.status !== "UPLOADING" && (
                           <button
+                            type="button"
                             className="md-icon-btn"
                             onClick={() => handleDelete(v)}
                             title="删除任务记录"
+                            aria-label="删除任务记录"
                           >
                             <Icon name="delete" size={16} />
                           </button>

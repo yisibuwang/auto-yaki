@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -498,6 +499,8 @@ class UploadRequest(BaseModel):
     source_url: str = Field(min_length=1)
     tid: int = Field(default=21)
     tags: list[str] = Field(default_factory=lambda: ["VTuber", "AI熟肉"])
+    season_id: int | None = Field(default=None)
+    section_id: int | None = Field(default=None)
     publish_mode: PublishMode = PublishMode.PRIVATE
     delay_hours: int = Field(default=8, ge=4, le=48)
     line: str = Field(default="")  # optional biliup line override e.g. bda2 / ws
@@ -553,15 +556,23 @@ class BiliupUploader:
         if req.cover_path is not None and req.cover_path.is_file():
             cmd.extend(["--cover", str(req.cover_path)])
 
+        extra_fields: dict[str, int] = {}
         if req.publish_mode == PublishMode.SCHEDULED:
             base = now_ts if now_ts is not None else int(time.time())
             dtime = base + req.delay_hours * 3600
             cmd.extend(["--dtime", str(dtime)])
         elif req.publish_mode == PublishMode.PRIVATE:
-            # Private / self-only buffer mode where supported via biliup open_elec / delay;
-            # biliup-rs supports `--extra-fields '{"is_only_self": 1}'` for self-only visibility.
-            cmd.extend(["--extra-fields", '{"is_only_self":1}'])
+            # Private / self-only buffer mode via biliup-rs `--extra-fields`.
+            extra_fields["is_only_self"] = 1
         # PublishMode.PUBLIC: omit both --dtime and is_only_self so Bilibili publishes immediately.
+
+        # Pass season_id directly at submit time when targeting the collection's default section;
+        # specific non-default sections (section_id) are attached via Creator Center episodes/add right after upload.
+        if req.season_id and int(req.season_id) > 0 and not (req.section_id and int(req.section_id) > 0):
+            extra_fields["season_id"] = int(req.season_id)
+
+        if extra_fields:
+            cmd.extend(["--extra-fields", json.dumps(extra_fields, separators=(",", ":"))])
 
         cmd.append(str(req.video_path))
         return cmd

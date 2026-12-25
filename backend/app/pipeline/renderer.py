@@ -479,7 +479,7 @@ class VideoRenderer:
                     on_progress=on_progress,
                     cancel_event=cancel_event,
                 )
-            except RenderCancelledError:
+            except BaseException:
                 tmp_out.unlink(missing_ok=True)
                 raise
             if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:

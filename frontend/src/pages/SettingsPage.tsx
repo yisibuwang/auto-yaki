@@ -7,6 +7,7 @@ import type {
   SystemStatus,
 } from "../api/types";
 import { Icon } from "../components/Icon";
+import { MdSwitch } from "../components/MdSwitch";
 
 interface Props {
   system: SystemStatus | null;
@@ -64,7 +65,16 @@ export const SettingsPage: React.FC<Props> = ({
   const [correctionExtraInfo, setCorrectionExtraInfo] = useState("");
   const [chunkMode, setChunkMode] = useState<"auto" | "custom" | "off">("auto");
   const [chunkMinutes, setChunkMinutes] = useState(20);
+
+  // 2a. YouTube download controls (yt-dlp quality, size cap & speed)
   const [maxHeight, setMaxHeight] = useState(1080);
+  const [maxFps, setMaxFps] = useState(0);
+  const [codecPreference, setCodecPreference] = useState<"auto" | "compact" | "h264" | "vp9" | "av1">("auto");
+  const [audioQuality, setAudioQuality] = useState<"best" | "128k">("best");
+  const [maxFilesizeMb, setMaxFilesizeMb] = useState(0);
+  const [concurrentFragments, setConcurrentFragments] = useState(4);
+  const [limitRate, setLimitRate] = useState("");
+  const [dlExtraArgs, setDlExtraArgs] = useState("");
 
   // 2b. Monitor polling interval & post-stream cooldown (hot-reloaded)
   const [pollIntervalMin, setPollIntervalMin] = useState(15);
@@ -143,7 +153,21 @@ export const SettingsPage: React.FC<Props> = ({
         const rt = (s.retry as Record<string, unknown>) || {};
         const nt = (s.notify as Record<string, unknown>) || {};
 
-        setMaxHeight(Number(dl.max_height) || 1080);
+        setMaxHeight(dl.max_height !== undefined ? Number(dl.max_height) : 1080);
+        setMaxFps(dl.max_fps !== undefined ? Number(dl.max_fps) : 0);
+        const cp = String(dl.codec_preference || "auto").toLowerCase();
+        setCodecPreference(
+          cp === "compact" || cp === "h264" || cp === "vp9" || cp === "av1" ? cp : "auto"
+        );
+        setAudioQuality(String(dl.audio_quality || "best").toLowerCase() === "128k" ? "128k" : "best");
+        setMaxFilesizeMb(dl.max_filesize_mb !== undefined ? Math.max(0, Number(dl.max_filesize_mb) || 0) : 0);
+        setConcurrentFragments(
+          dl.concurrent_fragments !== undefined
+            ? Math.max(1, Math.min(16, Number(dl.concurrent_fragments) || 4))
+            : 4
+        );
+        setLimitRate(String(dl.limit_rate || ""));
+        setDlExtraArgs(String(dl.extra_args || ""));
 
         setTranscriptionEngine(String(ai.transcription_engine || "finesub"));
         setAiLanguage(String(ai.language || "ja"));
@@ -207,7 +231,14 @@ export const SettingsPage: React.FC<Props> = ({
       await api.saveSettings({
         download: {
           ...prevDl,
-          max_height: Number(maxHeight) || 1080,
+          max_height: maxHeight <= 0 ? 0 : Math.max(144, Math.min(4320, Math.round(Number(maxHeight) || 1080))),
+          max_fps: maxFps <= 0 ? 0 : Math.max(15, Math.min(120, Math.round(Number(maxFps) || 0))),
+          codec_preference: codecPreference,
+          audio_quality: audioQuality,
+          max_filesize_mb: Math.max(0, Math.min(102400, Math.round(Number(maxFilesizeMb) || 0))),
+          concurrent_fragments: Math.max(1, Math.min(16, Math.round(Number(concurrentFragments) || 4))),
+          limit_rate: limitRate.trim(),
+          extra_args: dlExtraArgs.trim(),
         },
         ai: {
           transcription_engine: transcriptionEngine,
@@ -449,6 +480,10 @@ export const SettingsPage: React.FC<Props> = ({
                       value={globalModel}
                       onChange={(e) => setGlobalModel(e.target.value)}
                     >
+                      {globalModel &&
+                        !selectedProviderSpec.models.some((m) => m.id === globalModel) && (
+                          <option value={globalModel}>{globalModel}（当前配置）</option>
+                        )}
                       {selectedProviderSpec.models.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.label} · {m.id}
@@ -526,6 +561,10 @@ export const SettingsPage: React.FC<Props> = ({
                                   }))
                                 }
                               >
+                                {pair.model &&
+                                  !pSpec.models.some((m) => m.id === pair.model) && (
+                                    <option value={pair.model}>{pair.model}（当前配置）</option>
+                                  )}
                                 {pSpec.models.map((m) => (
                                   <option key={m.id} value={m.id}>
                                     {m.label}
@@ -559,7 +598,7 @@ export const SettingsPage: React.FC<Props> = ({
           <div>
             <h3 className="md-card-title">当前外部引擎为 FineSub CLI</h3>
             <p className="md-card-subtitle">
-              FineSub 纯命令行模式请在下方填写 `--llm-model` 或在 FineSub 工作目录的 `.env` 中配置 API Key；如需严格同步 Nonoka 全局翻译模型，请切换回 Nonoka Sub X。
+              FineSub 纯命令行模式请在下方填写 <code>--llm-model</code> 或在 FineSub 工作目录的 <code>.env</code> 中配置 API Key；如需严格同步 Nonoka 全局翻译模型，请切换回 Nonoka Sub X。
             </p>
           </div>
           <button type="button" className="md-btn tonal sm" onClick={onGoEnvironment}>
@@ -626,10 +665,11 @@ export const SettingsPage: React.FC<Props> = ({
               </div>
 
               <div className="md-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-                <div className="md-segmented">
+                <div className="md-btn-group" role="group" aria-label="超长视频分段策略">
                   <button
                     type="button"
-                    className={`md-segmented-item ${chunkMode === "auto" ? "active" : ""}`}
+                    aria-pressed={chunkMode === "auto"}
+                    className={`md-btn-group-item ${chunkMode === "auto" ? "active" : ""}`}
                     onClick={() => setChunkMode("auto")}
                   >
                     {chunkMode === "auto" && <Icon name="check" size={15} />}
@@ -637,10 +677,13 @@ export const SettingsPage: React.FC<Props> = ({
                   </button>
                   <button
                     type="button"
-                    className={`md-segmented-item ${chunkMode === "custom" ? "active" : ""}`}
+                    aria-pressed={chunkMode === "custom"}
+                    className={`md-btn-group-item ${chunkMode === "custom" ? "active" : ""}`}
                     onClick={() => {
+                      if (chunkMode !== "custom" && (!chunkMinutes || chunkMinutes < 5)) {
+                        setChunkMinutes(autoMin);
+                      }
                       setChunkMode("custom");
-                      setChunkMinutes(autoMin);
                     }}
                   >
                     {chunkMode === "custom" && <Icon name="check" size={15} />}
@@ -648,7 +691,8 @@ export const SettingsPage: React.FC<Props> = ({
                   </button>
                   <button
                     type="button"
-                    className={`md-segmented-item ${chunkMode === "off" ? "active" : ""}`}
+                    aria-pressed={chunkMode === "off"}
+                    className={`md-btn-group-item ${chunkMode === "off" ? "active" : ""}`}
                     onClick={() => setChunkMode("off")}
                   >
                     {chunkMode === "off" && <Icon name="check" size={15} />}
@@ -662,6 +706,7 @@ export const SettingsPage: React.FC<Props> = ({
                       <button
                         key={m}
                         type="button"
+                        aria-pressed={chunkMinutes === m}
                         className={`md-chip ${chunkMinutes === m ? "selected" : ""}`}
                         style={{ height: 28, fontSize: 12 }}
                         onClick={() => setChunkMinutes(m)}
@@ -704,7 +749,7 @@ export const SettingsPage: React.FC<Props> = ({
             </label>
           ) : (
             <label className="md-field">
-              <span className="md-field-label">FineSub `--llm-model` 模型名</span>
+              <span className="md-field-label">FineSub <code>--llm-model</code> 模型名</span>
               <input
                 className="md-input"
                 value={finesubLlmModel}
@@ -784,11 +829,12 @@ export const SettingsPage: React.FC<Props> = ({
             </select>
           </label>
 
-          <label className="md-field">
+          <div className="md-field">
             <span className="md-field-label">说话人分轨模式 / 人数上限</span>
             <div className="md-row" style={{ gap: 8 }}>
               <select
                 className="md-select"
+                aria-label="说话人分轨模式"
                 style={{ flex: 1 }}
                 value={aiDiarization}
                 onChange={(e) => setAiDiarization(e.target.value)}
@@ -802,6 +848,7 @@ export const SettingsPage: React.FC<Props> = ({
                 type="number"
                 min={1}
                 max={32}
+                aria-label="最大说话人数"
                 className="md-input tabular-nums"
                 style={{ width: 96 }}
                 value={aiMaxSpeakers}
@@ -810,16 +857,16 @@ export const SettingsPage: React.FC<Props> = ({
                 title="最大说话人数（1～32），留空自动识别"
               />
             </div>
-          </label>
+          </div>
 
-          <label className="md-field">
+          <div className="md-field">
             <span className="md-field-label">推理设备与性能档位</span>
             <div className="md-row" style={{ gap: 8 }}>
-              <select className="md-select" value={aiDevice} onChange={(e) => setAiDevice(e.target.value)}>
+              <select className="md-select" aria-label="推理设备" value={aiDevice} onChange={(e) => setAiDevice(e.target.value)}>
                 <option value="cuda">CUDA GPU</option>
                 <option value="cpu">CPU</option>
               </select>
-              <select className="md-select" value={aiGpuTier} onChange={(e) => setAiGpuTier(e.target.value)}>
+              <select className="md-select" aria-label="GPU 性能档位" value={aiGpuTier} onChange={(e) => setAiGpuTier(e.target.value)}>
                 <option value="auto">auto（自动检测）</option>
                 <option value="entry">entry（轻量）</option>
                 <option value="standard">standard（标准）</option>
@@ -828,7 +875,7 @@ export const SettingsPage: React.FC<Props> = ({
                 <option value="cpu">cpu</option>
               </select>
             </div>
-          </label>
+          </div>
 
           <label className="md-field">
             <span className="md-field-label">VTB 术语知识库模式</span>
@@ -838,24 +885,11 @@ export const SettingsPage: React.FC<Props> = ({
               <option value="none">none（关闭）</option>
             </select>
           </label>
-
-          <label className="md-field">
-            <span className="md-field-label">下载最高清晰度（yt-dlp）</span>
-            <select
-              className="md-select"
-              value={maxHeight}
-              onChange={(e) => setMaxHeight(Number(e.target.value))}
-            >
-              <option value={1080}>1080p</option>
-              <option value={720}>720p</option>
-              <option value={1440}>1440p</option>
-            </select>
-          </label>
         </div>
 
         <div className="md-grid-2">
           <label className="md-field">
-            <span className="md-field-label">全局翻译风格指引（可选，同步 Nonoka `extra_style`）</span>
+            <span className="md-field-label">全局翻译风格指引（可选，同步 Nonoka <code>extra_style</code>）</span>
             <textarea
               className="md-textarea"
               rows={2}
@@ -865,7 +899,7 @@ export const SettingsPage: React.FC<Props> = ({
             />
           </label>
           <label className="md-field">
-            <span className="md-field-label">全局额外背景说明（可选，同步 Nonoka `extra_info`）</span>
+            <span className="md-field-label">全局额外背景说明（可选，同步 Nonoka <code>extra_info</code>）</span>
             <textarea
               className="md-textarea"
               rows={2}
@@ -889,10 +923,10 @@ export const SettingsPage: React.FC<Props> = ({
               <div style={{ fontWeight: 600 }}>人声分离</div>
               <div className="md-card-subtitle">歌回 / BGM 降噪，听译前剥离伴奏</div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${aiSeparate ? "checked" : ""}`}
-              onClick={() => setAiSeparate(!aiSeparate)}
+            <MdSwitch
+              checked={aiSeparate}
+              label="开启人声分离"
+              onChange={() => setAiSeparate(!aiSeparate)}
             />
           </div>
           {onGoSubtitle && (
@@ -916,10 +950,149 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 3. Monitor Polling Interval & Cooldown (Hot-reloaded) */}
+      {/* 3. YouTube 原视频下载参数与体积控制 */}
+      <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+          <div>
+            <h3 className="md-card-title">3. YouTube 原视频下载参数与体积控制（yt-dlp）</h3>
+            <p className="md-card-subtitle">
+              控制原片清晰度、帧率、编码体积策略、目标大小上限及下载并发/限速；设置上限体积时会自动挑选合适流并逐级回退，避免下载过大原片占满磁盘。
+            </p>
+          </div>
+          <span className="md-status-pill neutral tabular-nums">
+            {maxHeight > 0 ? `≤ ${maxHeight}p` : "最高原画"}
+            {maxFps > 0 ? ` · ≤ ${maxFps}fps` : ""}
+            {maxFilesizeMb > 0 ? ` · ≤ ${maxFilesizeMb} MB` : ""}
+          </span>
+        </div>
+
+        <div className="md-grid-3">
+          <label className="md-field">
+            <span className="md-field-label">最高分辨率</span>
+            <select
+              className="md-select"
+              value={maxHeight}
+              onChange={(e) => setMaxHeight(Number(e.target.value))}
+            >
+              <option value={0}>不限（最高原画）</option>
+              <option value={2160}>2160p（4K）</option>
+              <option value={1440}>1440p（2K）</option>
+              <option value={1080}>1080p（推荐）</option>
+              <option value={720}>720p（省空间 / 快速）</option>
+              <option value={480}>480p（极省流量）</option>
+            </select>
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">最高帧率上限</span>
+            <select
+              className="md-select"
+              value={maxFps}
+              onChange={(e) => setMaxFps(Number(e.target.value))}
+            >
+              <option value={0}>不限（原片帧率）</option>
+              <option value={60}>最高 60 fps</option>
+              <option value={30}>最高 30 fps（杂谈/歌回极省体积）</option>
+            </select>
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">视频编码与体积策略</span>
+            <select
+              className="md-select"
+              value={codecPreference}
+              onChange={(e) =>
+                setCodecPreference(e.target.value as "auto" | "compact" | "h264" | "vp9" | "av1")
+              }
+            >
+              <option value="auto">自动平衡（默认最佳画质）</option>
+              <option value="compact">体积优先（优先小体积 AV1 / VP9）</option>
+              <option value="h264">H.264 / AVC（解码最快、兼容性最佳）</option>
+              <option value="vp9">VP9（画质与体积均衡）</option>
+              <option value="av1">AV1（同画质体积最小）</option>
+            </select>
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">音频流质量</span>
+            <select
+              className="md-select"
+              value={audioQuality}
+              onChange={(e) => setAudioQuality(e.target.value as "best" | "128k")}
+            >
+              <option value="best">最佳音质（推荐，利于 AI 听译）</option>
+              <option value="128k">标准音质（≤128k，进一步省体积）</option>
+            </select>
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">单视频目标体积上限（MB，0=不限）</span>
+            <input
+              type="number"
+              min={0}
+              max={102400}
+              step={100}
+              className="md-input tabular-nums"
+              value={Number.isNaN(maxFilesizeMb) ? "" : maxFilesizeMb}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMaxFilesizeMb(raw === "" ? NaN : Number(raw));
+              }}
+              onBlur={() =>
+                setMaxFilesizeMb((v) =>
+                  Number.isFinite(v) ? Math.max(0, Math.min(102400, Math.round(v))) : 0
+                )
+              }
+              placeholder="0 表示不限，例如 1500"
+            />
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">分片并发数（-N，1～16）</span>
+            <input
+              type="number"
+              min={1}
+              max={16}
+              className="md-input tabular-nums"
+              value={Number.isNaN(concurrentFragments) ? "" : concurrentFragments}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setConcurrentFragments(raw === "" ? NaN : Number(raw));
+              }}
+              onBlur={() =>
+                setConcurrentFragments((v) =>
+                  Number.isFinite(v) ? Math.max(1, Math.min(16, Math.round(v))) : 4
+                )
+              }
+            />
+          </label>
+
+          <label className="md-field">
+            <span className="md-field-label">下载限速（留空不限，如 5M / 10M / 800K）</span>
+            <input
+              className="md-input tabular-nums"
+              value={limitRate}
+              onChange={(e) => setLimitRate(e.target.value)}
+              placeholder="留空不限速，例如 8M"
+            />
+          </label>
+
+          <label className="md-field md-col-span-2">
+            <span className="md-field-label">高级自定义 yt-dlp 参数（可选，自动屏蔽 --exec / -o 等危险项）</span>
+            <input
+              className="md-input"
+              value={dlExtraArgs}
+              onChange={(e) => setDlExtraArgs(e.target.value)}
+              placeholder="例如：--sleep-requests 1 --retries 10（一般留空即可）"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* 4. Monitor Polling Interval & Cooldown (Hot-reloaded) */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
-          <h3 className="md-card-title">3. 追更查询频率与下播缓冲</h3>
+          <h3 className="md-card-title">4. 追更查询频率与下播缓冲</h3>
           <p className="md-card-subtitle">
             自定义自动检查 YouTube 频道新视频的时间间隔，保存后立即动态生效（无需重启软件）。
           </p>
@@ -932,6 +1105,7 @@ export const SettingsPage: React.FC<Props> = ({
                 <button
                   key={m}
                   type="button"
+                  aria-pressed={pollIntervalMin === m}
                   className={`md-chip ${pollIntervalMin === m ? "selected" : ""}`}
                   style={{ height: 30, fontSize: 12 }}
                   onClick={() => setPollIntervalMin(m)}
@@ -961,8 +1135,11 @@ export const SettingsPage: React.FC<Props> = ({
                 max={240}
                 className="md-input tabular-nums"
                 style={{ width: 110 }}
-                value={cooldownMin}
-                onChange={(e) => setCooldownMin(Math.max(0, Math.min(240, Number(e.target.value) || 0)))}
+                value={Number.isNaN(cooldownMin) ? "" : cooldownMin}
+                onChange={(e) => setCooldownMin(e.target.value === "" ? NaN : Number(e.target.value))}
+                onBlur={() =>
+                  setCooldownMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(240, Math.round(v))) : 0))
+                }
               />
               <span className="md-card-subtitle">设为 0 表示下播后立即可抓取</span>
             </div>
@@ -970,10 +1147,10 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 4. Timeouts & Automatic Exponential-Backoff Retry */}
+      {/* 5. Timeouts & Automatic Exponential-Backoff Retry */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <div>
-          <h3 className="md-card-title">4. 任务超时时长与失败自动重试（指数退避）</h3>
+          <h3 className="md-card-title">5. 任务超时时长与失败自动重试（指数退避）</h3>
           <p className="md-card-subtitle">
             下载与压制采用「防卡死超时 + 总时长上限」双保险：只要还在正常产出进度就不会误杀；任意项填 0 表示不限制。
           </p>
@@ -987,8 +1164,11 @@ export const SettingsPage: React.FC<Props> = ({
               min={0}
               max={720}
               className="md-input tabular-nums"
-              value={dlStallMin}
-              onChange={(e) => setDlStallMin(Math.max(0, Number(e.target.value) || 0))}
+              value={Number.isNaN(dlStallMin) ? "" : dlStallMin}
+              onChange={(e) => setDlStallMin(e.target.value === "" ? NaN : Number(e.target.value))}
+              onBlur={() =>
+                setDlStallMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : 0))
+              }
             />
           </label>
           <label className="md-field">
@@ -998,8 +1178,11 @@ export const SettingsPage: React.FC<Props> = ({
               min={0}
               max={2880}
               className="md-input tabular-nums"
-              value={dlMaxMin}
-              onChange={(e) => setDlMaxMin(Math.max(0, Number(e.target.value) || 0))}
+              value={Number.isNaN(dlMaxMin) ? "" : dlMaxMin}
+              onChange={(e) => setDlMaxMin(e.target.value === "" ? NaN : Number(e.target.value))}
+              onBlur={() =>
+                setDlMaxMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(2880, Math.round(v))) : 0))
+              }
             />
           </label>
           <label className="md-field">
@@ -1009,8 +1192,11 @@ export const SettingsPage: React.FC<Props> = ({
               min={0}
               max={2880}
               className="md-input tabular-nums"
-              value={uploadMaxMin}
-              onChange={(e) => setUploadMaxMin(Math.max(0, Number(e.target.value) || 0))}
+              value={Number.isNaN(uploadMaxMin) ? "" : uploadMaxMin}
+              onChange={(e) => setUploadMaxMin(e.target.value === "" ? NaN : Number(e.target.value))}
+              onBlur={() =>
+                setUploadMaxMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(2880, Math.round(v))) : 0))
+              }
             />
           </label>
           <label className="md-field">
@@ -1020,8 +1206,11 @@ export const SettingsPage: React.FC<Props> = ({
               min={0}
               max={720}
               className="md-input tabular-nums"
-              value={renderStallMin}
-              onChange={(e) => setRenderStallMin(Math.max(0, Number(e.target.value) || 0))}
+              value={Number.isNaN(renderStallMin) ? "" : renderStallMin}
+              onChange={(e) => setRenderStallMin(e.target.value === "" ? NaN : Number(e.target.value))}
+              onBlur={() =>
+                setRenderStallMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : 0))
+              }
             />
           </label>
           <label className="md-field">
@@ -1031,8 +1220,11 @@ export const SettingsPage: React.FC<Props> = ({
               min={0}
               max={2880}
               className="md-input tabular-nums"
-              value={renderMaxMin}
-              onChange={(e) => setRenderMaxMin(Math.max(0, Number(e.target.value) || 0))}
+              value={Number.isNaN(renderMaxMin) ? "" : renderMaxMin}
+              onChange={(e) => setRenderMaxMin(e.target.value === "" ? NaN : Number(e.target.value))}
+              onBlur={() =>
+                setRenderMaxMin((v) => (Number.isFinite(v) ? Math.max(0, Math.min(2880, Math.round(v))) : 0))
+              }
             />
           </label>
         </div>
@@ -1053,10 +1245,10 @@ export const SettingsPage: React.FC<Props> = ({
                 遇到网络波动、代理 EOF、503 或云端 14001 时自动按倍增间隔重试（继承 Nonoka 缓存）；为防重复投稿，B 站上传失败不会自动重传。
               </div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${retryEnabled ? "checked" : ""}`}
-              onClick={() => setRetryEnabled(!retryEnabled)}
+            <MdSwitch
+              checked={retryEnabled}
+              label="开启临时失败自动重试"
+              onChange={() => setRetryEnabled(!retryEnabled)}
             />
           </div>
 
@@ -1103,11 +1295,11 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 5. Push Notifications (Review + Bilibili Upload Result) & Windows Autostart */}
+      {/* 6. Push Notifications (Review + Bilibili Upload Result) & Windows Autostart */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="md-row-between" style={{ flexWrap: "wrap" }}>
           <div>
-            <h3 className="md-card-title">5. 审片与 B 站投稿结果推送通知</h3>
+            <h3 className="md-card-title">6. 审片与 B 站投稿结果推送通知</h3>
             <p className="md-card-subtitle">
               支持在成品待审、B 站投稿成功（附 BVID 链接）或投稿失败时自动推送提醒，支持一键测试连通性。
             </p>
@@ -1145,38 +1337,38 @@ export const SettingsPage: React.FC<Props> = ({
               <div style={{ fontWeight: 600, fontSize: 13 }}>进入审片台通知</div>
               <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>附抽样双语字幕</div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${notifyOnReview ? "checked" : ""}`}
-              onClick={() => setNotifyOnReview(!notifyOnReview)}
+            <MdSwitch
+              checked={notifyOnReview}
+              label="进入审片台通知"
+              onChange={() => setNotifyOnReview(!notifyOnReview)}
             />
           </div>
           <div
             className="md-card md-row-between"
-            style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)" }}
+            style={{ padding: "10px 14px", borderRadius: "var(--md-sys-shape-md)", border: "1px solid var(--md-sys-color-outline-variant)" }}
           >
             <div>
               <div style={{ fontWeight: 600, fontSize: 13 }}>B 站投稿成功通知</div>
               <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>附 BVID 与稿件链接</div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${notifyOnUploadSuccess ? "checked" : ""}`}
-              onClick={() => setNotifyOnUploadSuccess(!notifyOnUploadSuccess)}
+            <MdSwitch
+              checked={notifyOnUploadSuccess}
+              label="B 站投稿成功通知"
+              onChange={() => setNotifyOnUploadSuccess(!notifyOnUploadSuccess)}
             />
           </div>
           <div
             className="md-card md-row-between"
-            style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)" }}
+            style={{ padding: "10px 14px", borderRadius: "var(--md-sys-shape-md)", border: "1px solid var(--md-sys-color-outline-variant)" }}
           >
             <div>
               <div style={{ fontWeight: 600, fontSize: 13 }}>B 站投稿失败通知</div>
               <div className="md-card-subtitle" style={{ fontSize: 11.5 }}>第一时间推送失败原因</div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${notifyOnUploadFailure ? "checked" : ""}`}
-              onClick={() => setNotifyOnUploadFailure(!notifyOnUploadFailure)}
+            <MdSwitch
+              checked={notifyOnUploadFailure}
+              label="B 站投稿失败通知"
+              onChange={() => setNotifyOnUploadFailure(!notifyOnUploadFailure)}
             />
           </div>
         </div>
@@ -1187,10 +1379,10 @@ export const SettingsPage: React.FC<Props> = ({
               <div style={{ fontWeight: 600 }}>Windows 开机自启</div>
               <div className="md-card-subtitle">系统登录后自动启动托盘常驻追更（无黑框）</div>
             </div>
-            <button
-              type="button"
-              className={`md-switch ${autostartEnabled ? "checked" : ""}`}
-              onClick={handleToggleAutostart}
+            <MdSwitch
+              checked={autostartEnabled}
+              label="Windows 开机自启"
+              onChange={handleToggleAutostart}
             />
           </div>
         )}

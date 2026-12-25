@@ -30,6 +30,28 @@ export interface BilibiliPartition {
   name: string;
 }
 
+export interface BilibiliSeasonSection {
+  id: number;
+  title: string;
+  ep_count: number;
+}
+
+export interface BilibiliSeason {
+  id: number;
+  title: string;
+  desc: string;
+  cover: string;
+  ep_count: number;
+  sections: BilibiliSeasonSection[];
+  default_section_id: number | null;
+}
+
+export interface BilibiliSeasonsResponse {
+  configured: boolean;
+  seasons: BilibiliSeason[];
+  error: string;
+}
+
 export interface PublishTemplate {
   id: number;
   name: string;
@@ -38,6 +60,8 @@ export interface PublishTemplate {
   desc_template: string;
   bili_tid: number;
   bili_tags: string[];
+  bili_season_id?: number | null;
+  bili_section_id?: number | null;
   publish_mode: PublishMode;
   delay_hours: number;
   is_default: boolean;
@@ -148,6 +172,7 @@ export interface CleanupPolicy {
   max_size_gb: number;
   target_watermark_ratio: number;
   max_age_days: number;
+  delete_archives?: boolean;
 }
 
 export interface NonokaDetection {
@@ -359,6 +384,7 @@ export interface RetrySettings {
 export interface Vtuber {
   id: number;
   name: string;
+  aliases?: string;
   channel_id: string;
   channel_url: string;
   platform: string;
@@ -368,6 +394,8 @@ export interface Vtuber {
   badge_text: string;
   bili_tid: number;
   bili_tags: string[];
+  bili_season_id?: number | null;
+  bili_section_id?: number | null;
   max_auto_duration_sec: number;
   long_video_policy: "subtitle_only" | "skip" | "full";
   allow_repost_confirmed: boolean;
@@ -378,6 +406,9 @@ export interface Vtuber {
   avatar_cached?: boolean;
   avatar_version?: number;
   auto_upload?: boolean;
+  last_poll_at?: string;
+  last_poll_status?: string;
+  last_poll_error?: string;
   created_at: string;
   updated_at: string;
 }
@@ -387,10 +418,20 @@ export interface VideoRecord {
   platform: string;
   video_id: string;
   vtuber_id: number | null;
+  collab_vtuber_ids?: number[] | null;
   title_orig: string;
   title_zh: string;
+  title_zh_raw?: string;
   desc_orig: string;
   desc_zh: string;
+  summary_zh_raw?: string;
+  publish_template_id?: number | null;
+  bili_tid?: number | null;
+  bili_tags?: string[] | null;
+  bili_season_id?: number | null;
+  bili_section_id?: number | null;
+  publish_mode?: PublishMode | null;
+  delay_hours?: number | null;
   source_url: string;
   published_at: string;
   duration_sec: number;
@@ -406,6 +447,8 @@ export interface VideoRecord {
   retry_count?: number;
   next_retry_at?: string;
   error_msg: string;
+  has_local_dir?: boolean;
+  has_video_file?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -424,6 +467,13 @@ export interface NonokaSyncStatus {
   message: string;
 }
 
+export interface CoverSettings {
+  badge_text: string;
+  accent_hex: string;
+  position: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  has_custom_base: boolean;
+}
+
 export interface ReviewBundle {
   video: VideoRecord;
   vtuber: Vtuber | null;
@@ -436,6 +486,7 @@ export interface ReviewBundle {
     "final.srt": boolean;
   };
   nonoka_sync?: NonokaSyncStatus;
+  cover_settings?: CoverSettings;
 }
 
 export interface StorageSummary {
@@ -454,6 +505,7 @@ export interface StorageSummary {
     vtuber_keep_forever: boolean;
     reclaimable_bytes: number;
     archive_bytes: number;
+    has_local_dir?: boolean;
     updated_at: string;
   }>;
 }
