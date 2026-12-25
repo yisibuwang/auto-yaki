@@ -393,7 +393,7 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
       </div>
 
       {/* Per-Video Storage Table */}
-      <div className="md-card outlined" style={{ padding: 0, overflowX: "auto" }}>
+      <div className="md-card outlined" style={{ padding: 0, overflow: "hidden" }}>
         <div
           className="md-row-between"
           style={{
@@ -453,7 +453,8 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
             当前没有占用磁盘空间的视频缓存或归档字幕记录。
           </div>
         ) : (
-          <table className="md-table">
+          <div style={{ overflowX: "auto" }}>
+          <table className="md-table compact">
             <thead>
               <tr>
                 <th style={{ width: 42, textAlign: "center" }}>
@@ -544,7 +545,7 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
                         )}
                         <button
                           type="button"
-                          className="md-icon-btn"
+                          className="md-icon-btn sm"
                           disabled={item.has_local_dir === false}
                           onClick={() => handleOpenFolder(item.video_row_id)}
                           title="打开视频任务所在文件夹"
@@ -559,6 +560,7 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
               })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
     </div>

@@ -850,7 +850,7 @@ export const QueuePage: React.FC<Props> = ({
         />
       )}
 
-      <div className="md-card outlined" style={{ padding: 0, overflowX: "auto" }}>
+      <div className="md-card outlined" style={{ padding: 0, overflow: "hidden" }}>
         {filtered.length > 0 && (
           <div
             className="md-row-between"
@@ -893,10 +893,21 @@ export const QueuePage: React.FC<Props> = ({
             当前筛选条件下暂无任务记录。
           </div>
         ) : (
-          <table className="md-table">
+          <div style={{ overflowX: "auto" }}>
+          <table className="md-table compact" style={{ tableLayout: "fixed", minWidth: 960 }}>
+            <colgroup>
+              <col style={{ width: 38 }} />
+              <col />
+              <col style={{ width: 152 }} />
+              <col style={{ width: 64 }} />
+              <col style={{ width: 112 }} />
+              <col style={{ width: 88 }} />
+              <col style={{ width: 132 }} />
+              <col style={{ width: 204 }} />
+            </colgroup>
             <thead>
               <tr>
-                <th style={{ width: 42, textAlign: "center" }}>
+                <th style={{ textAlign: "center" }}>
                   <input
                     type="checkbox"
                     className="md-checkbox"
@@ -962,13 +973,14 @@ export const QueuePage: React.FC<Props> = ({
                 const isChecked = canDelete && visibleSelectedIds.includes(v.id);
                 const hasFolder =
                   v.has_local_dir === true || (v.has_local_dir === undefined && Boolean(v.work_dir));
+                const displayTitle = v.title_zh || v.title_orig || v.video_id;
                 return (
                   <tr key={v.id} className={isChecked ? "selected" : undefined}>
                     <td style={{ textAlign: "center" }}>
                       <input
                         type="checkbox"
                         className="md-checkbox"
-                        aria-label={`选择删除 ${v.title_zh || v.title_orig || v.video_id}`}
+                        aria-label={`选择删除 ${displayTitle}`}
                         disabled={!canDelete}
                         title={
                           canDelete ? "勾选用于批量删除" : "运行中或排队中的任务请先取消后再删除"
@@ -977,85 +989,145 @@ export const QueuePage: React.FC<Props> = ({
                         onChange={() => toggleSelect(v.id)}
                       />
                     </td>
-                    <td style={{ maxWidth: 360 }}>
-                      <div style={{ fontWeight: 600 }}>{v.title_zh || v.title_orig || v.video_id}</div>
+                    <td style={{ overflow: "hidden" }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          lineHeight: 1.4,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                          wordBreak: "break-word",
+                        }}
+                        title={displayTitle}
+                      >
+                        {displayTitle}
+                      </div>
                       {v.source_url.startsWith("http") ? (
                         <a
                           href={v.source_url}
                           target="_blank"
                           rel="noreferrer"
                           className="md-card-subtitle"
-                          style={{ textDecoration: "none" }}
+                          style={{
+                            textDecoration: "none",
+                            display: "inline-block",
+                            whiteSpace: "nowrap",
+                            marginTop: 2,
+                          }}
                         >
                           {v.video_id} ↗
                         </a>
                       ) : (
-                        <span className="md-card-subtitle">本地测试 · {v.video_id}</span>
+                        <span
+                          className="md-card-subtitle"
+                          style={{ display: "inline-block", whiteSpace: "nowrap", marginTop: 2 }}
+                        >
+                          本地测试 · {v.video_id}
+                        </span>
                       )}
                     </td>
-                    <td>
+                    <td style={{ overflow: "hidden" }}>
                       {(() => {
                         const guests = (v.collab_vtuber_ids || [])
                           .filter((cid) => cid !== v.vtuber_id)
                           .map((cid) => vtbMap.get(cid))
                           .filter((x): x is Vtuber => Boolean(x));
+                        const guestNames = guests.map((g) => g.name).join("、");
                         return (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                             {vtb ? (
-                              <span className="md-row" style={{ gap: 8 }}>
+                              <div
+                                className="md-row"
+                                style={{ gap: 6, minWidth: 0 }}
+                                title={vtb.name}
+                              >
                                 {vtb.avatar_cached ? (
-                                  <VtuberAvatar vtuber={vtb} size={24} />
+                                  <VtuberAvatar vtuber={vtb} size={22} />
                                 ) : (
                                   <span
                                     style={{
-                                      width: 10,
-                                      height: 10,
+                                      width: 9,
+                                      height: 9,
                                       borderRadius: "50%",
                                       background: vtb.primary_color,
                                       display: "inline-block",
+                                      flexShrink: 0,
                                     }}
                                   />
                                 )}
-                                {vtb.name}
-                              </span>
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    minWidth: 0,
+                                    flex: 1,
+                                    fontSize: 13,
+                                  }}
+                                >
+                                  {vtb.name}
+                                </span>
+                              </div>
                             ) : (
                               <span className="md-card-subtitle">-</span>
                             )}
                             {guests.length > 0 && (
                               <span
                                 className="md-status-pill primary"
-                                style={{ fontSize: 11, padding: "1px 7px", width: "fit-content" }}
-                                title={`联动参与：${guests.map((g) => g.name).join("、")}`}
+                                style={{
+                                  fontSize: 11,
+                                  height: 22,
+                                  padding: "0 7px",
+                                  maxWidth: "100%",
+                                  width: "fit-content",
+                                  minWidth: 0,
+                                }}
+                                title={`联动参与：${guestNames}`}
                               >
-                                +{guests.length} 联动：{guests.map((g) => g.name).join("、").slice(0, 14)}
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  +{guests.length} 联动 · {guestNames}
+                                </span>
                               </span>
                             )}
                           </div>
                         );
                       })()}
                     </td>
-                    <td className="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                    <td className="tabular-nums" style={{ whiteSpace: "nowrap", fontSize: 13 }}>
                       {formatDuration(v.duration_sec)}
                     </td>
-                    <td>
+                    <td style={{ overflow: "hidden" }}>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
                         <VideoStatusPill status={v.status} liveStatus={v.live_status} />
                         {v.status === "WAITING_COOLDOWN" && v.cooldown_until && (
                           <span
                             className="md-status-pill neutral tabular-nums"
-                            style={{ fontSize: 11, padding: "2px 8px" }}
+                            style={{ fontSize: 11, height: 22, padding: "0 7px", maxWidth: "100%" }}
                             title={`下次自动检测/下载时间：${v.cooldown_until}`}
                           >
-                            下次检测 · {new Date(v.cooldown_until).toLocaleTimeString()}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              下次 · {new Date(v.cooldown_until).toLocaleTimeString()}
+                            </span>
                           </span>
                         )}
                         {v.status === "FAILED" && v.next_retry_at && (
                           <span
                             className="md-status-pill primary tabular-nums"
-                            style={{ fontSize: 11, padding: "2px 8px" }}
+                            style={{ fontSize: 11, height: 22, padding: "0 7px", maxWidth: "100%" }}
                             title={`自动指数退避重试排程时间：${v.next_retry_at}`}
                           >
-                            自动重试 #{v.retry_count || 1} · {new Date(v.next_retry_at).toLocaleTimeString()}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              重试 #{v.retry_count || 1} · {new Date(v.next_retry_at).toLocaleTimeString()}
+                            </span>
                           </span>
                         )}
                       </div>
@@ -1078,9 +1150,17 @@ export const QueuePage: React.FC<Props> = ({
                         </div>
                       )}
                     </td>
-                    <td style={{ maxWidth: 240 }}>
+                    <td style={{ overflow: "hidden" }}>
                       {v.bvid ? (
-                        <span className="md-status-pill success tabular-nums">{v.bvid}</span>
+                        <span
+                          className="md-status-pill success tabular-nums"
+                          style={{ maxWidth: "100%", fontSize: 11.5, padding: "0 8px" }}
+                          title={v.bvid}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {v.bvid}
+                          </span>
+                        </span>
                       ) : v.error_msg ? (
                         <button
                           type="button"
@@ -1094,13 +1174,14 @@ export const QueuePage: React.FC<Props> = ({
                             border: "none",
                             padding: 0,
                             cursor: "pointer",
+                            width: "100%",
                             maxWidth: "100%",
                             overflow: expandedErrId === v.id ? "visible" : "hidden",
                             textOverflow: expandedErrId === v.id ? "clip" : "ellipsis",
                             whiteSpace: expandedErrId === v.id ? "pre-wrap" : "nowrap",
                             wordBreak: "break-word",
                           }}
-                          title="点击展开/收起完整说明"
+                          title={`${v.error_msg}（点击展开/收起）`}
                         >
                           {v.error_msg}
                         </button>
@@ -1108,8 +1189,8 @@ export const QueuePage: React.FC<Props> = ({
                         <span className="md-card-subtitle">-</span>
                       )}
                     </td>
-                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                      <div className="md-row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                    <td style={{ textAlign: "right" }}>
+                      <div className="md-row" style={{ justifyContent: "flex-end", gap: 4, flexWrap: "wrap" }}>
                         {v.status === "PENDING_REVIEW" && v.has_video_file !== false && (
                           <button className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
                             审片
@@ -1168,7 +1249,7 @@ export const QueuePage: React.FC<Props> = ({
                         )}
                         <button
                           type="button"
-                          className="md-icon-btn"
+                          className="md-icon-btn sm"
                           disabled={!hasFolder}
                           onClick={() => handleOpenFolder(v)}
                           title={hasFolder ? "打开当前任务所在文件夹" : "本地任务文件夹尚未创建或已被清理"}
@@ -1179,7 +1260,7 @@ export const QueuePage: React.FC<Props> = ({
                         {!ACTIVE_STATUSES.has(v.status) && v.status !== "UPLOADING" && (
                           <button
                             type="button"
-                            className="md-icon-btn"
+                            className="md-icon-btn sm"
                             onClick={() => handleDelete(v)}
                             title="删除任务记录"
                             aria-label="删除任务记录"
@@ -1194,6 +1275,7 @@ export const QueuePage: React.FC<Props> = ({
               })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
     </div>
