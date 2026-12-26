@@ -455,9 +455,9 @@ def test_developer_mode_gate_and_local_video_import_workflow(tmp_path: Path) -> 
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
 
-    # 1) Default status reports V1.2 and developer_mode=False
+    # 1) Default status reports V1.3 and developer_mode=False
     st0 = client.get("/api/system/status").json()
-    assert st0["app_version"] == "V1.2"
+    assert st0["app_version"] == "V1.3"
     assert st0["developer_mode"] is False
     assert st0["onboarding"] == {"dep_check_dismissed": False}
 
@@ -662,7 +662,7 @@ def test_github_update_checker_and_downloader_cookies_ffmpeg_location(
     client = TestClient(app)
     api_resp = client.get("/api/system/check-update")
     assert api_resp.status_code == 200
-    assert api_resp.json()["current_version"] == "V1.2"
+    assert api_resp.json()["current_version"] == "V1.3"
 
     # 3) Verify downloader bugfix: standalone cookies & managed ffmpeg_bin pass flags even without PO token
     fake_cookies = tmp_path / "youtube_cookies.txt"

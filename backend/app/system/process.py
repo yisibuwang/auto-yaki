@@ -32,33 +32,41 @@ def _dedup_procs(procs: Iterable[Any]) -> list[Any]:
     return result
 
 
+def _kill_pid_windows_taskkill(pid: int, timeout_sec: float = 3.0) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(1.0, float(timeout_sec)),
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def terminate_process_tree(proc: subprocess.Popen[Any], *, timeout_sec: float = 3.0) -> None:
     """Terminate a subprocess and all of its descendants cleanly across Windows and POSIX."""
+    # Avoid PID reuse hazards when the process has already been reaped
+    if proc.poll() is not None:
+        return
     pid = getattr(proc, "pid", None)
     if not pid:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
         return
 
     try:
         import psutil
     except ImportError:
         if sys.platform == "win32":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=max(1.0, float(timeout_sec)),
-                    check=False,
-                    **hidden_subprocess_kwargs(),
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            return
+            _kill_pid_windows_taskkill(int(pid), timeout_sec=timeout_sec)
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -82,12 +90,21 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, timeout_sec: float = 
                 pass
         return
     except psutil.AccessDenied:
+        if sys.platform == "win32":
+            _kill_pid_windows_taskkill(int(pid), timeout_sec=timeout_sec)
         if proc.poll() is None:
             try:
-                proc.terminate()
+                proc.kill()
             except OSError:
                 pass
         return
+
+    # On Windows, suspend parent before snapshotting children so it cannot spawn orphan grandchildren mid-kill
+    if sys.platform == "win32":
+        try:
+            parent.suspend()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
 
     try:
         children = parent.children(recursive=True)
@@ -119,7 +136,9 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, timeout_sec: float = 
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 pass
         if alive:
-            psutil.wait_procs(alive, timeout=1.0)
+            _gone2, still_alive = psutil.wait_procs(alive, timeout=1.0)
+            if still_alive:
+                _kill_pid_windows_taskkill(int(pid), timeout_sec=2.0)
         return
 
     targets = _dedup_procs([*reversed(children), parent])
@@ -136,3 +155,56 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, timeout_sec: float = 
             pass
     if alive:
         psutil.wait_procs(alive, timeout=1.0)
+
+
+def run_subprocess_tree(
+    cmd: list[str],
+    *,
+    timeout: float | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    encoding: str = "utf-8",
+    errors: str = "replace",
+    extra_kwargs: dict[str, Any] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with full process-tree termination on timeout (prevents Windows pipe hangs)."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": encoding,
+        "errors": errors,
+        "cwd": cwd,
+        "env": env,
+        **hidden_subprocess_kwargs(),
+    }
+    if extra_kwargs:
+        kwargs.update(extra_kwargs)
+
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        terminate_process_tree(proc, timeout_sec=3.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise exc
+    except BaseException:
+        terminate_process_tree(proc, timeout_sec=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise

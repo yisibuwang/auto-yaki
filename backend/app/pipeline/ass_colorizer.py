@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping
+import math
+import re
+from typing import Any, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
+
+_ASS_OVERRIDE_SPLIT_RE = re.compile(r"(\{[^{}]*\})")
 
 ASS_FORMAT_HEADER = (
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
@@ -27,9 +31,17 @@ def hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
     return f"&H{a:02X}{b:02X}{g:02X}{r:02X}"
 
 
+def _safe_ts(seconds: Any) -> float:
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
 def format_ass_timestamp(seconds: float) -> str:
     """Format seconds as `H:MM:SS.cc` (centiseconds)."""
-    total_cs = max(0, int(round(seconds * 100)))
+    total_cs = max(0, int(round(_safe_ts(seconds) * 100)))
     cs = total_cs % 100
     total_sec = total_cs // 100
     sec = total_sec % 60
@@ -41,7 +53,7 @@ def format_ass_timestamp(seconds: float) -> str:
 
 def format_srt_timestamp(seconds: float) -> str:
     """Format seconds as `HH:MM:SS,mmm`."""
-    total_ms = max(0, int(round(seconds * 1000)))
+    total_ms = max(0, int(round(_safe_ts(seconds) * 1000)))
     ms = total_ms % 1000
     total_sec = total_ms // 1000
     sec = total_sec % 60
@@ -51,15 +63,53 @@ def format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{sec:02d},{ms:03d}"
 
 
-def _escape_ass_text(text: str) -> str:
+def _escape_ass_text(text: str, *, preserve_override_tags: bool = False) -> str:
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if preserve_override_tags:
+        parts: list[str] = []
+        for idx, chunk in enumerate(_ASS_OVERRIDE_SPLIT_RE.split(normalized)):
+            if not chunk:
+                continue
+            if idx % 2 == 1 and chunk.startswith("{") and chunk.endswith("}"):
+                parts.append(chunk.replace("\n", ""))
+            else:
+                parts.append(chunk.replace("{", r"\{").replace("}", r"\}").replace("\n", r"\N"))
+        return "".join(parts).strip()
     return (
-        text.replace("\\", r"\\")
+        normalized.replace("\\", r"\\")
         .replace("{", r"\{")
         .replace("}", r"\}")
-        .replace("\r\n", r"\N")
         .replace("\n", r"\N")
         .strip()
     )
+
+
+def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_style_token(raw: Any, fallback: str) -> str:
+    cleaned = str(raw or "").replace(",", " ").replace("\r", " ").replace("\n", " ").strip()
+    return cleaned or fallback
+
+
+def _build_safe_speaker_key_map(keys: Sequence[str]) -> dict[str, str]:
+    """Map arbitrary track IDs to collision-free ASS style key tokens."""
+    mapping: dict[str, str] = {}
+    used: set[str] = set()
+    for raw_key in keys:
+        base = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(raw_key)) or "trk"
+        cand = base
+        suffix = 2
+        while cand.lower() in used:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        used.add(cand.lower())
+        mapping[str(raw_key)] = cand
+    return mapping
 
 
 class LaneStyle(BaseModel):
@@ -158,10 +208,10 @@ class StyleProfile(BaseModel):
             zh_lane = LaneStyle(
                 visible=True,
                 font=self.font_cn,
-                fontsize=self.fontsize_cn,
+                fontsize=_clamp_int(self.fontsize_cn, 62, 12, 180),
                 bold=True,
                 alignment=2,
-                margin_v=self.margin_v_cn,
+                margin_v=_clamp_int(self.margin_v_cn, 36, 0, 600),
                 margin_lr=40,
                 text_color_mode="oshi" if use_oshi_text else "fixed",
                 text_color="#FFFFFF",
@@ -173,19 +223,20 @@ class StyleProfile(BaseModel):
             )
 
         if self.ja is not None:
-            ja_lane = self.ja
-            if show_source_lane is False and self.ja.visible:
-                # Honor explicit caller override only when granular `ja` was not explicitly saved
-                ja_lane = self.ja
+            ja_lane = (
+                self.ja.model_copy(update={"visible": bool(show_source_lane)})
+                if show_source_lane is not None
+                else self.ja
+            )
         else:
             use_oshi_text = self.color_mode == "primary"
             ja_lane = LaneStyle(
                 visible=True if show_source_lane is None else bool(show_source_lane),
                 font=self.font_jp,
-                fontsize=self.fontsize_jp,
+                fontsize=_clamp_int(self.fontsize_jp, 38, 12, 180),
                 bold=False,
                 alignment=2,
-                margin_v=self.margin_v_jp,
+                margin_v=_clamp_int(self.margin_v_jp, 104, 0, 600),
                 margin_lr=40,
                 text_color_mode="oshi" if use_oshi_text else "fixed",
                 text_color="#FFFFFF",
@@ -201,7 +252,7 @@ class StyleProfile(BaseModel):
 def _safe_ass_color(hex_color: str, fallback_hex: str, alpha: int = 0) -> str:
     try:
         return hex_to_ass_color(hex_color, alpha=alpha)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         return hex_to_ass_color(fallback_hex, alpha=alpha)
 
 
@@ -223,8 +274,9 @@ def _build_lane_style_line(name: str, lane: LaneStyle, *, accent_hex: str) -> st
     underline_flag = -1 if lane.underline else 0
     strike_flag = -1 if lane.strikeout else 0
     spacing_str = f"{lane.spacing:g}" if lane.spacing != 0 else "0"
+    safe_font = (lane.font or "Noto Sans SC").replace(",", " ").replace("\r", " ").replace("\n", " ").strip() or "Noto Sans SC"
     return (
-        f"Style: {name},{lane.font},{lane.fontsize},{primary},&H000000FF,{outline_col},{back_col},"
+        f"Style: {name},{safe_font},{lane.fontsize},{primary},&H000000FF,{outline_col},{back_col},"
         f"{bold_flag},{italic_flag},{underline_flag},{strike_flag},100,100,{spacing_str},0,1,"
         f"{lane.outline:.1f},{lane.shadow:.1f},{lane.alignment},{lane.margin_lr},{lane.margin_lr},{lane.margin_v},1"
     )
@@ -251,8 +303,9 @@ def build_styles_section(
     _add_pair("Main_CN", "Main_JP", primary_color)
     _add_pair("Guest_CN", "Guest_JP", secondary_color)
 
+    key_map = _build_safe_speaker_key_map(list((extra_speaker_colors or {}).keys()))
     for style_key, color_hex in (extra_speaker_colors or {}).items():
-        safe_key = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in style_key)
+        safe_key = key_map[str(style_key)]
         _add_pair(f"Spk_{safe_key}_CN", f"Spk_{safe_key}_JP", color_hex)
 
     return "\n".join(lines) + "\n"
@@ -279,6 +332,7 @@ def colorize_document(
     extra_colors: dict[str, str] = {}
     for track_id, (_disp, color_hex) in (track_speaker_colors or {}).items():
         extra_colors[track_id] = color_hex
+    key_map = _build_safe_speaker_key_map(list(extra_colors.keys()))
 
     generated_styles = build_styles_section(
         primary_color=primary_color,
@@ -293,7 +347,7 @@ def colorize_document(
         if ln.startswith("Style:")
     }
     preserved_lines: list[str] = []
-    for raw_ln in str(document.get("styles") or "").splitlines():
+    for raw_ln in str(document.get("styles") or "").lstrip("\ufeff").splitlines():
         if raw_ln.startswith("Style:"):
             sname = raw_ln.split(":", 1)[1].split(",", 1)[0].strip()
             if sname and sname not in generated_names:
@@ -316,7 +370,7 @@ def colorize_document(
             continue
         if track_speaker_colors and tid in track_speaker_colors:
             disp_name, _color = track_speaker_colors[tid]
-            safe_key = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in tid)
+            safe_key = key_map.get(tid) or "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in tid)
             track["name"] = disp_name
             cn_style, jp_style = f"Spk_{safe_key}_CN", f"Spk_{safe_key}_JP"
         else:
@@ -327,38 +381,70 @@ def colorize_document(
     return updated
 
 
+def _normalize_styles_block(raw_styles: str, profile: StyleProfile) -> str:
+    cleaned = (raw_styles or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return build_styles_section(primary_color="#FF7EB6", profile=profile).strip()
+    lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    has_section = any(ln.strip().lower() == "[v4+ styles]" for ln in lines)
+    has_format = any(ln.strip().lower().startswith("format:") for ln in lines)
+    if has_section and has_format:
+        return "\n".join(lines)
+    style_lines = [ln for ln in lines if ln.strip().startswith("Style:")]
+    if not style_lines:
+        return build_styles_section(primary_color="#FF7EB6", profile=profile).strip()
+    return "\n".join(["[V4+ Styles]", ASS_FORMAT_HEADER, *style_lines])
+
+
 def render_document_to_ass(
     document: Mapping[str, Any],
     *,
     title: str = "Auto-Yaki Subtitles",
     profile: StyleProfile | None = None,
+    preserve_override_tags: bool = False,
 ) -> str:
     """Compile a colorized Nonoka EditDocument into a complete `.ass` script."""
     prof = profile or StyleProfile()
-    styles_block = str(document.get("styles") or "").strip()
-    if not styles_block:
-        styles_block = build_styles_section(primary_color="#FF7EB6", profile=prof).strip()
+    styles_block = _normalize_styles_block(str(document.get("styles") or ""), prof)
 
     events: list[tuple[float, int, str]] = []
 
-    def _collect(segments: list[Mapping[str, Any]], meta: Mapping[str, Any], track_order: int) -> None:
+    def _collect(
+        segments: list[Mapping[str, Any]],
+        meta: Mapping[str, Any],
+        track_order: int,
+        *,
+        is_ocr: bool = False,
+    ) -> None:
         zh_meta = meta.get("zh") or {}
         ja_meta = meta.get("ja") or {}
         zh_hidden = bool(zh_meta.get("hidden", False))
         ja_hidden = bool(ja_meta.get("hidden", False))
-        zh_style = str(zh_meta.get("style") or "Main_CN")
-        ja_style = str(ja_meta.get("style") or "Main_JP")
-        speaker_name = str(meta.get("name") or "").replace(",", " ")
+        zh_style = _sanitize_style_token(zh_meta.get("style"), "Main_CN")
+        ja_style = _sanitize_style_token(ja_meta.get("style"), "Main_JP")
+        speaker_name = (
+            str(meta.get("name") or "")
+            .replace(",", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .strip()
+        )
+        keep_tags = preserve_override_tags or is_ocr
 
         for seg in segments:
-            t0 = float(seg.get("t0", 0.0))
-            t1 = float(seg.get("t1", t0))
-            if t1 <= t0:
+            if not isinstance(seg, Mapping):
+                continue
+            try:
+                t0 = float(seg.get("t0", 0.0))
+                t1 = float(seg.get("t1", t0))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
                 continue
             start_s = format_ass_timestamp(t0)
             end_s = format_ass_timestamp(t1)
-            ja_text = _escape_ass_text(str(seg.get("ja") or ""))
-            zh_text = _escape_ass_text(str(seg.get("zh") or ""))
+            ja_text = _escape_ass_text(str(seg.get("ja") or ""), preserve_override_tags=keep_tags)
+            zh_text = _escape_ass_text(str(seg.get("zh") or ""), preserve_override_tags=keep_tags)
 
             if not ja_hidden and ja_text:
                 events.append(
@@ -379,14 +465,16 @@ def render_document_to_ass(
 
     _collect(list(document.get("subtitles") or []), document.get("track_meta") or {}, 0)
     for idx, track in enumerate(document.get("tracks") or [], start=1):
-        _collect(list(track.get("segs") or []), track, idx)
+        tid = str(track.get("id") or "")
+        _collect(list(track.get("segs") or []), track, idx, is_ocr=tid.startswith("ocr"))
 
     events.sort(key=lambda item: (item[0], item[1]))
 
+    safe_title = (title or "Auto-Yaki Subtitles").replace("\r", " ").replace("\n", " ").strip() or "Auto-Yaki Subtitles"
     header = "\n".join(
         [
             "[Script Info]",
-            f"Title: {title}",
+            f"Title: {safe_title}",
             "ScriptType: v4.00+",
             "WrapStyle: 0",
             "ScaledBorderAndShadow: yes",
@@ -407,17 +495,29 @@ def render_document_to_srt(document: Mapping[str, Any], *, bilingual: bool = Tru
     """Compile a Nonoka EditDocument into a standard UTF-8 `.srt` subtitle file."""
     rows: list[tuple[float, float, str, str]] = []
 
-    def _gather(segments: list[Mapping[str, Any]]) -> None:
+    def _gather(segments: list[Mapping[str, Any]], meta: Mapping[str, Any] | None = None) -> None:
+        m = meta or {}
+        zh_hidden = bool((m.get("zh") or {}).get("hidden", False))
+        ja_hidden = bool((m.get("ja") or {}).get("hidden", False))
         for seg in segments:
-            t0 = float(seg.get("t0", 0.0))
-            t1 = float(seg.get("t1", t0))
-            if t1 <= t0:
+            if not isinstance(seg, Mapping):
                 continue
-            rows.append((t0, t1, str(seg.get("zh") or "").strip(), str(seg.get("ja") or "").strip()))
+            try:
+                t0 = float(seg.get("t0", 0.0))
+                t1 = float(seg.get("t1", t0))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
+                continue
+            zh = "" if zh_hidden else str(seg.get("zh") or "").strip()
+            ja = "" if ja_hidden else str(seg.get("ja") or "").strip()
+            rows.append((t0, t1, zh, ja))
 
-    _gather(list(document.get("subtitles") or []))
+    _gather(list(document.get("subtitles") or []), document.get("track_meta") or {})
     for track in document.get("tracks") or []:
-        _gather(list(track.get("segs") or []))
+        if str(track.get("id") or "").startswith("ocr"):
+            continue
+        _gather(list(track.get("segs") or []), track)
 
     rows.sort(key=lambda item: item[0])
     blocks: list[str] = []
@@ -436,17 +536,17 @@ def render_document_to_srt(document: Mapping[str, Any], *, bilingual: bool = Tru
 
 def sample_subtitle_lines(document: Mapping[str, Any], max_samples: int = 8) -> list[dict[str, str]]:
     """Extract evenly spaced subtitle samples for mobile notification & review workbench."""
-    all_segs: list[dict[str, Any]] = list(document.get("subtitles") or [])
+    all_segs: list[dict[str, Any]] = [s for s in (document.get("subtitles") or []) if isinstance(s, Mapping)]
     for track in document.get("tracks") or []:
-        all_segs.extend(track.get("segs") or [])
-    all_segs.sort(key=lambda s: float(s.get("t0", 0.0)))
+        all_segs.extend(s for s in (track.get("segs") or []) if isinstance(s, Mapping))
+    all_segs.sort(key=lambda s: _safe_ts(s.get("t0", 0.0)))
     if not all_segs:
         return []
     step = max(1, len(all_segs) // max(1, max_samples))
     picked = all_segs[::step][:max_samples]
     return [
         {
-            "time": format_ass_timestamp(float(seg.get("t0", 0.0))),
+            "time": format_ass_timestamp(_safe_ts(seg.get("t0", 0.0))),
             "ja": str(seg.get("ja") or "").strip(),
             "zh": str(seg.get("zh") or "").strip(),
         }

@@ -8,7 +8,21 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel
 
-from ..system.proxy import apply_httpx_proxy_kwargs
+from ..system.diagnostics import redact_text
+from ..system.proxy import DIRECT_PROXY_SENTINEL, apply_httpx_proxy_kwargs
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    # Trim cleanly on UTF-8 character boundary
+    cut = raw[: max(0, max_bytes - 3)]
+    return cut.decode("utf-8", errors="ignore").rstrip() + "…"
 
 
 class NotificationConfig(BaseModel):
@@ -25,24 +39,24 @@ def build_webhook_request(url: str, title: str, body: str, extra: dict[str, Any]
     full_text = f"{title}\n\n{body}".strip() if body else title
 
     # 飞书 / Lark 群自定义机器人
-    if "feishu.cn" in host or "larksuite.com" in host or "larkoffice.com" in host:
+    if _host_matches(host, "feishu.cn") or _host_matches(host, "larksuite.com") or _host_matches(host, "larkoffice.com"):
         return "feishu", {
             "msg_type": "text",
-            "content": {"text": full_text},
+            "content": {"text": full_text[:4000]},
         }
 
     # 钉钉群自定义机器人
-    if "dingtalk.com" in host:
+    if _host_matches(host, "dingtalk.com"):
         return "dingtalk", {
             "msgtype": "text",
-            "text": {"content": full_text},
+            "text": {"content": full_text[:4000]},
         }
 
-    # 企业微信群机器人
-    if "qyapi.weixin.qq.com" in host:
+    # 企业微信群机器人（限制 2048 字节 UTF-8）
+    if _host_matches(host, "qyapi.weixin.qq.com"):
         return "wecom", {
             "msgtype": "text",
-            "text": {"content": full_text},
+            "text": {"content": _truncate_utf8_bytes(full_text, 2000)},
         }
 
     return "webhook", {
@@ -78,13 +92,16 @@ def _check_webhook_business_error(kind: str, resp: httpx.Response) -> None:
 class Notifier:
     def __init__(self, config: NotificationConfig) -> None:
         self.config = config
+        self.last_errors: list[str] = []
 
     def send(self, title: str, body: str, *, extra: dict[str, Any] | None = None) -> list[str]:
         """Send notification across all configured channels; returns list of delivered channels."""
         delivered: list[str] = []
         errors: list[str] = []
+        self.last_errors = []
         kwargs: dict[str, Any] = {"timeout": 15.0}
         apply_httpx_proxy_kwargs(kwargs, self.config.proxy)
+        has_proxy = bool(self.config.proxy and self.config.proxy.strip().lower() != DIRECT_PROXY_SENTINEL)
 
         with httpx.Client(**kwargs) as client:
             tg_token = self.config.telegram_bot_token.strip()
@@ -109,7 +126,7 @@ class Notifier:
                         pass
                     delivered.append("telegram")
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"telegram: {exc}")
+                    errors.append(f"telegram: {redact_text(str(exc))}")
 
             discord_url = self.config.discord_webhook_url.strip()
             if discord_url:
@@ -121,19 +138,33 @@ class Notifier:
                     resp.raise_for_status()
                     delivered.append("discord")
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"discord: {exc}")
+                    errors.append(f"discord: {redact_text(str(exc))}")
 
             webhook_url = self.config.generic_webhook_url.strip()
             if webhook_url:
+                kind, payload = build_webhook_request(webhook_url, title, body, extra)
                 try:
-                    kind, payload = build_webhook_request(webhook_url, title, body, extra)
                     resp = client.post(webhook_url, json=payload)
                     resp.raise_for_status()
                     _check_webhook_business_error(kind, resp)
                     delivered.append(kind)
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"webhook: {exc}")
+                    # Domestic IM bots often reject/stall through overseas YouTube proxies -> fallback direct once
+                    recovered = False
+                    if has_proxy and kind in {"feishu", "dingtalk", "wecom"}:
+                        try:
+                            with httpx.Client(timeout=15.0, trust_env=False) as direct_client:
+                                d_resp = direct_client.post(webhook_url, json=payload)
+                                d_resp.raise_for_status()
+                                _check_webhook_business_error(kind, d_resp)
+                                delivered.append(kind)
+                                recovered = True
+                        except Exception:  # noqa: BLE001
+                            recovered = False
+                    if not recovered:
+                        errors.append(f"{kind}: {redact_text(str(exc))}")
 
+        self.last_errors = errors
         if not delivered and errors:
             raise RuntimeError("；".join(errors))
         return delivered

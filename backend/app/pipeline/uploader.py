@@ -20,8 +20,11 @@ from ..db.models import PublishMode
 from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 
 _BVID_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
+_STRUCTURED_BVID_RE = re.compile(r'"bvid"\s*:\s*"(BV[0-9A-Za-z]{10})"')
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _PCT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
+_METADATA_ECHO_HINTS = ('"title":', '"desc":', "studio {", '"tag":', '"source":')
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 _BYTES_RATIO_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|KB|MB|GB|B)\s*/\s*(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|KB|MB|GB|B)",
     re.IGNORECASE,
@@ -345,6 +348,8 @@ class UploadProgressEstimator:
         if use_net:
             recent_idle = min(since_net_active, since_proc_read) if self._has_proc else since_net_active
             is_quiet_now = recent_idle >= self.quiet_speed_zero_sec
+        elif self._has_proc:
+            is_quiet_now = since_proc_read >= self.quiet_speed_zero_sec
         else:
             is_quiet_now = False
 
@@ -451,11 +456,38 @@ class UploadProgressEstimator:
         )
 
 
+def _extract_confirmed_bvid(output: str) -> str:
+    """Extract BVID only from structured submission responses or explicit success/bvid lines."""
+    if not output:
+        return ""
+    structured = _STRUCTURED_BVID_RE.findall(output)
+    if structured:
+        return structured[-1]
+    for line in reversed(output.splitlines()):
+        low = line.lower()
+        if "投稿成功" in line or "bvid" in low:
+            matches = _BVID_RE.findall(line)
+            if matches:
+                return matches[-1]
+    return ""
+
+
+def extract_bvid_from_output(output: str) -> str:
+    """Extract the submitted BVID from biliup output without being hijacked by echoed metadata."""
+    confirmed = _extract_confirmed_bvid(output)
+    if confirmed:
+        return confirmed
+    all_matches = _BVID_RE.findall(output or "")
+    return all_matches[-1] if all_matches else ""
+
+
 def parse_biliup_progress(raw_line: str, file_size_bytes: int = 0) -> tuple[float | None, str]:
     """Extract upload percentage and clean status detail from a biliup-rs console/progress line."""
     clean = _ANSI_RE.sub("", raw_line or "").strip()
     if not clean:
         return None, ""
+    low_clean = clean.lower()
+    is_metadata_echo = any(hint in low_clean for hint in _METADATA_ECHO_HINTS)
 
     pct: float | None = None
     m_ratio = _BYTES_RATIO_RE.search(clean)
@@ -468,7 +500,7 @@ def parse_biliup_progress(raw_line: str, file_size_bytes: int = 0) -> tuple[floa
         except ValueError:
             pct = None
 
-    if pct is None:
+    if pct is None and not is_metadata_echo:
         m_pct = _PCT_RE.search(clean)
         if m_pct:
             try:
@@ -484,9 +516,9 @@ def parse_biliup_progress(raw_line: str, file_size_bytes: int = 0) -> tuple[floa
     if pct is not None:
         speed_txt = f" · {m_speed.group(1)}" if m_speed else ""
         return pct, f"上传中 {pct:.1f}%{speed_txt}"
-    if "投稿成功" in clean or _BVID_RE.search(clean):
+    if "投稿成功" in clean or _STRUCTURED_BVID_RE.search(clean):
         return 99.9, clean[:180]
-    if file_size_bytes > 0 and any(k in clean.lower() for k in ("upload", "chunk", "preupload", "line", "上传")):
+    if file_size_bytes > 0 and any(k in low_clean for k in ("upload", "chunk", "preupload", "line", "上传")):
         return None, clean[:180]
     return None, clean[:180]
 
@@ -539,20 +571,29 @@ class BiliupUploader:
         if self.cookies_path is not None:
             cmd.extend(["-u", str(self.cookies_path)])
         cmd.append("upload")
+
+        def _append_opt(flag: str, value: str) -> None:
+            # clap rejects `--opt -leading-dash` unless passed as `--opt=-leading-dash`;
+            # keep standard two-token form for normal values to preserve CLI & test compatibility.
+            if value.startswith("-"):
+                cmd.append(f"{flag}={value}")
+            else:
+                cmd.extend([flag, value])
+
         if req.line:
-            cmd.extend(["--line", req.line])
+            _append_opt("--line", req.line)
         if req.limit and req.limit != 3:
             cmd.extend(["--limit", str(req.limit)])
 
         # Mandatory compliance: copyright=2 (repost) + original source URL
         cmd.extend(["--copyright", "2"])
-        cmd.extend(["--source", req.source_url])
+        _append_opt("--source", req.source_url)
         cmd.extend(["--tid", str(req.tid)])
-        cmd.extend(["--title", req.title])
+        _append_opt("--title", req.title)
         if req.desc:
-            cmd.extend(["--desc", req.desc])
+            _append_opt("--desc", req.desc)
         if req.tags:
-            cmd.extend(["--tag", ",".join(req.tags[:12])])
+            _append_opt("--tag", ",".join(req.tags[:10]))
         if req.cover_path is not None and req.cover_path.is_file():
             cmd.extend(["--cover", str(req.cover_path)])
 
@@ -574,7 +615,10 @@ class BiliupUploader:
         if extra_fields:
             cmd.extend(["--extra-fields", json.dumps(extra_fields, separators=(",", ":"))])
 
-        cmd.append(str(req.video_path))
+        video_arg = str(req.video_path)
+        if video_arg.startswith("-"):
+            cmd.append("--")
+        cmd.append(video_arg)
         return cmd
 
     def upload(
@@ -586,6 +630,7 @@ class BiliupUploader:
         on_progress: Callable[[float, str], None] | None = None,
         on_log: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        proxy: str = "direct",
     ) -> UploadResult:
         cmd = self.build_command(req)
         if dry_run:
@@ -603,9 +648,17 @@ class BiliupUploader:
 
         child_env = dict(os.environ)
         child_env.setdefault("RUST_LOG", "info")
+        proxy_clean = (proxy or "").strip()
+        if proxy_clean.lower() == "direct":
+            for key in _PROXY_ENV_KEYS:
+                child_env.pop(key, None)
+        elif proxy_clean and proxy_clean.lower() != "inherit":
+            for key in _PROXY_ENV_KEYS:
+                child_env[key] = proxy_clean
         initial_net_sent = _read_system_net_bytes_sent()
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
@@ -639,49 +692,53 @@ class BiliupUploader:
             last_sample_mono = started_mono
             prev_stalled = False
             while not stop_watcher.is_set() and proc.poll() is None:
-                if cancel_event is not None and cancel_event.is_set():
-                    terminate_process_tree(proc)
-                    return
-                now_m = time.monotonic()
-                if deadline is not None and now_m > deadline:
-                    terminate_process_tree(proc)
-                    return
-                if (on_progress is not None or on_log is not None) and (now_m - last_sample_mono) >= 1.0:
-                    last_sample_mono = now_m
-                    with state_lock:
-                        last_stdout_ts = progress_state["last_stdout_ts"]
-                        last_stdout_pct_ts = progress_state["last_stdout_pct_ts"]
-                    stdout_progress_active = last_stdout_pct_ts > 0.0 and (now_m - last_stdout_pct_ts) < 15.0
-                    snapshot = estimator.sample(now_m, last_stdout_mono=last_stdout_ts)
-                    if not stdout_progress_active:
-                        stall_changed = snapshot.stalled != prev_stalled
-                        prev_stalled = snapshot.stalled
-                        emit_now = False
-                        cur_pct = 1.0
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        terminate_process_tree(proc)
+                        return
+                    now_m = time.monotonic()
+                    if deadline is not None and now_m > deadline:
+                        terminate_process_tree(proc)
+                        return
+                    if (on_progress is not None or on_log is not None) and (now_m - last_sample_mono) >= 1.0:
+                        last_sample_mono = now_m
                         with state_lock:
-                            if snapshot.available:
-                                progress_state["pct"] = max(progress_state["pct"], snapshot.pct)
-                            cur_pct = progress_state["pct"]
-                            since_emit = now_m - progress_state["last_emit"]
-                            pct_jumped = abs(cur_pct - progress_state["last_emitted_pct"]) >= 1.0
-                            emit_interval = 5.0 if snapshot.available else 10.0
-                            if stall_changed or since_emit >= emit_interval or (pct_jumped and since_emit >= 2.0):
-                                progress_state["last_emit"] = now_m
-                                progress_state["last_emitted_pct"] = cur_pct
-                                emit_now = True
-                        if emit_now and on_progress is not None:
-                            on_progress(cur_pct, snapshot.detail)
-                        if stall_changed and on_log is not None:
-                            if snapshot.stalled:
-                                on_log(snapshot.detail)
-                            else:
-                                on_log(f"上传流量已恢复：{snapshot.detail}")
+                            last_stdout_ts = progress_state["last_stdout_ts"]
+                            last_stdout_pct_ts = progress_state["last_stdout_pct_ts"]
+                        stdout_progress_active = last_stdout_pct_ts > 0.0 and (now_m - last_stdout_pct_ts) < 15.0
+                        snapshot = estimator.sample(now_m, last_stdout_mono=last_stdout_ts)
+                        if not stdout_progress_active:
+                            stall_changed = snapshot.stalled != prev_stalled
+                            prev_stalled = snapshot.stalled
+                            emit_now = False
+                            cur_pct = 1.0
+                            with state_lock:
+                                if snapshot.available:
+                                    progress_state["pct"] = max(progress_state["pct"], snapshot.pct)
+                                cur_pct = progress_state["pct"]
+                                since_emit = now_m - progress_state["last_emit"]
+                                pct_jumped = abs(cur_pct - progress_state["last_emitted_pct"]) >= 1.0
+                                emit_interval = 5.0 if snapshot.available else 10.0
+                                if stall_changed or since_emit >= emit_interval or (pct_jumped and since_emit >= 2.0):
+                                    progress_state["last_emit"] = now_m
+                                    progress_state["last_emitted_pct"] = cur_pct
+                                    emit_now = True
+                            if emit_now and on_progress is not None:
+                                on_progress(cur_pct, snapshot.detail)
+                            if stall_changed and on_log is not None:
+                                if snapshot.stalled:
+                                    on_log(snapshot.detail)
+                                else:
+                                    on_log(f"上传流量已恢复：{snapshot.detail}")
+                except Exception:  # noqa: BLE001 - never let estimator/callback error disable cancel watcher
+                    pass
                 time.sleep(0.35)
 
         watcher = threading.Thread(target=_watch_cancel_and_timeout, name="biliup-watch", daemon=True)
         watcher.start()
 
         buf = bytearray()
+        rc = -1
         try:
             while True:
                 chunk = proc.stdout.read(256)
@@ -753,23 +810,38 @@ class BiliupUploader:
                 rc = proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 terminate_process_tree(proc, timeout_sec=1.0)
-                rc = proc.wait(timeout=5)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    rc = -1
             watcher.join(timeout=1.5)
+
+        output = "\n".join(collected)
+        confirmed_bvid = _extract_confirmed_bvid(output)
+        # Preserve a confirmed BVID even if cancellation/timeout fired right as biliup finished submitting.
+        if rc == 0 and confirmed_bvid:
+            if on_progress is not None:
+                on_progress(100.0, f"投稿成功：{confirmed_bvid}")
+            return UploadResult(
+                bvid=confirmed_bvid,
+                stdout_tail=output[-1000:].strip(),
+                command=cmd,
+                dry_run=False,
+            )
 
         if cancel_event is not None and cancel_event.is_set():
             raise UploadCancelledError("投稿上传已由用户取消")
         if deadline is not None and time.monotonic() > deadline and rc != 0:
             raise TimeoutError(f"biliup 投稿上传超时（超过 {max(1, max_sec // 60)} 分钟）")
 
-        output = "\n".join(collected)
         if rc != 0:
             raise RuntimeError(f"biliup upload failed (exit {rc}):\n{output[-2000:]}")
 
-        match = _BVID_RE.search(output)
+        bvid = extract_bvid_from_output(output)
         if on_progress is not None:
-            on_progress(100.0, f"投稿成功{f'：{match.group(1)}' if match else ''}")
+            on_progress(100.0, f"投稿成功{f'：{bvid}' if bvid else ''}")
         return UploadResult(
-            bvid=match.group(1) if match else "",
+            bvid=bvid,
             stdout_tail=output[-1000:].strip(),
             command=cmd,
             dry_run=False,

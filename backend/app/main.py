@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -9,10 +10,12 @@ from pathlib import Path
 from typing import AsyncIterator
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+_LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
 
 from .adapters.nonoka_sidecar import NonokaSessionManager
 from .api.routes import create_router
@@ -97,14 +100,26 @@ def create_app(
             yield
         finally:
             avatar_stop.set()
+            events.close()
             scheduler.stop()
             worker.stop()
             nonoka_sessions.shutdown()
 
-    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.2.0", lifespan=lifespan)
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.3.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _loopback_origin_guard(request: Request, call_next):
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and not _LOOPBACK_ORIGIN_RE.match(origin):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "拒绝来自非本机回环源的跨站请求"},
+            )
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

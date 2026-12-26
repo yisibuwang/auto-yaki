@@ -28,13 +28,22 @@ from typing import Any, Mapping, Sequence
 from ..adapters.nonoka_library import probe_media_info
 from ..system.process import hidden_subprocess_kwargs
 
-_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
-_SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)")
+_NUM_PATTERN = r"[-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?"
+_SILENCE_START_RE = re.compile(rf"silence_start:\s*({_NUM_PATTERN})")
+_SILENCE_END_RE = re.compile(rf"silence_end:\s*({_NUM_PATTERN})\s*\|\s*silence_duration:\s*({_NUM_PATTERN})")
 _MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?[0-9.]+)\s*dB")
 _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?[0-9.]+)\s*dB")
 _CHUNK_PREFIX_RE = re.compile(r"^((?:c\d+_)+)")
 _CHUNK_MAIN_RE = re.compile(r"^(?:c\d+_)+main$")
 MAX_RESCUE_ROUNDS = 4
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
 
 ENGINE_LIMIT_PROFILES: dict[str, dict[str, Any]] = {
     "moss-pro": {
@@ -122,10 +131,14 @@ def resolve_chunk_policy(
     if mode == "off":
         effective_min = 0
     elif mode == "custom":
-        try:
-            raw_min = int(cfg.get("chunk_minutes") or recommended)
-        except (TypeError, ValueError):
+        raw_val = cfg.get("chunk_minutes")
+        if raw_val is None or raw_val == "":
             raw_min = recommended
+        else:
+            try:
+                raw_min = int(raw_val)
+            except (TypeError, ValueError):
+                raw_min = recommended
         effective_min = 0 if raw_min <= 0 else max(5, min(180, raw_min))
     else:
         effective_min = recommended
@@ -188,13 +201,25 @@ def detect_silence_midpoint(
     for line in (completed.stderr or "").splitlines():
         m_start = _SILENCE_START_RE.search(line)
         if m_start:
-            last_start = float(m_start.group(1))
+            try:
+                val_s = float(m_start.group(1))
+                last_start = max(0.0, val_s) if math.isfinite(val_s) else None
+            except ValueError:
+                last_start = None
             continue
         m_end = _SILENCE_END_RE.search(line)
         if m_end:
-            end_rel = float(m_end.group(1))
-            dur = float(m_end.group(2))
+            try:
+                end_rel = float(m_end.group(1))
+                dur = float(m_end.group(2))
+            except ValueError:
+                last_start = None
+                continue
+            if not (math.isfinite(end_rel) and math.isfinite(dur)) or dur <= 0.0:
+                last_start = None
+                continue
             start_rel = last_start if last_start is not None else max(0.0, end_rel - dur)
+            last_start = None
             mid_abs = win_start + (start_rel + end_rel) / 2.0
             # Prefer longer pauses close to the nominal split point
             dist_penalty = abs(mid_abs - center_sec) / max(1.0, search_radius_sec) * 0.25
@@ -355,9 +380,15 @@ def make_chunk_media_id(base_video_id: str, chunk_index: int, sig: str) -> str:
 def _shift_segments(segments: Sequence[Mapping[str, Any]], offset_sec: float, max_end: float | None = None) -> list[dict[str, Any]]:
     shifted: list[dict[str, Any]] = []
     for seg in segments:
+        if not isinstance(seg, Mapping):
+            continue
+        raw_t0 = _safe_float(seg.get("t0", 0.0), float("nan"))
+        raw_t1 = _safe_float(seg.get("t1", raw_t0), float("nan"))
+        if not (math.isfinite(raw_t0) and math.isfinite(raw_t1)):
+            continue
         item = copy.deepcopy(dict(seg))
-        t0 = max(0.0, float(item.get("t0", 0.0)) + offset_sec)
-        t1 = max(t0, float(item.get("t1", t0)) + offset_sec)
+        t0 = max(0.0, raw_t0 + offset_sec)
+        t1 = max(t0, raw_t1 + offset_sec)
         if max_end is not None and max_end > 0:
             t0 = min(t0, max_end)
             t1 = min(t1, max_end)
@@ -486,16 +517,24 @@ def stitch_chunk_documents(
                 merged_tracks.append(t_copy)
 
         for eff in doc.get("effects") or []:
+            if not isinstance(eff, Mapping):
+                continue
             e_copy = copy.deepcopy(dict(eff))
             if "t0" in e_copy:
-                e_copy["t0"] = round(max(0.0, float(e_copy["t0"]) + start_sec), 3)
+                e_t0 = _safe_float(e_copy["t0"], float("nan"))
+                if not math.isfinite(e_t0):
+                    continue
+                e_copy["t0"] = round(max(0.0, e_t0 + start_sec), 3)
             if "t1" in e_copy:
-                e_copy["t1"] = round(max(float(e_copy.get("t0", 0.0)), float(e_copy["t1"]) + start_sec), 3)
+                e_t1 = _safe_float(e_copy["t1"], float("nan"))
+                if not math.isfinite(e_t1):
+                    continue
+                e_copy["t1"] = round(max(_safe_float(e_copy.get("t0", 0.0)), e_t1 + start_sec), 3)
             merged_effects.append(e_copy)
 
-    merged_subtitles.sort(key=lambda s: (float(s.get("t0", 0.0)), float(s.get("t1", 0.0))))
+    merged_subtitles.sort(key=lambda s: (_safe_float(s.get("t0", 0.0)), _safe_float(s.get("t1", 0.0))))
     for ocr_t in ocr_tracks_by_id.values():
-        ocr_t["segs"].sort(key=lambda s: (float(s.get("t0", 0.0)), float(s.get("t1", 0.0))))
+        ocr_t["segs"].sort(key=lambda s: (_safe_float(s.get("t0", 0.0)), _safe_float(s.get("t1", 0.0))))
         merged_tracks.append(ocr_t)
 
     return {
@@ -529,18 +568,24 @@ class ChunkQualityReport:
 def _collect_speech_intervals(doc: Mapping[str, Any]) -> list[tuple[float, float]]:
     intervals: list[tuple[float, float]] = []
     for seg in doc.get("subtitles") or []:
-        t0 = float(seg.get("t0", 0.0))
-        t1 = float(seg.get("t1", 0.0))
-        if t1 > t0 + 1e-3:
+        if not isinstance(seg, Mapping):
+            continue
+        t0 = _safe_float(seg.get("t0", 0.0), float("nan"))
+        t1 = _safe_float(seg.get("t1", 0.0), float("nan"))
+        if math.isfinite(t0) and math.isfinite(t1) and t1 > t0 + 1e-3:
             intervals.append((max(0.0, t0), t1))
     for track in doc.get("tracks") or []:
+        if not isinstance(track, Mapping):
+            continue
         tid = str(track.get("id") or "")
         if tid.startswith("ocr"):
             continue
         for seg in track.get("segs") or []:
-            t0 = float(seg.get("t0", 0.0))
-            t1 = float(seg.get("t1", 0.0))
-            if t1 > t0 + 1e-3:
+            if not isinstance(seg, Mapping):
+                continue
+            t0 = _safe_float(seg.get("t0", 0.0), float("nan"))
+            t1 = _safe_float(seg.get("t1", 0.0), float("nan"))
+            if math.isfinite(t0) and math.isfinite(t1) and t1 > t0 + 1e-3:
                 intervals.append((max(0.0, t0), t1))
     intervals.sort(key=lambda iv: (iv[0], iv[1]))
     return intervals
@@ -713,6 +758,7 @@ def check_span_has_audio_activity(
         "null",
         "-",
     ]
+    probe_timeout = max(45.0, min(180.0, dur * 0.25 + 30.0))
     try:
         completed = subprocess.run(
             cmd,
@@ -720,10 +766,13 @@ def check_span_has_audio_activity(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=35,
+            timeout=probe_timeout,
             check=False,
             **hidden_subprocess_kwargs(),
         )
+    except subprocess.TimeoutExpired:
+        # Fail-open on timeout so real speech is never permanently marked silent
+        return True
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -733,7 +782,7 @@ def check_span_has_audio_activity(
     m_mean = _MEAN_VOL_RE.search(stderr)
     m_max = _MAX_VOL_RE.search(stderr)
     if not m_mean and not m_max:
-        return False
+        return True
     try:
         mean_db = float(m_mean.group(1)) if m_mean else -30.0
         max_db = float(m_max.group(1)) if m_max else -10.0
@@ -853,8 +902,12 @@ def _filter_doc_outside_gap(
     def _keep(segs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for s in segs:
-            t0 = float(s.get("t0", 0.0))
-            t1 = float(s.get("t1", t0))
+            if not isinstance(s, Mapping):
+                continue
+            t0 = _safe_float(s.get("t0", 0.0), float("nan"))
+            t1 = _safe_float(s.get("t1", t0), float("nan"))
+            if not (math.isfinite(t0) and math.isfinite(t1)):
+                continue
             if t1 <= keep_before_rel or t0 >= keep_after_rel:
                 out.append(copy.deepcopy(dict(s)))
         return out
@@ -872,6 +925,19 @@ def _filter_doc_outside_gap(
         if t_copy["segs"]:
             new_tracks.append(t_copy)
     kept["tracks"] = new_tracks
+    if isinstance(doc.get("effects"), list):
+        kept_effects: list[dict[str, Any]] = []
+        for eff in doc.get("effects") or []:
+            if not isinstance(eff, Mapping):
+                continue
+            if "t0" in eff or "t1" in eff:
+                e0 = _safe_float(eff.get("t0", 0.0), 0.0)
+                e1 = _safe_float(eff.get("t1", e0), e0)
+                if e1 <= keep_before_rel or e0 >= keep_after_rel:
+                    kept_effects.append(copy.deepcopy(dict(eff)))
+            else:
+                kept_effects.append(copy.deepcopy(dict(eff)))
+        kept["effects"] = kept_effects
     return kept
 
 
@@ -894,7 +960,7 @@ def merge_rescued_chunk_document(
         keep_after_rel=keep_after_rel,
     )
     parts: list[tuple[float, float, Mapping[str, Any]]] = []
-    if _collect_speech_intervals(preserved):
+    if _collect_speech_intervals(preserved) or preserved.get("tracks") or str(preserved.get("styles") or "").strip():
         parts.append((0.0, chunk_dur, preserved))
     for abs_s, abs_e, rdoc in rescued_parts:
         rel_s = max(0.0, abs_s - chunk_start_sec)
@@ -943,8 +1009,8 @@ def _track_time_bounds(track: Mapping[str, Any]) -> tuple[float, float]:
     if not segs:
         return (0.0, 0.0)
     return (
-        min(float(s.get("t0", 0.0)) for s in segs),
-        max(float(s.get("t1", 0.0)) for s in segs),
+        min(_safe_float(s.get("t0", 0.0)) for s in segs),
+        max(_safe_float(s.get("t1", 0.0)) for s in segs),
     )
 
 
@@ -1018,6 +1084,17 @@ def consolidate_chunk_tracks(
     new_colors: dict[str, tuple[str, str]] = {}
     grouped_by_vtb: dict[tuple[str, str], dict[str, Any]] = {}
 
+    # Track per-chunk prefixes where another track already matched the channel host,
+    # so an unmatched `c{i}_main` from the same chunk does not mix a guest speaker into host subtitles.
+    host_promoted_prefixes: set[str] = set()
+    for track in tracks:
+        tid = str(track.get("id") or "")
+        matched = track_speaker_colors.get(tid)
+        if matched is not None and _same_host_name(matched[0], host_vtuber_name):
+            pfx = _chunk_group_prefix(tid)
+            if pfx:
+                host_promoted_prefixes.add(pfx)
+
     for track in tracks:
         tid = str(track.get("id") or "")
         is_chunk_main = bool(track.pop("_chunk_main", False)) or bool(_CHUNK_MAIN_RE.match(tid))
@@ -1043,8 +1120,13 @@ def consolidate_chunk_tracks(
             else:
                 grouped_by_vtb[key]["segs"].extend(track.get("segs") or [])
         elif is_chunk_main:
-            # Unmatched chunk main speaker falls back to primary host lane (never degrades to guest gray)
-            subtitles.extend(track.get("segs") or [])
+            pfx = _chunk_group_prefix(tid)
+            if pfx and pfx in host_promoted_prefixes:
+                # Another track in this chunk already claimed the host -> keep this main lane as a guest track
+                unmatched_chunk_tracks.append(track)
+            else:
+                # Unmatched chunk main speaker falls back to primary host lane (never degrades to guest gray)
+                subtitles.extend(track.get("segs") or [])
         elif _chunk_group_prefix(tid):
             unmatched_chunk_tracks.append(track)
         else:
@@ -1088,8 +1170,6 @@ def consolidate_chunk_tracks(
                 elif not t_emb or len(lanes) >= lane_cap:
                     # 2) Without embeddings (or at lane cap), pack greedily into best / earliest disjoint lane
                     chosen_idx = best_li if best_sim >= 0.0 else eligible[0][0]
-                elif best_sim >= 0.42:
-                    chosen_idx = best_li
 
             if chosen_idx is None:
                 t_copy = copy.deepcopy(t)

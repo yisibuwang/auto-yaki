@@ -104,6 +104,79 @@ export const SettingsPage: React.FC<Props> = ({
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [togglingAutostart, setTogglingAutostart] = useState(false);
+
+  const hydrateSettings = useCallback((s: Record<string, unknown>) => {
+    const dl = (s.download as Record<string, unknown>) || {};
+    const ai = (s.ai as Record<string, unknown>) || {};
+    const mn = (s.monitor as Record<string, unknown>) || {};
+    const to = (s.timeouts as Record<string, unknown>) || {};
+    const rt = (s.retry as Record<string, unknown>) || {};
+    const nt = (s.notify as Record<string, unknown>) || {};
+
+    setMaxHeight(dl.max_height !== undefined ? Number(dl.max_height) : 1080);
+    setMaxFps(dl.max_fps !== undefined ? Number(dl.max_fps) : 0);
+    const cp = String(dl.codec_preference || "auto").toLowerCase();
+    setCodecPreference(
+      cp === "compact" || cp === "h264" || cp === "vp9" || cp === "av1" ? cp : "auto"
+    );
+    setAudioQuality(String(dl.audio_quality || "best").toLowerCase() === "128k" ? "128k" : "best");
+    setMaxFilesizeMb(dl.max_filesize_mb !== undefined ? Math.max(0, Number(dl.max_filesize_mb) || 0) : 0);
+    setConcurrentFragments(
+      dl.concurrent_fragments !== undefined
+        ? Math.max(1, Math.min(16, Number(dl.concurrent_fragments) || 4))
+        : 4
+    );
+    setLimitRate(String(dl.limit_rate || ""));
+    setDlExtraArgs(String(dl.extra_args || ""));
+
+    setTranscriptionEngine(String(ai.transcription_engine || "finesub"));
+    setAiLanguage(String(ai.language || "ja"));
+    setAiTarget(String(ai.target || "final-srt"));
+    setAiSeparate(ai.separate !== false);
+    setAiDiarization(String(ai.diarization || "acoustics"));
+    setAiMaxSpeakers(
+      ai.diarization_max_speakers != null && ai.diarization_max_speakers !== ""
+        ? String(ai.diarization_max_speakers)
+        : ""
+    );
+    setAiDevice(String(ai.device || "cuda"));
+    setAiGpuTier(String(ai.gpu_tier || "auto"));
+    setAiKnowledge(String(ai.knowledge || "read"));
+    setFinesubLlmModel(String(ai.llm_model || ""));
+    setCorrectionMedia(String(ai.correction_media || "audio"));
+    setCorrectionRetrieval(String(ai.correction_retrieval || "none"));
+    setCorrectionDifficulty(String(ai.correction_difficulty || "intermediate"));
+    setCorrectionFast(String(ai.correction_fast || "auto"));
+    setCorrectionExtraStyle(String(ai.correction_extra_style || ""));
+    setCorrectionExtraInfo(String(ai.correction_extra_info || ""));
+    const cm = String(ai.chunk_mode || "auto");
+    setChunkMode(cm === "custom" || cm === "off" ? cm : "auto");
+    setChunkMinutes(Math.max(5, Math.min(180, Number(ai.chunk_minutes) || 20)));
+
+    setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
+    setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
+
+    setDlStallMin(to.download_stall_minutes !== undefined ? Number(to.download_stall_minutes) : 15);
+    setDlMaxMin(to.download_max_minutes !== undefined ? Number(to.download_max_minutes) : 240);
+    setRenderStallMin(to.render_stall_minutes !== undefined ? Number(to.render_stall_minutes) : 15);
+    setRenderMaxMin(to.render_max_minutes !== undefined ? Number(to.render_max_minutes) : 360);
+    setUploadMaxMin(to.upload_max_minutes !== undefined ? Number(to.upload_max_minutes) : 360);
+
+    setRetryEnabled(rt.enabled !== false);
+    setRetryMaxAttempts(rt.max_attempts !== undefined ? Number(rt.max_attempts) : 2);
+    setRetryBaseDelaySec(rt.base_delay_sec !== undefined ? Number(rt.base_delay_sec) : 60);
+    setRetryMaxDelaySec(rt.max_delay_sec !== undefined ? Number(rt.max_delay_sec) : 1800);
+
+    setTgToken(String(nt.telegram_bot_token || ""));
+    setTgChatId(String(nt.telegram_chat_id || ""));
+    setDiscordUrl(String(nt.discord_webhook_url || ""));
+    setWebhookUrl(String(nt.generic_webhook_url || ""));
+    setNotifyOnReview(nt.notify_on_review !== false);
+    setNotifyOnUploadSuccess(nt.notify_on_upload_success !== false);
+    setNotifyOnUploadFailure(nt.notify_on_upload_failure !== false);
+  }, []);
 
   const loadLiveNonokaSettings = useCallback(
     async (silent = true) => {
@@ -146,76 +219,13 @@ export const SettingsPage: React.FC<Props> = ({
     api
       .getSettings()
       .then((s) => {
-        const dl = (s.download as Record<string, unknown>) || {};
-        const ai = (s.ai as Record<string, unknown>) || {};
-        const mn = (s.monitor as Record<string, unknown>) || {};
-        const to = (s.timeouts as Record<string, unknown>) || {};
-        const rt = (s.retry as Record<string, unknown>) || {};
-        const nt = (s.notify as Record<string, unknown>) || {};
-
-        setMaxHeight(dl.max_height !== undefined ? Number(dl.max_height) : 1080);
-        setMaxFps(dl.max_fps !== undefined ? Number(dl.max_fps) : 0);
-        const cp = String(dl.codec_preference || "auto").toLowerCase();
-        setCodecPreference(
-          cp === "compact" || cp === "h264" || cp === "vp9" || cp === "av1" ? cp : "auto"
-        );
-        setAudioQuality(String(dl.audio_quality || "best").toLowerCase() === "128k" ? "128k" : "best");
-        setMaxFilesizeMb(dl.max_filesize_mb !== undefined ? Math.max(0, Number(dl.max_filesize_mb) || 0) : 0);
-        setConcurrentFragments(
-          dl.concurrent_fragments !== undefined
-            ? Math.max(1, Math.min(16, Number(dl.concurrent_fragments) || 4))
-            : 4
-        );
-        setLimitRate(String(dl.limit_rate || ""));
-        setDlExtraArgs(String(dl.extra_args || ""));
-
-        setTranscriptionEngine(String(ai.transcription_engine || "finesub"));
-        setAiLanguage(String(ai.language || "ja"));
-        setAiTarget(String(ai.target || "final-srt"));
-        setAiSeparate(ai.separate !== false);
-        setAiDiarization(String(ai.diarization || "acoustics"));
-        setAiMaxSpeakers(ai.diarization_max_speakers != null && ai.diarization_max_speakers !== "" ? String(ai.diarization_max_speakers) : "");
-        setAiDevice(String(ai.device || "cuda"));
-        setAiGpuTier(String(ai.gpu_tier || "auto"));
-        setAiKnowledge(String(ai.knowledge || "read"));
-        setFinesubLlmModel(String(ai.llm_model || ""));
-        setCorrectionMedia(String(ai.correction_media || "audio"));
-        setCorrectionRetrieval(String(ai.correction_retrieval || "none"));
-        setCorrectionDifficulty(String(ai.correction_difficulty || "intermediate"));
-        setCorrectionFast(String(ai.correction_fast || "auto"));
-        setCorrectionExtraStyle(String(ai.correction_extra_style || ""));
-        setCorrectionExtraInfo(String(ai.correction_extra_info || ""));
-        const cm = String(ai.chunk_mode || "auto");
-        setChunkMode(cm === "custom" || cm === "off" ? cm : "auto");
-        setChunkMinutes(Math.max(5, Math.min(180, Number(ai.chunk_minutes) || 20)));
-
-        setPollIntervalMin(Number(mn.poll_interval_minutes) || 15);
-        setCooldownMin(mn.post_stream_cooldown_minutes !== undefined ? Number(mn.post_stream_cooldown_minutes) : 20);
-
-        setDlStallMin(to.download_stall_minutes !== undefined ? Number(to.download_stall_minutes) : 15);
-        setDlMaxMin(to.download_max_minutes !== undefined ? Number(to.download_max_minutes) : 240);
-        setRenderStallMin(to.render_stall_minutes !== undefined ? Number(to.render_stall_minutes) : 15);
-        setRenderMaxMin(to.render_max_minutes !== undefined ? Number(to.render_max_minutes) : 360);
-        setUploadMaxMin(to.upload_max_minutes !== undefined ? Number(to.upload_max_minutes) : 360);
-
-        setRetryEnabled(rt.enabled !== false);
-        setRetryMaxAttempts(rt.max_attempts !== undefined ? Number(rt.max_attempts) : 2);
-        setRetryBaseDelaySec(rt.base_delay_sec !== undefined ? Number(rt.base_delay_sec) : 60);
-        setRetryMaxDelaySec(rt.max_delay_sec !== undefined ? Number(rt.max_delay_sec) : 1800);
-
-        setTgToken(String(nt.telegram_bot_token || ""));
-        setTgChatId(String(nt.telegram_chat_id || ""));
-        setDiscordUrl(String(nt.discord_webhook_url || ""));
-        setWebhookUrl(String(nt.generic_webhook_url || ""));
-        setNotifyOnReview(nt.notify_on_review !== false);
-        setNotifyOnUploadSuccess(nt.notify_on_upload_success !== false);
-        setNotifyOnUploadFailure(nt.notify_on_upload_failure !== false);
+        hydrateSettings(s);
         setSettingsLoaded(true);
       })
       .catch(() => {
         onToast("读取设置失败，请稍后刷新页面重试");
       });
-  }, []);
+  }, [hydrateSettings, onToast]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -228,7 +238,7 @@ export const SettingsPage: React.FC<Props> = ({
         parsedMaxSpeakers !== null && Number.isInteger(parsedMaxSpeakers) && parsedMaxSpeakers >= 1 && parsedMaxSpeakers <= 32
           ? parsedMaxSpeakers
           : null;
-      await api.saveSettings({
+      const saved = await api.saveSettings({
         download: {
           ...prevDl,
           max_height: maxHeight <= 0 ? 0 : Math.max(144, Math.min(4320, Math.round(Number(maxHeight) || 1080))),
@@ -290,6 +300,7 @@ export const SettingsPage: React.FC<Props> = ({
           notify_on_upload_failure: notifyOnUploadFailure,
         },
       });
+      hydrateSettings(saved);
       await onRefreshSystem();
       onToast("已保存视频处理与通知设置");
     } catch (err) {
@@ -347,6 +358,8 @@ export const SettingsPage: React.FC<Props> = ({
   };
 
   const handleTestNotify = async () => {
+    if (testingNotify) return;
+    setTestingNotify(true);
     try {
       const res = await api.testNotify({
         telegram_bot_token: tgToken.trim(),
@@ -357,16 +370,22 @@ export const SettingsPage: React.FC<Props> = ({
       onToast(res.delivered.length > 0 ? `已保存并推送至：${res.delivered.join(", ")}` : "尚未配置推送渠道");
     } catch (err) {
       onToast(`推送失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setTestingNotify(false);
     }
   };
 
   const handleToggleAutostart = async () => {
+    if (togglingAutostart) return;
+    setTogglingAutostart(true);
     try {
       const res = await api.setAutostart(!autostartEnabled);
       setAutostartEnabled(res.enabled);
       onToast(res.enabled ? "已开启 Windows 开机自启" : "已关闭 Windows 开机自启");
     } catch (err) {
       onToast(`开机自启设置失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setTogglingAutostart(false);
     }
   };
 
@@ -1304,8 +1323,8 @@ export const SettingsPage: React.FC<Props> = ({
               支持在成品待审、B 站投稿成功（附 BVID 链接）或投稿失败时自动推送提醒，支持一键测试连通性。
             </p>
           </div>
-          <button type="button" className="md-btn tonal sm" onClick={handleTestNotify}>
-            发送测试推送
+          <button type="button" className="md-btn tonal sm" disabled={testingNotify} onClick={handleTestNotify}>
+            {testingNotify ? "推送中..." : "发送测试推送"}
           </button>
         </div>
 
@@ -1381,6 +1400,7 @@ export const SettingsPage: React.FC<Props> = ({
             </div>
             <MdSwitch
               checked={autostartEnabled}
+              disabled={togglingAutostart}
               label="Windows 开机自启"
               onChange={handleToggleAutostart}
             />

@@ -158,12 +158,18 @@ export const SubtitleRenderPage: React.FC<Props> = ({ videos, onRefreshSystem, o
           ...subtitleStyle,
           zh: {
             ...subtitleStyle.zh,
-            fontsize: Math.max(12, Math.min(180, Math.round(Number(subtitleStyle.zh.fontsize) || 40))),
+            fontsize: Math.max(
+              12,
+              Math.min(180, Math.round(Number(subtitleStyle.zh.fontsize) || DEFAULT_ZH_LANE.fontsize))
+            ),
             spacing: Math.max(-10, Math.min(40, Number.isFinite(subtitleStyle.zh.spacing) ? subtitleStyle.zh.spacing : 0)),
           },
           ja: {
             ...subtitleStyle.ja,
-            fontsize: Math.max(12, Math.min(180, Math.round(Number(subtitleStyle.ja.fontsize) || 28))),
+            fontsize: Math.max(
+              12,
+              Math.min(180, Math.round(Number(subtitleStyle.ja.fontsize) || DEFAULT_JA_LANE.fontsize))
+            ),
             spacing: Math.max(-10, Math.min(40, Number.isFinite(subtitleStyle.ja.spacing) ? subtitleStyle.ja.spacing : 0)),
           },
           show_source_lane: subtitleStyle.ja.visible,

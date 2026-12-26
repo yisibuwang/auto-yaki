@@ -29,6 +29,7 @@ _PROBE_CODE = (
 
 _NONOKA_DESKTOP_PROCESS_NAMES = {
     "nonoka-x.exe",
+    "nonoka x.exe",
     "nonoka sub x.exe",
     "nonoka-sub-x.exe",
     "nonoka.exe",
@@ -36,6 +37,7 @@ _NONOKA_DESKTOP_PROCESS_NAMES = {
 _NONOKA_DESKTOP_PREFIXES = (
     "nonoka-sub-x",
     "nonoka-x",
+    "nonoka x",
     "nonoka sub x",
 )
 
@@ -118,6 +120,8 @@ def find_latest_app_resources(data_dir: Path) -> Path | None:
     for child in entries:
         if not _safe_is_dir(child):
             continue
+        if child.name.endswith((".retired", ".unpack")):
+            continue
         root = child / "nonoka_x"
         script = root / "scripts" / "run_local_sidecar.py"
         if _safe_is_file(script):
@@ -161,8 +165,9 @@ def probe_python_interpreter(python_path: Path, timeout_sec: float = 10.0) -> bo
     try:
         completed = subprocess.run(
             [str(python_path), "-c", _PROBE_CODE],
-            capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=timeout_sec,
             check=False,
             **hidden_subprocess_kwargs(),

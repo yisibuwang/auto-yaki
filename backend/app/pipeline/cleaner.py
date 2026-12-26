@@ -4,14 +4,36 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import threading
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ..db.models import CleanupMode, CleanupPolicy, VideoRecord, VideoStatus
 from ..db.repository import Repository
 
-LARGE_MEDIA_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".wav", ".flac", ".ogg", ".m4a", ".part"}
+LARGE_MEDIA_EXTENSIONS = {
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".mov",
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".ts",
+    ".wmv",
+    ".ogv",
+    ".wav",
+    ".flac",
+    ".ogg",
+    ".opus",
+    ".m4a",
+    ".mp3",
+    ".aac",
+    ".m4s",
+    ".part",
+    ".ytdl",
+}
 PROTECTED_ARCHIVE_NAMES = {"final.ass", "final.srt", "source.info.json", "cover_marked.jpg", "source.jpg"}
 ACTIVE_CLEANUP_BLOCKED_STATUSES = {
     VideoStatus.DOWNLOADING,
@@ -21,6 +43,12 @@ ACTIVE_CLEANUP_BLOCKED_STATUSES = {
     VideoStatus.POST_PROCESSING,
     VideoStatus.UPLOADING,
 }
+CLEANUP_PROTECTED_STATUSES = ACTIVE_CLEANUP_BLOCKED_STATUSES | {
+    VideoStatus.QUEUED_DOWNLOAD,
+    VideoStatus.QUEUED_AI,
+    VideoStatus.WAITING_COOLDOWN,
+}
+_CLEAN_LOCK = threading.RLock()
 
 
 class VideoStorageEntry(BaseModel):
@@ -66,10 +94,13 @@ def _parse_iso_utc(raw: str) -> datetime | None:
 
 
 def _is_large_reclaimable(path: Path) -> bool:
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return False
-    if path.name.lower() in PROTECTED_ARCHIVE_NAMES:
+    name_low = path.name.lower()
+    if name_low in PROTECTED_ARCHIVE_NAMES:
         return False
+    if ".part-frag" in name_low:
+        return True
     return path.suffix.lower() in LARGE_MEDIA_EXTENSIONS
 
 
@@ -107,7 +138,10 @@ class DiskCleaner:
     def get_policy(self) -> CleanupPolicy:
         raw = self.repo.get_setting("cleanup_policy")
         if isinstance(raw, dict):
-            return CleanupPolicy(**raw)
+            try:
+                return CleanupPolicy(**raw)
+            except (ValidationError, TypeError, ValueError):
+                return CleanupPolicy()
         return CleanupPolicy()
 
     def _vtuber_pin_map(self) -> dict[int, bool]:
@@ -197,37 +231,58 @@ class DiskCleaner:
         """Delete large media files and/or subtitle/metadata archive files for one video."""
         if not delete_media and not delete_archives:
             return 0
-        if video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES:
-            return 0
-        vtb_pins = self._vtuber_pin_map()
-        if not force and (video.keep_forever or vtb_pins.get(video.vtuber_id or -1, False)):
-            return 0
-        wdir = Path(video.work_dir) if video.work_dir else (self.videos_dir / f"{video.platform}_{video.video_id}")
-        if not wdir.is_dir():
-            return 0
-        freed = 0
-        has_remaining_media = False
-        for item in list(wdir.rglob("*")):
-            if not item.is_file():
-                continue
-            is_large = _is_large_reclaimable(item)
-            should_delete = (delete_media and is_large) or (delete_archives and not is_large)
-            if should_delete:
-                try:
-                    size = item.stat().st_size
-                    item.unlink()
-                    freed += size
-                except OSError:
-                    if is_large:
-                        has_remaining_media = True
+        with _CLEAN_LOCK:
+            fresh_video = self.repo.get_video(video.id) or video
+            if fresh_video.status in CLEANUP_PROTECTED_STATUSES:
+                return 0
+            vtb_pins = self._vtuber_pin_map()
+            if not force and (fresh_video.keep_forever or vtb_pins.get(fresh_video.vtuber_id or -1, False)):
+                return 0
+            wdir = (
+                Path(fresh_video.work_dir)
+                if fresh_video.work_dir
+                else (self.videos_dir / f"{fresh_video.platform}_{fresh_video.video_id}")
+            )
+            try:
+                resolved_root = self.videos_dir.resolve()
+                resolved_work = wdir.resolve()
+            except OSError:
+                return 0
+            if resolved_work == resolved_root or resolved_root not in resolved_work.parents:
+                return 0
+            if not resolved_work.is_dir():
+                return 0
+            freed = 0
+            deleted_count = 0
+            has_remaining_media = False
+            for item in list(resolved_work.rglob("*")):
+                if item.is_symlink() or not item.is_file():
                     continue
-            elif is_large:
-                has_remaining_media = True
-        if freed > 0:
-            self._prune_empty_dirs(wdir)
-        if freed > 0 and video.status == VideoStatus.UPLOADED and not has_remaining_media:
-            self.repo.update_video(video.id, status=VideoStatus.CLEANED)
-        return freed
+                try:
+                    resolved_item = item.resolve()
+                    if resolved_work not in resolved_item.parents:
+                        continue
+                except OSError:
+                    continue
+                is_large = _is_large_reclaimable(item)
+                should_delete = (delete_media and is_large) or (delete_archives and not is_large)
+                if should_delete:
+                    try:
+                        size = item.stat().st_size
+                        item.unlink()
+                        freed += size
+                        deleted_count += 1
+                    except OSError:
+                        if is_large:
+                            has_remaining_media = True
+                        continue
+                elif is_large:
+                    has_remaining_media = True
+            if deleted_count > 0:
+                self._prune_empty_dirs(resolved_work)
+            if deleted_count > 0 and fresh_video.status == VideoStatus.UPLOADED and not has_remaining_media:
+                self.repo.update_video(fresh_video.id, status=VideoStatus.CLEANED)
+            return freed
 
     def clean_video_ids(
         self,
@@ -281,7 +336,7 @@ class DiskCleaner:
             if not v.keep_forever and not vtb_pins.get(v.vtuber_id or -1, False)
         ]
         # FIFO: oldest updated/uploaded first
-        uploaded.sort(key=lambda v: v.updated_at)
+        uploaded.sort(key=lambda v: _parse_iso_utc(v.updated_at) or datetime.max.replace(tzinfo=timezone.utc))
 
         cleaned_ids: list[int] = []
         freed_total = 0

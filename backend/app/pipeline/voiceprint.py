@@ -15,6 +15,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -206,7 +207,7 @@ def _embed_samples(model, samples, dev):
         fbank = compute_fbank(t)
         weights = torch.ones((1, fbank.shape[1]), dtype=torch.float32, device=dev)
         v = model(fbank, weights).cpu().numpy()[0]
-        if not np.isnan(v).any():
+        if np.isfinite(v).all():
             nrm = float(np.linalg.norm(v))
             if nrm > 1e-12:
                 vecs.append((v / nrm).tolist())
@@ -223,8 +224,19 @@ with wave.open(str(wav_path), "rb") as wf:
     raw = wf.readframes(nframes)
     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
-with (loaded_model(model_path, device) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
-    vec = _embed_samples(model, samples, device)
+def _run_on_device(dev, mp):
+    with (loaded_model(mp, dev) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
+        return _embed_samples(model, samples, dev)
+
+try:
+    vec = _run_on_device(device, model_path)
+except Exception:
+    if device == "cuda":
+        cpu_mp = model_path.parent / "wespeaker-cpu.ts"
+        fallback_mp = cpu_mp if cpu_mp.is_file() else model_path
+        vec = _run_on_device("cpu", fallback_mp)
+    else:
+        raise
 if vec is None:
     raise RuntimeError("No valid embedding produced for sample (too short or NaN)")
 print(json.dumps(vec))
@@ -244,15 +256,17 @@ def extract_wav_clip(
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-ss",
         f"{max(0.0, start_sec):.3f}",
         "-t",
-        f"{max(1.0, duration_sec):.3f}",
+        f"{max(0.6, duration_sec):.3f}",
         "-i",
         str(input_media),
+        "-vn",
         "-ac",
         "1",
         "-ar",
@@ -273,7 +287,7 @@ def extract_wav_clip(
         check=False,
         **hidden_subprocess_kwargs(),
     )
-    if completed.returncode != 0 or not output_wav.is_file():
+    if completed.returncode != 0 or not output_wav.is_file() or output_wav.stat().st_size <= 44:
         raise RuntimeError(f"FFmpeg WAV clip extraction failed: {completed.stderr.strip()}")
     return output_wav
 
@@ -361,7 +375,7 @@ def _embed_samples(model, samples, dev):
         fbank = compute_fbank(t)
         weights = torch.ones((1, fbank.shape[1]), dtype=torch.float32, device=dev)
         v = model(fbank, weights).cpu().numpy()[0]
-        if not np.isnan(v).any():
+        if np.isfinite(v).all():
             nrm = float(np.linalg.norm(v))
             if nrm > 1e-12:
                 vecs.append((v / nrm).tolist())
@@ -374,25 +388,38 @@ def _embed_samples(model, samples, dev):
 
 
 groups = json.loads(manifest_path.read_text(encoding="utf-8"))
-out = {}
-with (loaded_model(model_path, device) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
-    for tid, wav_list in groups.items():
-        vecs = []
-        for wp in wav_list:
-            try:
-                with wave.open(str(wp), "rb") as wf:
-                    raw = wf.readframes(wf.getnframes())
-                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                v = _embed_samples(model, samples, device)
-                if v is not None:
-                    vecs.append(v)
-            except Exception:
-                continue
-        if vecs:
-            dim = len(vecs[0])
-            mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
-            nrm = math.sqrt(sum(x * x for x in mean))
-            out[tid] = [x / nrm for x in mean] if nrm > 1e-12 else mean
+
+def _run_batch(dev, mp):
+    res = {}
+    with (loaded_model(mp, dev) as model, jit_fusion_disabled(), tf32_disabled(), torch.inference_mode()):
+        for tid, wav_list in groups.items():
+            vecs = []
+            for wp in wav_list:
+                try:
+                    with wave.open(str(wp), "rb") as wf:
+                        raw = wf.readframes(wf.getnframes())
+                        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    v = _embed_samples(model, samples, dev)
+                    if v is not None:
+                        vecs.append(v)
+                except Exception:
+                    continue
+            if vecs:
+                dim = len(vecs[0])
+                mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+                nrm = math.sqrt(sum(x * x for x in mean))
+                res[tid] = [x / nrm for x in mean] if nrm > 1e-12 else mean
+    return res
+
+try:
+    out = _run_batch(device, model_path)
+except Exception:
+    if device == "cuda":
+        cpu_mp = model_path.parent / "wespeaker-cpu.ts"
+        fallback_mp = cpu_mp if cpu_mp.is_file() else model_path
+        out = _run_batch("cpu", fallback_mp)
+    else:
+        raise
 
 print(json.dumps(out))
 """
@@ -415,19 +442,22 @@ def extract_embeddings_batch_via_nonoka(
     if not payload:
         return {}
 
-    with tempfile.TemporaryDirectory(prefix="ay_vp_batch_") as tmpdir:
-        manifest = Path(tmpdir) / "batch.json"
-        manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        completed = subprocess.run(
-            [str(asr_python), "-c", _BATCH_EXTRACT_HELPER_CODE, str(model_path), str(manifest), detection.engines_dir],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-            **hidden_subprocess_kwargs(),
-        )
+    try:
+        with tempfile.TemporaryDirectory(prefix="ay_vp_batch_") as tmpdir:
+            manifest = Path(tmpdir) / "batch.json"
+            manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            completed = subprocess.run(
+                [str(asr_python), "-c", _BATCH_EXTRACT_HELPER_CODE, str(model_path), str(manifest), detection.engines_dir],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+    except (OSError, subprocess.SubprocessError):
+        return {}
     if completed.returncode != 0 or not completed.stdout.strip():
         return {}
     try:
@@ -442,6 +472,22 @@ def extract_embeddings_batch_via_nonoka(
     return result
 
 
+_ALIAS_STOPWORDS = {
+    "hololive",
+    "にじさんじ",
+    "nijisanji",
+    "official",
+    "channel",
+    "vtuber",
+    "ch",
+    "公式",
+    "ホロライブ",
+    "vspo",
+    "ぶいすぽ",
+    "チャンネル",
+}
+
+
 def extract_vtuber_aliases(name: str, extra_aliases: str = "") -> list[str]:
     """Extract matchable core aliases from a VTuber channel name and user-defined aliases.
 
@@ -451,21 +497,26 @@ def extract_vtuber_aliases(name: str, extra_aliases: str = "") -> list[str]:
     out: list[str] = []
 
     def _add_token(tok: str) -> None:
-        cleaned = tok.strip().lower()
-        if not cleaned or cleaned in out:
+        cleaned = unicodedata.normalize("NFKC", tok or "").strip().lower()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned or cleaned in out or cleaned in _ALIAS_STOPWORDS:
             return
         is_ascii = all(ord(ch) < 128 for ch in cleaned)
         if (is_ascii and len(cleaned) >= 3) or (not is_ascii and len(cleaned) >= 2):
             out.append(cleaned)
 
-    raw = (name or "").strip()
+    raw = unicodedata.normalize("NFKC", name or "").strip()
     if raw:
         _add_token(raw)
         stripped = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", " ", raw).strip()
         if stripped:
-            _add_token(re.sub(r"\s+", " ", stripped))
+            _add_token(stripped)
             for part in re.split(r"[/|｜・•,，、]+", stripped):
                 _add_token(part)
+                # Strip channel suffixes like "Suisei Channel" / "Pekora Ch." / "星街チャンネル"
+                no_ch = re.sub(r"(?:\s+(?:ch\.?|channel|official|vtuber)|チャンネル)$", "", part.strip(), flags=re.IGNORECASE).strip()
+                if no_ch and no_ch != part.strip():
+                    _add_token(no_ch)
 
     for raw_alias in re.split(r"[,，、;；/|｜\r\n]+", extra_aliases or ""):
         _add_token(raw_alias)
@@ -491,7 +542,7 @@ def is_vtuber_mentioned(name: str, mentioned_text: str, *, aliases: str = "", ch
     """Return True if any core alias, custom nickname, channel ID, or @handle appears in `mentioned_text`."""
     if not mentioned_text:
         return False
-    low = mentioned_text.lower()
+    low = unicodedata.normalize("NFKC", mentioned_text).lower()
     if channel_id and channel_id.strip().lower() in low:
         return True
     handle = _extract_channel_handle(channel_url)
@@ -551,27 +602,36 @@ def pick_representative_segments_for_track(
     max_duration_sec: float = 12.0,
 ) -> list[tuple[float, float]]:
     """Pick up to `max_clips` clean, solo (non-overlapping), well-spaced utterances for robust voiceprints."""
-    scored: list[tuple[float, float, float]] = []  # (score, t0, clip_dur)
-    for seg in segments:
-        t0 = float(seg.get("t0", 0.0))
-        t1 = float(seg.get("t1", 0.0))
-        dur = t1 - t0
-        if dur < 1.5:
-            continue
-        clip_dur = min(dur, max_duration_sec)
-        clip_end = t0 + clip_dur
-        overlap = 0.0
-        for o0, o1 in other_intervals:
-            if o1 <= t0:
+    def _collect_scored(min_dur: float) -> list[tuple[float, float, float]]:
+        items: list[tuple[float, float, float]] = []
+        for seg in segments:
+            try:
+                t0 = float(seg.get("t0", 0.0))
+                t1 = float(seg.get("t1", 0.0))
+            except (TypeError, ValueError):
                 continue
-            if o0 >= clip_end:
-                break
-            overlap += max(0.0, min(clip_end, o1) - max(t0, o0))
-        solo_ratio = max(0.0, 1.0 - overlap / max(0.1, clip_dur))
-        # Prefer clean solo 3.5-10s utterances; heavily penalize cross-talk overlaps
-        len_score = min(clip_dur, 9.0) / 9.0
-        score = solo_ratio * 2.5 + len_score
-        scored.append((score, t0, clip_dur))
+            if not (math.isfinite(t0) and math.isfinite(t1)):
+                continue
+            dur = t1 - t0
+            if dur < min_dur:
+                continue
+            clip_dur = min(dur, max_duration_sec)
+            clip_end = t0 + clip_dur
+            overlap = 0.0
+            for o0, o1 in other_intervals:
+                if o1 <= t0:
+                    continue
+                if o0 >= clip_end:
+                    break
+                overlap += max(0.0, min(clip_end, o1) - max(t0, o0))
+            solo_ratio = max(0.0, 1.0 - overlap / max(0.1, clip_dur))
+            # Prefer clean solo 3.5-10s utterances; heavily penalize cross-talk overlaps
+            len_score = min(clip_dur, 9.0) / 9.0
+            score = solo_ratio * 2.5 + len_score
+            items.append((score, t0, clip_dur))
+        return items
+
+    scored = _collect_scored(1.5) or _collect_scored(0.6)
 
     if not scored:
         return []
@@ -673,9 +733,15 @@ def match_tracks_to_vtubers(
                     )
                     content = str(resp.get("content") or "").strip()
                     m_obj = re.search(r"\{[\s\S]*\}", content)
-                    picked_id = json.loads(m_obj.group(0) if m_obj else content).get("vtuber_id")
+                    raw_picked = json.loads(m_obj.group(0) if m_obj else content).get("vtuber_id")
+                    picked_id: int | None = None
+                    if raw_picked is not None and not isinstance(raw_picked, bool):
+                        try:
+                            picked_id = int(raw_picked)
+                        except (TypeError, ValueError):
+                            picked_id = None
                     for sim, vid, name, color, _m in scored:
-                        if vid == picked_id:
+                        if picked_id is not None and vid == picked_id:
                             results[track_id] = TrackMatchResult(
                                 track_id=track_id,
                                 vtuber_id=vid,
@@ -752,7 +818,7 @@ def resolve_collab_track_identities(
     with tempfile.TemporaryDirectory(prefix="ay_vp_") as tmpdir:
         tmp_root = Path(tmpdir)
         wav_groups: dict[str, list[Path]] = {}
-        for track in tracks:
+        for t_idx, track in enumerate(tracks):
             tid = str(track.get("id") or "")
             if not tid or tid.startswith("ocr"):
                 continue
@@ -783,13 +849,12 @@ def resolve_collab_track_identities(
                 if vecs:
                     track_embeddings[tid] = average_embeddings(vecs)
             else:
-                safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "_", tid)
                 extracted: list[Path] = []
                 for c_idx, (t0, dur) in enumerate(clips):
                     try:
                         wav = extract_wav_clip(
                             media_path,
-                            tmp_root / f"{safe_tid}_{c_idx}.wav",
+                            tmp_root / f"trk_{t_idx}_{c_idx}.wav",
                             start_sec=t0,
                             duration_sec=dur,
                             ffmpeg_bin=ffmpeg_bin,
@@ -805,12 +870,16 @@ def resolve_collab_track_identities(
             if batch_vecs:
                 track_embeddings.update(batch_vecs)
             else:
-                # Fallback to single-clip per-track extraction if batch subprocess fails
+                # Fallback to per-clip extraction across all clips if batch subprocess fails
                 for tid, wavs in wav_groups.items():
-                    try:
-                        track_embeddings[tid] = extract_embedding_via_nonoka(wavs[0], detection)
-                    except Exception:  # noqa: BLE001
-                        continue
+                    fb_vecs: list[list[float]] = []
+                    for wp in wavs:
+                        try:
+                            fb_vecs.append(extract_embedding_via_nonoka(wp, detection))
+                        except Exception:  # noqa: BLE001
+                            continue
+                    if fb_vecs:
+                        track_embeddings[tid] = average_embeddings(fb_vecs)
 
     if not voiceprint_bank:
         return {}, track_embeddings

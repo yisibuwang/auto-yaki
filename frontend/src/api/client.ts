@@ -11,6 +11,7 @@ import type {
   NonokaKnowledgeEntry,
   NonokaSettingsSnapshot,
   NonokaSyncStatus,
+  ProxyTestResult,
   PublishMode,
   PublishTemplate,
   RenderEstimateResult,
@@ -21,6 +22,7 @@ import type {
   SystemStatus,
   ToolCatalogItem,
   UpdateCheckResult,
+  VideoDetailResponse,
   VideoRecord,
   VideoStatus,
   VoiceprintRecord,
@@ -56,11 +58,38 @@ function formatErrorDetail(detail: unknown): string {
   return String(detail);
 }
 
+const NO_TIMEOUT_PREFIXES = ["/api/dev/pick-local-file", "/api/dev/import-local-video"];
+const LONG_TIMEOUT_PREFIXES = [
+  "/api/monitor/poll",
+  "/api/videos/enqueue-batch",
+  "/api/system/nonoka-capabilities",
+  "/api/system/nonoka-settings",
+  "/api/system/nonoka-knowledge",
+  "/api/system/check-update",
+  "/api/tools/check-updates",
+  "/api/vtubers/",
+];
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init,
-  });
+  const skipTimeout = Boolean(init?.signal) || NO_TIMEOUT_PREFIXES.some((p) => path.startsWith(p));
+  const timeoutMs = LONG_TIMEOUT_PREFIXES.some((p) => path.startsWith(p)) ? 120000 : 45000;
+  const controller = skipTimeout ? null : new AbortController();
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  let resp: Response;
+  try {
+    resp = await fetch(path, {
+      ...init,
+      signal: init?.signal ?? controller?.signal,
+      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    });
+  } catch (err) {
+    if (controller?.signal.aborted) {
+      throw new Error("请求超时，请检查后台服务或网络连接后重试");
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
@@ -153,6 +182,12 @@ export const api = {
 
   listVideos: (status?: VideoStatus) =>
     req<VideoRecord[]>(status ? `/api/videos?status=${encodeURIComponent(status)}` : "/api/videos"),
+  getVideoDetail: (id: number) => req<VideoDetailResponse>(`/api/videos/${id}`),
+  setVideoPriority: (id: number, pinned: boolean) =>
+    req<VideoRecord>(`/api/videos/${id}/priority`, {
+      method: "POST",
+      body: JSON.stringify({ pinned }),
+    }),
   getReviewBundle: (id: number) => req<ReviewBundle>(`/api/videos/${id}/review`),
   patchVideo: (
     id: number,
@@ -344,6 +379,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  enqueueVideoBatch: (payload: {
+    urls: string[];
+    vtuber_id?: number | null;
+    force_requeue?: boolean;
+    allow_live_wait?: boolean;
+    collab_vtuber_ids?: number[] | null;
+  }) =>
+    req<{
+      added: VideoRecord[];
+      requeued: VideoRecord[];
+      waiting_live: VideoRecord[];
+      failed: Array<{ url: string; error: string }>;
+      expanded_from_playlists: number;
+      truncated_count?: number;
+      total_submitted: number;
+    }>("/api/videos/enqueue-batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   getStorage: () => req<StorageSummary>("/api/storage"),
   runCleanup: (
@@ -410,7 +464,16 @@ export const api = {
       body: JSON.stringify({ keys }),
     }),
 
+  testProxy: (payload?: { proxy_mode?: "system" | "custom" | "none"; proxy?: string }) =>
+    req<ProxyTestResult>("/api/system/test-proxy", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
   getToolsCatalog: () => req<ToolCatalogItem[]>("/api/tools/catalog"),
+  checkToolsUpdates: () =>
+    req<{ latest: Record<string, string>; catalog: ToolCatalogItem[] }>("/api/tools/check-updates", {
+      method: "POST",
+    }),
   installTool: (toolId: string) =>
     req<{ tool_id: string; status: string }>("/api/tools/install", {
       method: "POST",
@@ -469,12 +532,14 @@ export function connectEventStream(
   let hasOpenedOnce = false;
   let ws: WebSocket | null = null;
   let retryTimer: number | undefined;
+  let backoffMs = 1000;
 
   const open = () => {
     if (closed) return;
     ws = new WebSocket(url);
     ws.onopen = () => {
       if (closed) return;
+      backoffMs = 1000;
       const isReconnect = hasOpenedOnce;
       hasOpenedOnce = true;
       onOpen?.(isReconnect);
@@ -489,7 +554,9 @@ export function connectEventStream(
     };
     ws.onclose = () => {
       if (!closed) {
-        retryTimer = window.setTimeout(open, 2500);
+        const delay = backoffMs;
+        backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));
+        retryTimer = window.setTimeout(open, delay);
       }
     };
   };

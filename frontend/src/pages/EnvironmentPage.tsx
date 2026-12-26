@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { CookieStatusItem, EngineBackend, SystemStatus, ToolCatalogItem } from "../api/types";
+import type {
+  CookieStatusItem,
+  EngineBackend,
+  ProxyTestResult,
+  SystemStatus,
+  ToolCatalogItem,
+} from "../api/types";
 import { Icon } from "../components/Icon";
 import { MdLinearProgress } from "../components/MdLinearProgress";
 import { NonokaStatusPill } from "../components/StatusPill";
@@ -25,7 +31,10 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
   // 2. Network proxy mode (system / custom / none) & tool chain one-click downloader
   const [proxyMode, setProxyMode] = useState<"system" | "custom" | "none">("system");
   const [proxy, setProxy] = useState("");
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
   const [tools, setTools] = useState<ToolCatalogItem[]>([]);
+  const [checkingToolUpdates, setCheckingToolUpdates] = useState(false);
 
   // 3. YouTube download cookies & PO Token
   const [potServerHome, setPotServerHome] = useState("");
@@ -46,11 +55,27 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
     }
   }, []);
 
+  const anyToolInstalling = tools.some((t) => t.install_state.running);
+  const wasToolInstallingRef = useRef(false);
+
+  // Load once on mount; poll only while an installation is actively running (on-demand polling)
   useEffect(() => {
     loadToolsAndCookies();
-    const timer = window.setInterval(loadToolsAndCookies, 3000);
-    return () => window.clearInterval(timer);
   }, [loadToolsAndCookies]);
+
+  useEffect(() => {
+    if (wasToolInstallingRef.current && !anyToolInstalling) {
+      onRefreshSystem().catch(() => {});
+    }
+    wasToolInstallingRef.current = anyToolInstalling;
+    if (!anyToolInstalling) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        loadToolsAndCookies();
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [anyToolInstalling, loadToolsAndCookies, onRefreshSystem]);
 
   useEffect(() => {
     api
@@ -92,6 +117,10 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
       // Merge existing `download` keys so max_height from SettingsPage is preserved
       const latest = await api.getSettings();
       const prevDl = (latest.download as Record<string, unknown>) || {};
+      const nextPotHome = potServerHome.trim();
+      const prevPotHome = String(prevDl.pot_server_home || "").trim();
+      const prevPotPlugin = String(prevDl.pot_plugin_dir || "").trim();
+      const nextPotPlugin = !prevPotPlugin || prevPotPlugin === prevPotHome ? nextPotHome : prevPotPlugin;
       await api.saveSettings({
         engine_backend: engineBackend,
         nonoka: {
@@ -109,8 +138,8 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
         proxy: proxy.trim(),
         download: {
           ...prevDl,
-          pot_server_home: potServerHome.trim(),
-          pot_plugin_dir: potServerHome.trim(),
+          pot_server_home: nextPotHome,
+          pot_plugin_dir: nextPotPlugin,
         },
       });
       await onRefreshSystem();
@@ -129,6 +158,51 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
       await loadToolsAndCookies();
     } catch (err) {
       onToast(`启动下载失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleCheckToolUpdates = async () => {
+    setCheckingToolUpdates(true);
+    try {
+      const res = await api.checkToolsUpdates();
+      setTools(res.catalog);
+      const updatable = res.catalog.filter((t) => t.has_update);
+      if (updatable.length > 0) {
+        onToast(`检测到 ${updatable.length} 个工具可更新：${updatable.map((t) => t.name).join("、")}`);
+      } else if (Object.keys(res.latest || {}).length > 0) {
+        onToast("检查完成：已安装工具均为最新版本");
+      } else {
+        onToast("未能连接上游版本源，请检查网络代理设置");
+      }
+    } catch (err) {
+      onToast(`检查工具更新失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCheckingToolUpdates(false);
+    }
+  };
+
+  const handleTestProxy = async () => {
+    setTestingProxy(true);
+    setProxyTestResult(null);
+    try {
+      const res = await api.testProxy({
+        proxy_mode: proxyMode,
+        proxy: proxy.trim(),
+      });
+      setProxyTestResult(res);
+      if (res.youtube.ok && res.bilibili.ok) {
+        onToast(
+          `连通性正常：YouTube ${res.youtube.latency_ms}ms · B 站 ${res.bilibili.latency_ms}ms`
+        );
+      } else if (!res.youtube.ok) {
+        onToast(`YouTube 连通失败：${res.youtube.error || "请检查代理设置"}`);
+      } else {
+        onToast(`B 站连通异常：${res.bilibili.error || "请检查网络"}`);
+      }
+    } catch (err) {
+      onToast(`代理测试失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setTestingProxy(false);
     }
   };
 
@@ -448,26 +522,95 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
             </div>
           </div>
         )}
+
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div className="md-row" style={{ flexWrap: "wrap", gap: 8 }}>
+            <button
+              type="button"
+              className="md-btn tonal sm"
+              disabled={testingProxy}
+              onClick={handleTestProxy}
+            >
+              <Icon name="refresh" size={15} className={testingProxy ? "md-spin" : undefined} />
+              {testingProxy ? "测速中..." : "测试代理连通性"}
+            </button>
+            {proxyTestResult && (
+              <>
+                <span
+                  className={`md-status-pill ${proxyTestResult.youtube.ok ? "success" : "error"} tabular-nums`}
+                  title={proxyTestResult.youtube.error || `HTTP ${proxyTestResult.youtube.status_code}`}
+                >
+                  YouTube：
+                  {proxyTestResult.youtube.ok
+                    ? `连通 ${proxyTestResult.youtube.latency_ms}ms`
+                    : `不可达 (${proxyTestResult.youtube.error || "超时"})`}
+                </span>
+                <span
+                  className={`md-status-pill ${proxyTestResult.bilibili.ok ? "success" : "warning"} tabular-nums`}
+                  title={proxyTestResult.bilibili.error || `HTTP ${proxyTestResult.bilibili.status_code}`}
+                >
+                  B 站：
+                  {proxyTestResult.bilibili.ok
+                    ? `连通 ${proxyTestResult.bilibili.latency_ms}ms`
+                    : `异常 (${proxyTestResult.bilibili.error || "超时"})`}
+                </span>
+              </>
+            )}
+          </div>
+          {proxyTestResult && (
+            <span className="md-card-subtitle">
+              测试路径：{proxyTestResult.effective_proxy || "直连"}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* 3. Tool Chain One-Click Auto-Download */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div className="md-row-between" style={{ flexWrap: "wrap" }}>
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
             <h3 className="md-card-title">3. 环境工具链与一键下载</h3>
             <p className="md-card-subtitle">
               自动下载官方 Windows x64 二进制到 <code>data/tools/</code>（自动沿用上方网络代理设置），无需手动配置系统环境变量。
             </p>
           </div>
+          <button
+            type="button"
+            className="md-btn outlined sm"
+            disabled={checkingToolUpdates}
+            onClick={handleCheckToolUpdates}
+          >
+            <Icon name="refresh" size={15} className={checkingToolUpdates ? "md-spin" : undefined} />
+            {checkingToolUpdates ? "检查中..." : "检查工具更新"}
+          </button>
         </div>
 
         <div className="md-grid-2">
           {tools.map((tool) => (
             <div key={tool.id} className="md-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-              <div className="md-row-between" style={{ alignItems: "flex-start" }}>
+              <div className="md-row-between" style={{ alignItems: "flex-start", gap: 8 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 600 }}>{tool.name}</div>
-                  <div className="md-card-subtitle">{tool.description}</div>
+                  <div className="md-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 600 }}>{tool.name}</span>
+                    {tool.version && (
+                      <span
+                        className="md-status-pill neutral tabular-nums"
+                        style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                        title={`当前版本：${tool.version}`}
+                      >
+                        {tool.version}
+                      </span>
+                    )}
+                    {tool.has_update && tool.latest_version && (
+                      <span
+                        className="md-status-pill primary tabular-nums"
+                        style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                      >
+                        可升级 {tool.latest_version}
+                      </span>
+                    )}
+                  </div>
+                  <div className="md-card-subtitle" style={{ marginTop: 2 }}>{tool.description}</div>
                 </div>
                 <span className={`md-status-pill ${tool.installed ? "success" : "warning"}`}>
                   {tool.installed ? "已就绪" : "未安装"}
@@ -503,11 +646,17 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
               <div className="md-row" style={{ gap: 8 }}>
                 <button
                   type="button"
-                  className={`md-btn ${tool.installed ? "tonal" : "filled"} sm`}
+                  className={`md-btn ${!tool.installed || tool.has_update ? "filled" : "tonal"} sm`}
                   disabled={tool.install_state.running}
                   onClick={() => handleInstallTool(tool.id, tool.name)}
                 >
-                  {tool.install_state.running ? "下载中..." : tool.installed ? "重新下载/更新" : "一键下载安装"}
+                  {tool.install_state.running
+                    ? "下载中..."
+                    : tool.has_update && tool.latest_version
+                      ? `升级至 ${tool.latest_version}`
+                      : tool.installed
+                        ? "重新下载/更新"
+                        : "一键下载安装"}
                 </button>
                 <a
                   href={tool.download_url}
@@ -526,17 +675,49 @@ export const EnvironmentPage: React.FC<Props> = ({ system, onRefreshSystem, onTo
 
       {/* 4. YouTube Download Auth (Cookies & PO Token) */}
       <div className="md-card outlined" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="md-row-between">
+        <div className="md-row-between" style={{ flexWrap: "wrap", gap: 8 }}>
           <div>
             <h3 className="md-card-title">4. YouTube 下载鉴权（Cookies 与 PO Token）</h3>
             <p className="md-card-subtitle">
               用于绕过 YouTube 下载风控与 403 限流；支持直接粘贴 Netscape <code>cookies.txt</code> 原文或导入文件，保存后不回显明文。
             </p>
           </div>
-          <span className={`md-status-pill ${ytCookieStatus?.configured ? "success" : "neutral"}`}>
-            {ytCookieStatus?.configured ? `已配置 · ${ytCookieStatus.line_count} 条` : "未配置"}
-          </span>
+          <div className="md-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <span className={`md-status-pill ${ytCookieStatus?.configured ? "success" : "neutral"}`}>
+              {ytCookieStatus?.configured ? `已配置 · ${ytCookieStatus.line_count} 条` : "未配置"}
+            </span>
+            {ytCookieStatus?.configured && ytCookieStatus.expired && (
+              <span className="md-status-pill error" title={ytCookieStatus.warning || "部分关键 Cookie 已过期"}>
+                <Icon name="error" size={13} /> 已过期
+              </span>
+            )}
+            {ytCookieStatus?.configured && !ytCookieStatus.expired && ytCookieStatus.expiring_soon && (
+              <span className="md-status-pill warning" title={ytCookieStatus.warning || ""}>
+                <Icon name="warning" size={13} /> 即将过期 ({ytCookieStatus.expires_at?.slice(0, 10)})
+              </span>
+            )}
+            {ytCookieStatus?.configured &&
+              !ytCookieStatus.expired &&
+              !ytCookieStatus.expiring_soon &&
+              ytCookieStatus.expires_at && (
+                <span className="md-status-pill neutral tabular-nums">
+                  有效期至 {ytCookieStatus.expires_at.slice(0, 10)}
+                </span>
+              )}
+          </div>
         </div>
+
+        {ytCookieStatus?.warning && (
+          <div
+            className={`md-banner ${ytCookieStatus.expired ? "error" : "warning"}`}
+            style={{ padding: "8px 12px", borderRadius: 10, fontSize: 12.5 }}
+          >
+            <div className="md-row" style={{ gap: 8 }}>
+              <Icon name={ytCookieStatus.expired ? "error" : "warning"} size={16} />
+              <span>{ytCookieStatus.warning}</span>
+            </div>
+          </div>
+        )}
 
         <div className="md-grid-2">
           <textarea

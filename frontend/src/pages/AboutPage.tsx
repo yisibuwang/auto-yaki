@@ -103,7 +103,7 @@ export const AboutPage: React.FC<Props> = ({
   onToast,
 }) => {
   const developerMode = Boolean(system?.developer_mode);
-  const appVersion = system?.app_version || "V1.2";
+  const appVersion = system?.app_version || "V1.3";
   const autoUpdateEnabled = system?.auto_update?.enabled ?? true;
   const autoApplyWhenIdle = system?.auto_update?.auto_apply_when_idle ?? true;
   const uState = updateState?.state || "idle";

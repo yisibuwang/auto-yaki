@@ -7,7 +7,16 @@ import sys
 import urllib.request
 from typing import Any
 
+import httpx
+
 DIRECT_PROXY_SENTINEL = "direct"
+_WIN_PROXY_MAP_RE = re.compile(r"^(?:https?|socks\d*h?)=", re.IGNORECASE)
+
+
+def _normalize_scheme(url: str) -> str:
+    if url.lower().startswith("socks://"):
+        return "socks5://" + url[len("socks://") :]
+    return url
 
 
 def normalize_proxy_url(raw: str) -> str:
@@ -19,8 +28,8 @@ def normalize_proxy_url(raw: str) -> str:
         return DIRECT_PROXY_SENTINEL
 
     # Windows ProxyServer may be formatted as "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=..."
-    # or include schemes like "http=http://127.0.0.1:7890;https=http://127.0.0.1:7890"
-    if ";" in text or re.match(r"^(?:https?|socks\d*)=", text, re.IGNORECASE):
+    # Only parse as key=value pairs when formatted that way (do NOT split URLs whose passwords contain ';').
+    if _WIN_PROXY_MAP_RE.match(text):
         pairs: dict[str, str] = {}
         for part in text.split(";"):
             if "=" in part:
@@ -29,15 +38,21 @@ def normalize_proxy_url(raw: str) -> str:
                 v_clean = v.strip()
                 if v_clean:
                     pairs[k_low] = v_clean
-        for key, scheme in (("https", "http"), ("http", "http"), ("socks", "socks5")):
+        for key, scheme in (
+            ("https", "http"),
+            ("http", "http"),
+            ("socks5h", "socks5h"),
+            ("socks5", "socks5"),
+            ("socks", "socks5"),
+        ):
             if key in pairs:
                 val = pairs[key]
-                return val if "://" in val else f"{scheme}://{val}"
+                return _normalize_scheme(val) if "://" in val else f"{scheme}://{val}"
         return ""
 
     if "://" not in text:
         return f"http://{text}"
-    return text
+    return _normalize_scheme(text)
 
 
 def detect_system_proxy() -> str:
@@ -93,7 +108,7 @@ def resolve_proxy_info(repo: Any) -> dict[str, str]:
         client_proxy = DIRECT_PROXY_SENTINEL
     elif mode == "custom":
         effective = custom_proxy
-        client_proxy = custom_proxy
+        client_proxy = custom_proxy or DIRECT_PROXY_SENTINEL
     else:
         effective = system_proxy
         client_proxy = system_proxy
@@ -112,6 +127,17 @@ def resolve_effective_proxy(repo: Any) -> str:
     return resolve_proxy_info(repo)["client_proxy"]
 
 
+def is_valid_proxy_url(raw: str) -> bool:
+    norm = normalize_proxy_url(raw)
+    if not norm or norm.lower() == DIRECT_PROXY_SENTINEL:
+        return True
+    try:
+        parsed = httpx.URL(norm)
+        return parsed.scheme.lower() in {"http", "https", "socks5", "socks5h"} and bool(parsed.host)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def apply_httpx_proxy_kwargs(kwargs: dict[str, Any], proxy: str = "") -> dict[str, Any]:
     """Mutate and return `httpx.Client` kwargs honoring `direct`, explicit URL, or default."""
     cleaned = (proxy or "").strip()
@@ -119,7 +145,7 @@ def apply_httpx_proxy_kwargs(kwargs: dict[str, Any], proxy: str = "") -> dict[st
         kwargs["trust_env"] = False
     elif cleaned:
         norm = normalize_proxy_url(cleaned)
-        if norm and norm.lower() != DIRECT_PROXY_SENTINEL:
+        if norm and norm.lower() != DIRECT_PROXY_SENTINEL and is_valid_proxy_url(norm):
             kwargs["proxy"] = norm
             kwargs["trust_env"] = False
     return kwargs

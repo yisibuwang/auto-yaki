@@ -19,8 +19,10 @@ from ..system.proxy import ytdlp_proxy_args
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 _FORMAT_INTERMEDIATE_RE = re.compile(r"^source\.f[A-Za-z0-9_-]+\.", re.IGNORECASE)
-_RATE_LIMIT_RE = re.compile(r"^\d+(?:\.\d+)?[KMGkmg]?$")
-_BLOCKED_YTDLP_FLAGS = {
+_RATE_LIMIT_RE = re.compile(r"^(\d+(?:\.\d+)?)([KMGkmg]?)$")
+_SOURCE_VIDEO_SUFFIXES = (".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts")
+_SOURCE_THUMB_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+_BLOCKED_YTDLP_VALUE_FLAGS = {
     "--exec",
     "--exec-before-download",
     "-o",
@@ -28,21 +30,41 @@ _BLOCKED_YTDLP_FLAGS = {
     "--paths",
     "-P",
     "--config-location",
+    "--config-locations",
+    "--plugin-dirs",
     "--batch-file",
     "-a",
     "--print-to-file",
+    "--download-archive",
 }
+_BLOCKED_YTDLP_BOOL_FLAGS = {
+    "-s",
+    "--simulate",
+    "--skip-download",
+    "--dump-json",
+    "--dump-single-json",
+}
+_BLOCKED_ATTACHED_SHORT_PREFIXES = ("-o", "-P", "-a")
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
 
 
 def sanitize_ytdlp_extra_args(raw: str) -> list[str]:
-    """Parse user-supplied extra yt-dlp flags safely while blocking shell-exec / output overrides."""
+    """Parse user-supplied extra yt-dlp flags safely while preserving Windows backslashes."""
     text = (raw or "").strip()
     if not text:
         return []
     try:
-        tokens = shlex.split(text)
+        # Use posix=False so Windows paths like `D:\yt\cache` keep backslashes intact,
+        # then unwrap one layer of matching outer quotes per token.
+        raw_tokens = shlex.split(text, posix=False)
     except ValueError as exc:
         raise ValueError(f"自定义 yt-dlp 参数引号不匹配：{exc}") from exc
+    tokens = [_strip_outer_quotes(tok) for tok in raw_tokens]
     cleaned: list[str] = []
     skip_next = False
     for tok in tokens:
@@ -50,9 +72,13 @@ def sanitize_ytdlp_extra_args(raw: str) -> list[str]:
             skip_next = False
             continue
         flag = tok.split("=", 1)[0].strip()
-        if flag in _BLOCKED_YTDLP_FLAGS:
+        if flag in _BLOCKED_YTDLP_VALUE_FLAGS:
             if "=" not in tok:
                 skip_next = True
+            continue
+        if flag in _BLOCKED_YTDLP_BOOL_FLAGS:
+            continue
+        if len(flag) > 2 and flag[:2] in _BLOCKED_ATTACHED_SHORT_PREFIXES:
             continue
         cleaned.append(tok)
     return cleaned
@@ -65,8 +91,9 @@ def normalize_rate_limit(raw: str) -> str:
         return ""
     # Strip optional trailing '/s' or 'B/s'
     val = re.sub(r"[bB]?/[sS]$", "", val)
-    if not _RATE_LIMIT_RE.match(val):
-        raise ValueError("下载限速格式无效，请填写如 5M、10M、800K 或留空不限")
+    m = _RATE_LIMIT_RE.match(val)
+    if not m or float(m.group(1)) <= 0:
+        raise ValueError("下载限速格式无效，请填写大于 0 的速率如 5M、10M、800K 或留空不限")
     return val.upper()
 
 
@@ -169,7 +196,7 @@ class YouTubeDownloader:
         if max_mb > 0:
             # Reserve ~15% for audio when picking video stream under the target filesize cap,
             # with graceful fallback to filesize_approx and smallest available stream.
-            v_mb = max(20, int(round(max_mb * 0.85)))
+            v_mb = max(1, min(max_mb, int(round(max_mb * 0.85))))
             fmt_expr = (
                 f"bv*{vf}[filesize<={v_mb}M]+{af}"
                 f"/bv*{vf}[filesize_approx<={v_mb}M]+{af}"
@@ -255,23 +282,33 @@ class YouTubeDownloader:
         cmd.append(url)
         return cmd, env, four_gates_ready
 
-    def download(
+    @staticmethod
+    def _purge_part_files(work_dir: Path) -> None:
+        if not work_dir.is_dir():
+            return
+        for entry in work_dir.iterdir():
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+            if ".part" in low or low.endswith(".ytdl") or low.startswith("source.temp."):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _run_download_once(
         self,
-        url: str,
+        cmd: list[str],
+        env: dict[str, str],
         work_dir: Path,
         *,
-        on_progress: Callable[[float, str], None] | None = None,
-        cancel_event: threading.Event | None = None,
-        pause_event: threading.Event | None = None,
-    ) -> DownloadResult:
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("视频下载已由用户取消")
-        if pause_event is not None and pause_event.is_set():
-            raise DownloadPausedError("视频下载已暂停")
-        work_dir.mkdir(parents=True, exist_ok=True)
-        cmd, env, four_gates = self.build_command(url, work_dir)
+        on_progress: Callable[[float, str], None] | None,
+        cancel_event: threading.Event | None,
+        pause_event: threading.Event | None,
+    ) -> tuple[int, list[str], str]:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -320,6 +357,7 @@ class YouTubeDownloader:
         watcher.start()
 
         lines: list[str] = []
+        returncode = -1
         assert proc.stdout is not None
         try:
             for raw_line in proc.stdout:
@@ -352,8 +390,61 @@ class YouTubeDownloader:
                 returncode = proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 _stop_proc(timeout_sec=1.0)
-                returncode = proc.wait(timeout=5)
+                try:
+                    returncode = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    returncode = -1
             watcher.join(timeout=2.0)
+
+        return returncode, lines, str(watch_state["timeout_reason"])
+
+    def download(
+        self,
+        url: str,
+        work_dir: Path,
+        *,
+        on_progress: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+    ) -> DownloadResult:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("视频下载已由用户取消")
+        if pause_event is not None and pause_event.is_set():
+            raise DownloadPausedError("视频下载已暂停")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        _cleanup_partial_merge_output(work_dir)
+        cmd, env, four_gates = self.build_command(url, work_dir)
+        max_sec = max(0, int(self.config.timeout_sec))
+        stall_sec = max(0, int(self.config.stall_timeout_sec))
+
+        returncode, lines, reason = self._run_download_once(
+            cmd,
+            env,
+            work_dir,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            pause_event=pause_event,
+        )
+
+        # Retry once cleanly if `--continue` hits HTTP 416 Range Not Satisfiable due to a stale `.part` file
+        if (
+            returncode != 0
+            and not reason
+            and not (cancel_event is not None and cancel_event.is_set())
+            and not (pause_event is not None and pause_event.is_set())
+        ):
+            tail_low = "\n".join(lines[-20:]).lower()
+            if "http error 416" in tail_low or "requested range not satisfiable" in tail_low:
+                self._purge_part_files(work_dir)
+                _cleanup_partial_merge_output(work_dir)
+                returncode, lines, reason = self._run_download_once(
+                    cmd,
+                    env,
+                    work_dir,
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                    pause_event=pause_event,
+                )
 
         if cancel_event is not None and cancel_event.is_set():
             _cleanup_partial_merge_output(work_dir)
@@ -361,32 +452,47 @@ class YouTubeDownloader:
         if pause_event is not None and pause_event.is_set():
             _cleanup_partial_merge_output(work_dir)
             raise DownloadPausedError("视频下载已暂停")
-        reason = str(watch_state["timeout_reason"])
         if reason == "stall" and returncode != 0:
+            _cleanup_partial_merge_output(work_dir)
             raise TimeoutError(f"yt-dlp 连续 {max(1, stall_sec // 60)} 分钟无进度输出，已判定下载卡死超时")
         if reason == "total" and returncode != 0:
+            _cleanup_partial_merge_output(work_dir)
             raise TimeoutError(f"yt-dlp 下载总耗时超过上限（{max(1, max_sec // 60)} 分钟）")
         if returncode != 0:
+            _cleanup_partial_merge_output(work_dir)
             tail = "\n".join(lines[-15:])
             raise RuntimeError(f"yt-dlp failed (exit {returncode}):\n{tail}")
 
-        video_path = work_dir / "source.mp4"
-        if not video_path.is_file():
-            candidates = sorted(work_dir.glob("source.*"))
-            media = [p for p in candidates if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+        video_path: Path | None = None
+        for ext in _SOURCE_VIDEO_SUFFIXES:
+            cand = work_dir / f"source{ext}"
+            if cand.is_file() and cand.stat().st_size > 0:
+                video_path = cand
+                break
+        if video_path is None:
+            media = [
+                p
+                for p in sorted(work_dir.glob("source.*"))
+                if p.is_file()
+                and p.stem == "source"
+                and p.suffix.lower() in _SOURCE_VIDEO_SUFFIXES
+                and p.stat().st_size > 0
+            ]
             if not media:
                 raise FileNotFoundError(f"Downloaded video file not found in {work_dir}")
             video_path = media[0]
 
         info_json = work_dir / "source.info.json"
-        thumb = work_dir / "source.jpg"
-        if not thumb.is_file():
-            thumbs = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
-            thumb = thumbs[0] if thumbs else None  # type: ignore[assignment]
+        thumb: Path | None = None
+        for ext in _SOURCE_THUMB_SUFFIXES:
+            cand_t = work_dir / f"source{ext}"
+            if cand_t.is_file() and cand_t.stat().st_size > 0:
+                thumb = cand_t
+                break
 
         return DownloadResult(
             video_path=video_path,
             info_json_path=info_json if info_json.is_file() else None,
-            thumbnail_path=thumb if thumb and thumb.is_file() else None,
+            thumbnail_path=thumb,
             used_four_gates=four_gates,
         )

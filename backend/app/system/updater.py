@@ -33,7 +33,7 @@ import httpx
 from .process import hidden_subprocess_kwargs
 from .proxy import apply_httpx_proxy_kwargs
 
-APP_VERSION = "V1.2"
+APP_VERSION = "V1.3"
 GITHUB_REPO = "yisibuwang/auto-yaki"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
@@ -304,7 +304,17 @@ def safe_extract_update_zip(zip_path: Path, dest_dir: Path, *, exe_name: str = "
 
 
 def _ps_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    escaped = value
+    for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        escaped = escaped.replace(ch, ch + ch)
+    return "'" + escaped + "'"
+
+
+def _sanitize_asset_name(raw_name: str, fallback: str = "AutoYaki-update.zip") -> str:
+    cleaned = Path((raw_name or "").replace("\\", "/")).name.strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 def build_windows_updater_script(
@@ -329,11 +339,11 @@ $BackupDir = Join-Path $InstallDir '.update_backup_tmp'
 function Write-Log([string]$Msg) {{
     try {{
         $logParent = Split-Path -Parent $LogPath
-        if ($logParent -and -not (Test-Path $logParent)) {{
-            New-Item -ItemType Directory -Force -Path $logParent | Out-Null
+        if ($logParent -and -not (Test-Path -LiteralPath $logParent)) {{
+            [System.IO.Directory]::CreateDirectory($logParent) | Out-Null
         }}
         $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-        Add-Content -Path $LogPath -Value "[$ts] $Msg" -Encoding UTF8
+        Add-Content -LiteralPath $LogPath -Value "[$ts] $Msg" -Encoding UTF8
     }} catch {{}}
 }}
 
@@ -351,7 +361,7 @@ Start-Sleep -Milliseconds 1500
 $exePath = Join-Path $InstallDir $ExeName
 $unlocked = $false
 for ($try = 0; $try -lt 25; $try++) {{
-    if (-not (Test-Path $exePath)) {{
+    if (-not (Test-Path -LiteralPath $exePath)) {{
         $unlocked = $true
         break
     }}
@@ -366,23 +376,24 @@ for ($try = 0; $try -lt 25; $try++) {{
 }}
 if (-not $unlocked) {{
     Write-Log "ERROR: $exePath remained locked after waiting; aborting update and relaunching existing app."
-    if (Test-Path $exePath) {{
+    if (Test-Path -LiteralPath $exePath) {{
         Start-Process -FilePath $exePath -WorkingDirectory $InstallDir
     }}
     exit 1
 }}
 
 # 3. Transactional swap (strictly preserving portable data/ directory)
-if (Test-Path $BackupDir) {{
-    Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
-}}
-New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-
 $movedOld = @()
+$copiedNew = @()
 try {{
+    if (Test-Path -LiteralPath $BackupDir) {{
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    [System.IO.Directory]::CreateDirectory($BackupDir) | Out-Null
+
     # Move existing runtime files (everything except data/ and backup dir) into same-drive backup dir
     # Retry briefly per item in case WebView2 / AV takes an extra moment to release DLL handles inside _internal/
-    $existingItems = Get-ChildItem -Path $InstallDir -Force
+    $existingItems = Get-ChildItem -LiteralPath $InstallDir -Force
     foreach ($item in $existingItems) {{
         if ($item.Name -ieq 'data' -or $item.Name -ieq '.update_backup_tmp') {{
             continue
@@ -392,7 +403,7 @@ try {{
         $lastErr = $null
         for ($mvTry = 0; $mvTry -lt 15; $mvTry++) {{
             try {{
-                Move-Item -Path $item.FullName -Destination $dest -Force
+                Move-Item -LiteralPath $item.FullName -Destination $dest -Force
                 $moved = $true
                 break
             }} catch {{
@@ -408,44 +419,51 @@ try {{
     Write-Log "Backed up old runtime items: $($movedOld -join ', ')"
 
     # Copy staged new version files into InstallDir (never touch data/)
-    $newItems = Get-ChildItem -Path $PayloadDir -Force
+    $newItems = Get-ChildItem -LiteralPath $PayloadDir -Force
     foreach ($item in $newItems) {{
         if ($item.Name -ieq 'data') {{
             continue
         }}
         $dest = Join-Path $InstallDir $item.Name
-        Copy-Item -Path $item.FullName -Destination $dest -Recurse -Force
+        $copiedNew += $item.Name
+        Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
     }}
 
-    if (-not (Test-Path $exePath)) {{
+    if (-not (Test-Path -LiteralPath $exePath)) {{
         throw "New $ExeName missing after copy!"
     }}
 
     Write-Log "Update applied successfully. Cleaning temporary backup & staging..."
     Set-Location $env:TEMP
-    Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
 }} catch {{
     Write-Log "ERROR during swap: $($_.Exception.Message). Rolling back..."
     try {{
-        foreach ($item in (Get-ChildItem -Path $InstallDir -Force)) {{
-            if ($item.Name -ieq 'data' -or $item.Name -ieq '.update_backup_tmp') {{
+        # Only delete items that were copied from the new payload; NEVER delete unbacked-up original files!
+        foreach ($name in $copiedNew) {{
+            if ($name -ieq 'data' -or $name -ieq '.update_backup_tmp') {{
                 continue
             }}
-            Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            $newTarget = Join-Path $InstallDir $name
+            if (Test-Path -LiteralPath $newTarget) {{
+                Remove-Item -LiteralPath $newTarget -Recurse -Force -ErrorAction SilentlyContinue
+            }}
         }}
         foreach ($name in $movedOld) {{
             $bakItem = Join-Path $BackupDir $name
-            if (Test-Path $bakItem) {{
-                Move-Item -Path $bakItem -Destination (Join-Path $InstallDir $name) -Force
+            if (Test-Path -LiteralPath $bakItem) {{
+                Move-Item -LiteralPath $bakItem -Destination (Join-Path $InstallDir $name) -Force
             }}
         }}
-        Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $BackupDir) {{
+            Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }}
         Write-Log "Rollback succeeded."
     }} catch {{
         Write-Log "CRITICAL: Rollback error: $($_.Exception.Message)"
     }}
-    if (Test-Path $exePath) {{
+    if (Test-Path -LiteralPath $exePath) {{
         Start-Process -FilePath $exePath -WorkingDirectory $InstallDir
     }}
     exit 1
@@ -625,11 +643,14 @@ class AppUpdateManager:
             run_gen = self._run_gen
             run_cancel = threading.Event()
             self._cancel_event = run_cancel
+            safe_asset_name = _sanitize_asset_name(
+                asset_name or Path(urlparse(asset_url).path).name or "AutoYaki-update.zip"
+            )
             self._state.update(
                 {
                     "state": "downloading",
                     "version": version,
-                    "asset_name": asset_name or Path(urlparse(asset_url).path).name or "AutoYaki-update.zip",
+                    "asset_name": safe_asset_name,
                     "asset_url": asset_url,
                     "progress_pct": 0.0,
                     "downloaded_bytes": 0,
@@ -680,7 +701,9 @@ class AppUpdateManager:
         cancel_event: threading.Event,
     ) -> None:
         stage_root = Path(tempfile.mkdtemp(prefix="AutoYaki-Update-"))
-        zip_path = stage_root / asset_name
+        zip_path = (stage_root / _sanitize_asset_name(asset_name)).resolve()
+        if zip_path.parent != stage_root.resolve():
+            zip_path = stage_root / "AutoYaki-update.zip"
         extract_dir = stage_root / "extracted"
 
         try:
@@ -860,6 +883,8 @@ class AppUpdateManager:
             raise RuntimeError("当前有正在执行的烤肉或投稿任务，请等待完成后自动更新，或先取消任务。")
 
         with self._lock:
+            if not force and self._is_busy_fn():
+                raise RuntimeError("当前有正在执行的烤肉或投稿任务，请等待完成后自动更新，或先取消任务。")
             if self._state.get("state") == "applying":
                 raise RuntimeError("更新替换正在执行中，请稍候。")
             payload_dir = self._payload_dir
@@ -904,12 +929,14 @@ class AppUpdateManager:
                 if sys.platform == "win32":
                     flags["creationflags"] = (
                         int(flags.get("creationflags", 0))
-                        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                     )
                 subprocess.Popen(
                     [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script_path)],
                     cwd=str(tempfile.gettempdir()),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     close_fds=True,
                     **flags,
                 )
@@ -932,6 +959,12 @@ class AppUpdateManager:
         except Exception:
             with self._lock:
                 self._state = prev_state
+                restored_snap = dict(self._state)
+            if self._events is not None:
+                try:
+                    self._events.publish("app.update_status", restored_snap)
+                except Exception:  # noqa: BLE001
+                    pass
             raise
 
         return {**snap, "script_path": str(script_path)}

@@ -14,7 +14,9 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,31 @@ from PIL import Image
 from ..system.process import hidden_subprocess_kwargs
 
 _FINGERPRINT_CHUNK = 2 << 20  # 2 MiB (matches library/service.go)
+_LIBRARY_LOCK = threading.RLock()
+
+
+def _atomic_write_json_file(target: Path, text: str) -> None:
+    """Write JSON atomically via a unique sibling temp file with brief Windows lock retry."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        last_exc: OSError | None = None
+        for attempt in range(4):
+            try:
+                tmp_path.replace(target)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(0.08 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def is_valid_nonoka_media_id(media_id: str) -> bool:
@@ -73,6 +100,7 @@ def probe_media_info(path: Path, ffprobe_bin: str = "ffprobe") -> tuple[float, i
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
             **hidden_subprocess_kwargs(),
@@ -80,12 +108,28 @@ def probe_media_info(path: Path, ffprobe_bin: str = "ffprobe") -> tuple[float, i
         if completed.returncode != 0 or not completed.stdout.strip():
             return 0.0, 1920, 1080
         data = json.loads(completed.stdout)
-        dur = float((data.get("format") or {}).get("duration") or 0.0)
+        dur = 0.0
+        raw_fmt_dur = (data.get("format") or {}).get("duration")
+        if raw_fmt_dur not in (None, "", "N/A"):
+            try:
+                dur = max(0.0, float(raw_fmt_dur))
+            except (TypeError, ValueError):
+                dur = 0.0
         width, height = 1920, 1080
         for stream in data.get("streams") or []:
             if stream.get("codec_type") == "video":
-                width = int(stream.get("width") or 1920)
-                height = int(stream.get("height") or 1080)
+                try:
+                    w_val = int(stream.get("width") or 0)
+                    h_val = int(stream.get("height") or 0)
+                    if w_val > 0 and h_val > 0:
+                        width, height = w_val, h_val
+                except (TypeError, ValueError):
+                    pass
+                if dur <= 0.0 and stream.get("duration") not in (None, "", "N/A"):
+                    try:
+                        dur = max(0.0, float(stream["duration"]))
+                    except (TypeError, ValueError):
+                        pass
                 break
         return dur, width, height
     except Exception:  # noqa: BLE001
@@ -132,52 +176,92 @@ def register_in_nonoka_library(
         except Exception:  # noqa: BLE001
             thumb_ok = False
 
-    entries: list[dict[str, Any]] = []
-    if index_path.is_file():
-        try:
-            raw = json.loads(index_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                entries = raw
-        except (OSError, json.JSONDecodeError):
-            entries = []
+    with _LIBRARY_LOCK:
+        entries: list[dict[str, Any]] = []
+        if index_path.is_file():
+            try:
+                existing_size = index_path.stat().st_size
+            except OSError:
+                existing_size = 0
+            if existing_size > 0:
+                loaded_ok = False
+                last_read_err: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        raw = json.loads(index_path.read_text(encoding="utf-8-sig"))
+                        if isinstance(raw, list):
+                            entries = raw
+                            loaded_ok = True
+                            break
+                        last_read_err = ValueError("library.json top-level value is not a JSON list")
+                    except (OSError, json.JSONDecodeError) as exc:
+                        last_read_err = exc
+                    if attempt < 2:
+                        time.sleep(0.08 * (attempt + 1))
+                if not loaded_ok:
+                    raise RuntimeError(
+                        f"读取现有 Nonoka library.json 失败，已中止写入以防覆盖原有工程：{last_read_err}"
+                    )
 
-    now_ms = int(time.time() * 1000)
-    new_entry: dict[str, Any] = {
-        "id": media_id,
-        "sourcePath": abs_media,
-        "title": title.strip() or media_path.name,
-        "size": size,
-        "duration": final_dur,
-        "width": width,
-        "height": height,
-        "fingerprint": fp,
-        "addedAt": now_ms,
-        "lastAccess": now_ms,
-        "thumbnailAvailable": thumb_ok or thumb_dest.is_file(),
-        "available": True,
-        "documentAvailable": True,
-        "cached": False,
-    }
+        now_ms = int(time.time() * 1000)
+        new_entry: dict[str, Any] = {
+            "id": media_id,
+            "sourcePath": abs_media,
+            "title": title.strip() or media_path.name,
+            "size": size,
+            "duration": final_dur,
+            "width": width,
+            "height": height,
+            "fingerprint": fp,
+            "addedAt": now_ms,
+            "lastAccess": now_ms,
+            "thumbnailAvailable": thumb_ok or thumb_dest.is_file(),
+            "available": True,
+            "documentAvailable": True,
+            "cached": False,
+        }
 
-    # Replace existing matching id or fingerprint, else prepend at top of Home Library.
-    # Always preserve `media_id` so the entry matches the thumbnail & saved EditDocument.
-    result_entry: dict[str, Any] = new_entry
-    replaced = False
-    for idx, existing in enumerate(entries):
-        if existing.get("id") == media_id or (fp and existing.get("fingerprint") == fp):
-            new_entry["addedAt"] = int(existing.get("addedAt") or now_ms)
-            merged = {**existing, **new_entry}
-            entries[idx] = merged
-            result_entry = merged
-            replaced = True
-            break
-    if not replaced:
-        entries.insert(0, new_entry)
+        def _merge_entry(existing: dict[str, Any]) -> dict[str, Any]:
+            merged_new = dict(new_entry)
+            merged_new["addedAt"] = int(existing.get("addedAt") or now_ms)
+            if "cached" in existing:
+                merged_new["cached"] = bool(existing.get("cached"))
+            if probed_dur <= 0:
+                if existing.get("duration") and final_dur <= 0:
+                    merged_new["duration"] = existing["duration"]
+                if existing.get("width") and existing.get("height"):
+                    merged_new["width"] = existing["width"]
+                    merged_new["height"] = existing["height"]
+            return {**existing, **merged_new}
 
-    tmp_path = index_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(index_path)
-    return result_entry
+        # Prefer exact `id` match; only merge by `fingerprint` when the old entry does NOT own a separate document.json
+        # so we never hijack an unrelated user-edited Nonoka project under a different media_id.
+        result_entry: dict[str, Any] = new_entry
+        replaced = False
+        for idx, existing in enumerate(entries):
+            if existing.get("id") == media_id:
+                merged = _merge_entry(existing)
+                entries[idx] = merged
+                result_entry = merged
+                replaced = True
+                break
+        if not replaced and fp:
+            for idx, existing in enumerate(entries):
+                if existing.get("fingerprint") == fp:
+                    old_id = str(existing.get("id") or "")
+                    old_has_doc = bool(old_id and (nonoka_data_dir / "documents" / old_id / "document.json").is_file())
+                    if old_has_doc:
+                        continue
+                    merged = _merge_entry(existing)
+                    entries[idx] = merged
+                    result_entry = merged
+                    replaced = True
+                    break
+        if not replaced:
+            entries.insert(0, new_entry)
+
+        _atomic_write_json_file(index_path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
+        return result_entry
 
 
 def write_nonoka_document(
@@ -204,24 +288,21 @@ def write_nonoka_document(
     payload.setdefault("schema", 1)
     payload["updated_at"] = now_iso
 
-    if doc_path.is_file():
-        try:
-            existing = json.loads(doc_path.read_text(encoding="utf-8"))
-            payload["rev"] = int(existing.get("rev", 0)) + 1
-            payload["created_at"] = str(existing.get("created_at") or now_iso)
-        except (OSError, json.JSONDecodeError, ValueError):
-            payload["rev"] = int(payload.get("rev", 0))
-            payload.setdefault("created_at", now_iso)
-    else:
-        payload["rev"] = 0
-        payload["created_at"] = now_iso
-        tmp_orig = orig_path.with_suffix(".json.tmp")
-        tmp_orig.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_orig.replace(orig_path)
+    with _LIBRARY_LOCK:
+        if doc_path.is_file():
+            try:
+                existing = json.loads(doc_path.read_text(encoding="utf-8-sig"))
+                payload["rev"] = int(existing.get("rev", 0)) + 1
+                payload["created_at"] = str(existing.get("created_at") or now_iso)
+            except (OSError, json.JSONDecodeError, ValueError):
+                payload["rev"] = int(payload.get("rev", 0))
+                payload.setdefault("created_at", now_iso)
+        else:
+            payload["rev"] = 0
+            payload["created_at"] = now_iso
+            _atomic_write_json_file(orig_path, json.dumps(payload, ensure_ascii=False, indent=2))
 
-    tmp_doc = doc_path.with_suffix(".json.tmp")
-    tmp_doc.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_doc.replace(doc_path)
+        _atomic_write_json_file(doc_path, json.dumps(payload, ensure_ascii=False, indent=2))
     return doc_path
 
 
@@ -286,8 +367,11 @@ def find_nonoka_desktop_exe(configured_exe: str = "", nonoka_data_dir: str = "")
                                             if p.is_file() and p.suffix.lower() == ".exe":
                                                 return p
                                             if p.is_dir():
+                                                from .nonoka_detector import is_nonoka_desktop_process_name
+
                                                 for exe in p.glob("*nonoka*.exe"):
-                                                    return exe
+                                                    if is_nonoka_desktop_process_name(exe.name):
+                                                        return exe
                                         except OSError:
                                             continue
                     except OSError:
@@ -306,15 +390,27 @@ def terminate_nonoka_desktop(desktop_exe: str = "", timeout_sec: float = 5.0) ->
     procs = list_nonoka_desktop_processes(desktop_exe=desktop_exe)
     if not procs:
         return False
+    all_targets: list[Any] = []
+    seen_pids: set[int] = set()
     for proc in procs:
         try:
-            proc.terminate()
+            children = proc.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            children = []
+        for target in [*reversed(children), proc]:
+            pid = getattr(target, "pid", None)
+            if pid is not None and pid not in seen_pids:
+                seen_pids.add(int(pid))
+                all_targets.append(target)
+    for target in all_targets:
+        try:
+            target.terminate()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    _gone, alive = psutil.wait_procs(procs, timeout=max(0.5, float(timeout_sec)))
-    for proc in alive:
+    _gone, alive = psutil.wait_procs(all_targets, timeout=max(0.5, float(timeout_sec)))
+    for target in alive:
         try:
-            proc.kill()
+            target.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     if alive:

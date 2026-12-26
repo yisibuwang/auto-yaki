@@ -50,6 +50,28 @@ export const DEFAULT_JA_LANE: SubtitleLaneStyle = {
   back_color: "#000000",
 };
 
+function clampNum(val: unknown, fallback: number, min: number, max: number, round = false): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  return round ? Math.round(clamped) : clamped;
+}
+
+function clampLaneStyle(raw: Partial<SubtitleLaneStyle> | undefined, base: SubtitleLaneStyle): SubtitleLaneStyle {
+  const merged: SubtitleLaneStyle = { ...base, ...(raw || {}) };
+  return {
+    ...merged,
+    fontsize: clampNum(merged.fontsize, base.fontsize, 12, 180, true),
+    spacing: clampNum(merged.spacing, base.spacing, -10, 40, false),
+    alignment: clampNum(merged.alignment, base.alignment, 1, 9, true),
+    margin_v: clampNum(merged.margin_v, base.margin_v, 0, 600, true),
+    margin_lr: clampNum(merged.margin_lr, base.margin_lr, 0, 400, true),
+    outline: clampNum(merged.outline, base.outline, 0, 16, false),
+    shadow: clampNum(merged.shadow, base.shadow, 0, 16, false),
+    shadow_alpha: clampNum(merged.shadow_alpha, base.shadow_alpha, 0, 255, true),
+  };
+}
+
 export function normalizeSubtitleStyle(raw: Record<string, unknown> | undefined): SubtitleStyleConfig {
   if (!raw || typeof raw !== "object") {
     return { zh: { ...DEFAULT_ZH_LANE }, ja: { ...DEFAULT_JA_LANE }, active_preset_id: null };
@@ -61,8 +83,8 @@ export function normalizeSubtitleStyle(raw: Record<string, unknown> | undefined)
   const hasGranular = Boolean(raw.zh && typeof raw.zh === "object");
   if (hasGranular) {
     return {
-      zh: { ...DEFAULT_ZH_LANE, ...(raw.zh as Partial<SubtitleLaneStyle>) },
-      ja: { ...DEFAULT_JA_LANE, ...(raw.ja as Partial<SubtitleLaneStyle>) },
+      zh: clampLaneStyle(raw.zh as Partial<SubtitleLaneStyle>, DEFAULT_ZH_LANE),
+      ja: clampLaneStyle(raw.ja as Partial<SubtitleLaneStyle>, DEFAULT_JA_LANE),
       active_preset_id: activePresetId,
     };
   }
@@ -299,10 +321,11 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
     if (!id) return;
     setSavingPreset(true);
     try {
+      const clamped = normalizeSubtitleStyle(value as unknown as Record<string, unknown>);
       const styleToPersist: SubtitleStyleConfig = {
-        zh: value.zh,
-        ja: value.ja,
-        show_source_lane: value.ja.visible,
+        zh: clamped.zh,
+        ja: clamped.ja,
+        show_source_lane: clamped.ja.visible,
         active_preset_id: id,
       };
       const updated = await api.updateSubtitlePreset(id, { style: styleToPersist });
@@ -332,14 +355,15 @@ export const SubtitleStyleEditor: React.FC<Props> = ({ value, onChange, onCommit
     if (!name || !name.trim()) return;
     setSavingPreset(true);
     try {
+      const clamped = normalizeSubtitleStyle(value as unknown as Record<string, unknown>);
       const created = await api.createSubtitlePreset({
         name: name.trim(),
-        style: { zh: value.zh, ja: value.ja, show_source_lane: value.ja.visible },
+        style: { zh: clamped.zh, ja: clamped.ja, show_source_lane: clamped.ja.visible },
       });
       const styleToPersist: SubtitleStyleConfig = {
-        zh: value.zh,
-        ja: value.ja,
-        show_source_lane: value.ja.visible,
+        zh: clamped.zh,
+        ja: clamped.ja,
+        show_source_lane: clamped.ja.visible,
         active_preset_id: created.id,
       };
       await loadPresets(created.id);

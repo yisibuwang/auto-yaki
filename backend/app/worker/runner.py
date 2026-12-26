@@ -26,7 +26,7 @@ from ..adapters.nonoka_library import (
     register_in_nonoka_library,
     write_nonoka_document,
 )
-from ..adapters.nonoka_sidecar import ManagedNonokaAdapter, NonokaSessionManager
+from ..adapters.nonoka_sidecar import ManagedNonokaAdapter, NonokaSessionManager, NonokaSidecarError
 from ..config import AppConfig
 from ..db.models import VideoRecord, VideoStatus, VtuberRecord
 from ..db.repository import Repository, utc_now_iso
@@ -68,15 +68,16 @@ from ..pipeline.monitor import (
     probe_single_video_url,
 )
 from ..pipeline.nonoka_sync import (
+    clear_recolor_request,
     compute_document_hash,
     compute_pieces_hash,
-    consume_recolor_request,
     load_render_plan,
     load_render_sync_state,
     pieces_duration,
     pieces_to_dicts,
     read_nonoka_disk_document,
     read_nonoka_video_edit_pieces,
+    read_recolor_request,
     remap_document_for_pieces,
     save_render_plan,
     save_render_sync_state,
@@ -106,7 +107,45 @@ from ..pipeline.voiceprint import (
     resolve_collab_track_identities,
     unpack_embedding,
 )
+from ..system.process import hidden_subprocess_kwargs
 from ..system.proxy import resolve_effective_proxy
+
+_SOURCE_VIDEO_SUFFIXES = (".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts")
+_SOURCE_THUMB_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _find_source_video(work_dir: Path) -> Path | None:
+    """Strictly locate a non-empty `source.<ext>` video file (never matching `source.f137.mp4`)."""
+    if not work_dir.is_dir():
+        return None
+    for ext in _SOURCE_VIDEO_SUFFIXES:
+        cand = work_dir / f"source{ext}"
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    for p in sorted(work_dir.glob("source.*")):
+        if p.stem == "source" and p.suffix.lower() in _SOURCE_VIDEO_SUFFIXES:
+            try:
+                if p.is_file() and p.stat().st_size > 0:
+                    return p
+            except OSError:
+                continue
+    return None
+
+
+def _find_source_thumb(work_dir: Path) -> Path | None:
+    if not work_dir.is_dir():
+        return None
+    for ext in _SOURCE_THUMB_SUFFIXES:
+        cand = work_dir / f"source{ext}"
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
 
 
 def parse_knowledge_subjects(raw: str) -> list[str]:
@@ -139,15 +178,22 @@ def compute_ai_task_signature(engine_backend: str, req: SubtitleTaskRequest) -> 
     sig_obj = {
         "backend": engine_backend,
         "engine": (req.transcription_engine or "finesub").strip().lower(),
+        "llm_model": (req.llm_model or "").strip(),
         "target": req.target,
         "language": req.language,
         "diarization": req.diarization,
+        "diarization_max_speakers": req.diarization_max_speakers,
         "separate": bool(req.separate),
         "knowledge": req.knowledge,
+        "knowledge_subjects": req.knowledge_subjects,
         "correction_media": req.correction_media,
+        "correction_retrieval": req.correction_retrieval,
         "correction_difficulty": req.correction_difficulty,
+        "correction_fast": req.correction_fast,
+        "correction_extra_style": (req.correction_extra_style or "").strip(),
+        "correction_extra_info": (req.correction_extra_info or "").strip(),
     }
-    return json.dumps(sig_obj, sort_keys=True, separators=(",", ":"))
+    return json.dumps(sig_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def parse_task_progress(prog_raw: Any, prev_pct: float = 0.0) -> tuple[float, str]:
@@ -191,18 +237,28 @@ class EventHub:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]] = []
         self._recent: list[dict[str, Any]] = []
 
-    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, Any] | None]:
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=200)
         with self._lock:
             self._subscribers.append((loop, queue))
         return queue
 
-    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
         with self._lock:
             self._subscribers = [(lp, q) for lp, q in self._subscribers if q is not queue]
+
+    def close(self) -> None:
+        """Signal all active WebSocket subscribers to disconnect immediately during shutdown."""
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for loop, queue in subscribers:
+            try:
+                loop.call_soon_threadsafe(self._enqueue_nonblocking, queue, None)
+            except RuntimeError:
+                pass
 
     def recent_events(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -215,15 +271,25 @@ class EventHub:
             if len(self._recent) > 200:
                 self._recent = self._recent[-200:]
             subscribers = list(self._subscribers)
+        dead_queues: list[asyncio.Queue[dict[str, Any] | None]] = []
         for loop, queue in subscribers:
             try:
                 loop.call_soon_threadsafe(self._enqueue_nonblocking, queue, event)
             except RuntimeError:
-                pass
+                dead_queues.append(queue)
+        if dead_queues:
+            with self._lock:
+                self._subscribers = [(lp, q) for lp, q in self._subscribers if q not in dead_queues]
 
     @staticmethod
-    def _enqueue_nonblocking(queue: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
+    def _enqueue_nonblocking(
+        queue: asyncio.Queue[dict[str, Any] | None],
+        item: dict[str, Any] | None,
+    ) -> None:
         if queue.full():
+            # Preserve state-transition events and shutdown sentinel over high-frequency log/progress bursts
+            if item is not None and item.get("type") in {"task.log", "task.progress"}:
+                return
             try:
                 queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -275,6 +341,8 @@ class SerialWorker:
         self._cancel_requested: set[int] = set()
         self._active_uploads: dict[int, dict[str, Any]] = {}
         self._upload_cancel_events: dict[int, threading.Event] = {}
+        self._upload_threads: dict[int, threading.Thread] = {}
+        self._last_blocked_emit: dict[tuple[int, str], float] = {}
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -287,14 +355,27 @@ class SerialWorker:
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        adapter_to_cancel: SubtitleEngineAdapter | None = None
+        task_id_to_cancel = ""
         with self._lock:
             if self._active_stage_cancel is not None:
                 self._active_stage_cancel.set()
+            adapter_to_cancel = self._active_ai_adapter
+            task_id_to_cancel = self._active_ai_task_id
             for evt in list(self._upload_cancel_events.values()):
                 evt.set()
+            upload_threads = list(self._upload_threads.values())
+        if adapter_to_cancel is not None and task_id_to_cancel:
+            try:
+                adapter_to_cancel.cancel_task(task_id_to_cancel)
+            except Exception:  # noqa: BLE001
+                pass
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+        for ut in upload_threads:
+            if ut.is_alive():
+                ut.join(timeout=3.0)
 
     def pause(self) -> None:
         with self._lock:
@@ -369,10 +450,19 @@ class SerialWorker:
                 if line:
                     entry["line"] = line
 
-    def finish_upload_tracking(self, video_row_id: int) -> None:
+    def register_upload_thread(self, video_row_id: int, thread: threading.Thread) -> None:
         with self._lock:
+            self._upload_threads[video_row_id] = thread
+
+    def finish_upload_tracking(self, video_row_id: int, *, token: threading.Event | None = None) -> None:
+        with self._lock:
+            if token is not None:
+                cur = self._upload_cancel_events.get(video_row_id)
+                if cur is not None and cur is not token:
+                    return
             self._upload_cancel_events.pop(video_row_id, None)
             self._active_uploads.pop(video_row_id, None)
+            self._upload_threads.pop(video_row_id, None)
 
     def is_uploading(self, video_row_id: int | None = None) -> bool:
         with self._lock:
@@ -427,6 +517,19 @@ class SerialWorker:
             self.events.publish("task.cancel_requested", {"video_id": video_row_id})
             return {"video_id": video_row_id, "status": "cancel_requested", "was_active": True}
 
+        existing_video = self.repo.get_video(video_row_id)
+        if existing_video is not None and existing_video.status in {
+            VideoStatus.PENDING_REVIEW,
+            VideoStatus.UPLOADED,
+            VideoStatus.CLEANED,
+        }:
+            return {
+                "video_id": video_row_id,
+                "status": existing_video.status.value,
+                "was_active": False,
+                "cancelled": False,
+            }
+
         updated = self.repo.update_video(
             video_row_id,
             status=VideoStatus.SKIPPED,
@@ -438,6 +541,7 @@ class SerialWorker:
             "video_id": video_row_id,
             "status": updated.status.value if updated else VideoStatus.SKIPPED.value,
             "was_active": False,
+            "cancelled": True,
         }
 
     def _build_detector(self) -> NonokaDetector:
@@ -458,12 +562,15 @@ class SerialWorker:
             return self._adapter_factory()
         if self._engine_backend() == "finesub":
             fs_cfg = self.repo.get_setting("finesub", {}) or {}
+            timeouts = resolve_timeout_config(self.repo)
             return FinesubExternalAdapter(
                 FinesubDetector(
                     cli_override=fs_cfg.get("cli_path") or None,
                     work_dir_override=fs_cfg.get("work_dir") or None,
                 ),
                 extra_args=str(fs_cfg.get("extra_args") or ""),
+                timeout_sec=int(timeouts.get("ai_max_minutes", 360)) * 60,
+                stall_timeout_sec=int(timeouts.get("ai_stall_minutes", 30)) * 60,
             )
         return ManagedNonokaAdapter(self._nonoka_sessions, self._build_detector())
 
@@ -627,17 +734,28 @@ class SerialWorker:
 
     def run_once(self) -> bool:
         """Execute at most one pipeline stage strictly serially; returns True if work was done."""
-        # Prioritize advancing in-flight items so disk clears quickly
-        for status, handler in (
-            (VideoStatus.POST_PROCESSING, self._run_post_processing),
-            (VideoStatus.RENDERING, self._run_render),
-            (VideoStatus.COLORING_ASS, self._run_colorize),
-            (VideoStatus.QUEUED_AI, self._run_ai_stage),
-            (VideoStatus.QUEUED_DOWNLOAD, self._run_download),
+        # Prioritize advancing in-flight items so disk clears quickly; if QUEUED_AI is temporarily
+        # blocked (e.g. Nonoka Desktop open), continue to QUEUED_DOWNLOAD so downloads aren't starved.
+        for status, stage_name, handler in (
+            (VideoStatus.POST_PROCESSING, "post_process", self._run_post_processing),
+            (VideoStatus.RENDERING, "render", self._run_render),
+            (VideoStatus.COLORING_ASS, "colorize", self._run_colorize),
+            (VideoStatus.QUEUED_AI, "ai", self._run_ai_stage),
+            (VideoStatus.QUEUED_DOWNLOAD, "download", self._run_download),
         ):
-            video = self.repo.next_queued_video((status,))
-            if video is not None:
-                return handler(video)
+            with self._lock:
+                video = self.repo.next_queued_video((status,))
+                if video is None:
+                    continue
+                if status != VideoStatus.QUEUED_AI:
+                    # Atomically claim active_video_id before releasing self._lock so concurrent
+                    # cancel_video() sees was_active=True instead of racing on DB status.
+                    self._active_video_id = video.id
+                    self._active_stage = stage_name
+                    self._active_progress = 0.0
+                    self._active_line = ""
+            if handler(video):
+                return True
         return False
 
     def _defer_live_video(
@@ -698,6 +816,8 @@ class SerialWorker:
         dl_cfg_raw = self.repo.get_setting("download", {}) or {}
         in_app_yt_cookies = self.config.cookies_dir / "youtube_cookies.txt"
         cookies_file = str(dl_cfg_raw.get("cookies_file") or "")
+        if cookies_file and not Path(cookies_file).is_file():
+            cookies_file = ""
         if not cookies_file and in_app_yt_cookies.is_file():
             cookies_file = str(in_app_yt_cookies)
         yt_dlp_bin = resolve_tool_executable(
@@ -757,40 +877,62 @@ class SerialWorker:
                         yt_dlp_bin=yt_dlp_bin,
                         proxy=dl_cfg.proxy,
                         cookies_file=cookies_file,
+                        node_bin=node_bin,
                     )
                 except (OSError, subprocess.SubprocessError) as probe_exc:
                     meta, probe_err = {}, str(probe_exc)
                 probed_live = str(meta.get("live_status") or "") if meta else ""
+                probed_avail = str(meta.get("availability") or "public") if meta else "public"
                 if probed_live in {"is_live", "is_upcoming", "post_live"} or is_live_or_upcoming_error(probe_err):
                     next_live = probed_live or infer_live_status_from_error(probe_err or video.live_status)
                     self._defer_live_video(video, run.id, live_status=next_live)
                     return True
-                if not meta:
-                    low_probe_err = (probe_err or "").lower()
-                    permanent_unavailable = any(
-                        tok in low_probe_err
-                        for tok in (
-                            "private video",
-                            "members-only",
-                            "join this channel",
-                            "video unavailable",
-                            "has been removed",
-                            "account associated with this video has been terminated",
+                low_probe_err = (probe_err or "").lower()
+                permanent_unavailable = (
+                    probed_avail in {"private", "subscriber_only", "unavailable"}
+                    or (
+                        not meta
+                        and any(
+                            tok in low_probe_err
+                            for tok in (
+                                "private video",
+                                "members-only",
+                                "join this channel",
+                                "video unavailable",
+                                "has been removed",
+                                "account associated with this video has been terminated",
+                            )
                         )
                     )
-                    if not permanent_unavailable:
-                        self._defer_live_video(
-                            video,
-                            run.id,
-                            live_status=video.live_status,
-                            reason="直播状态探测临时失败，稍后自动重新检测（避免误下载直播流）",
-                        )
-                        return True
+                )
+                if permanent_unavailable:
+                    reason = "直播回放已私密、删除或仅限会员，已停止自动重检与下载"
+                    self.repo.update_video(
+                        video.id,
+                        status=VideoStatus.SKIPPED,
+                        live_status="",
+                        cooldown_until="",
+                        retry_count=0,
+                        next_retry_at="",
+                        error_msg=reason,
+                    )
+                    self.repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=reason)
+                    self.events.publish("task.cancelled", {"video_id": video.id, "stage": "download", "message": reason})
+                    return True
+                probed_dur = int(round(float(meta.get("duration") or 0))) if meta else 0
+                if not meta or meta.get("_partial_oembed") or (not probed_live and probed_dur <= 0):
+                    self._defer_live_video(
+                        video,
+                        run.id,
+                        live_status=video.live_status,
+                        reason="直播状态探测临时失败或结果不完整，稍后自动重新检测（避免误下载直播流）",
+                    )
+                    return True
                 if meta:
                     next_live_status = probed_live or "was_live"
                     meta_patch: dict[str, Any] = {"live_status": next_live_status}
-                    if meta.get("duration"):
-                        meta_patch["duration_sec"] = int(round(float(meta["duration"])))
+                    if probed_dur > 0:
+                        meta_patch["duration_sec"] = probed_dur
                     if meta.get("title"):
                         meta_patch["title_orig"] = str(meta["title"]).strip()
                     if meta.get("description") and not video.desc_orig:
@@ -812,23 +954,107 @@ class SerialWorker:
                             ready_at = datetime.fromtimestamp(float(rel_ts), tz=timezone.utc) + timedelta(
                                 minutes=cooldown_min
                             )
-                            if now_dt < ready_at:
-                                self.repo.update_video(video.id, **meta_patch)
-                                self._defer_live_video(
-                                    video,
-                                    run.id,
-                                    live_status="was_live",
-                                    reason="直播已结束，正在等待下播缓冲完成后自动下载",
-                                    cooldown_until=ready_at.isoformat().replace("+00:00", "Z"),
-                                )
-                                return True
+                        else:
+                            # Stream just transitioned from live/post_live without release_timestamp -> defer cooldown
+                            ready_at = now_dt + timedelta(minutes=cooldown_min)
+                        if now_dt < ready_at:
+                            self.repo.update_video(video.id, **meta_patch)
+                            self._defer_live_video(
+                                video,
+                                run.id,
+                                live_status="was_live",
+                                reason="直播已结束，正在等待下播缓冲完成后自动下载",
+                                cooldown_until=ready_at.isoformat().replace("+00:00", "Z"),
+                            )
+                            return True
                     video = self.repo.update_video(video.id, **meta_patch) or video
 
+            info_backfilled = False
+
+            def _extract_info_backfill(cur_video: VideoRecord, info_data: dict[str, Any]) -> dict[str, Any]:
+                if not info_data:
+                    return {}
+                patch: dict[str, Any] = {}
+                if not cur_video.duration_sec or cur_video.duration_sec <= 0:
+                    try:
+                        info_dur = int(round(float(info_data.get("duration") or 0)))
+                    except (TypeError, ValueError):
+                        info_dur = 0
+                    if info_dur > 0:
+                        patch["duration_sec"] = info_dur
+                if (not cur_video.title_orig or cur_video.title_orig == cur_video.video_id) and info_data.get("title"):
+                    cleaned_title = str(info_data["title"]).strip()
+                    if cleaned_title:
+                        patch["title_orig"] = cleaned_title
+                if not cur_video.desc_orig and info_data.get("description"):
+                    patch["desc_orig"] = str(info_data["description"])
+                if not cur_video.published_at:
+                    if info_data.get("timestamp"):
+                        try:
+                            patch["published_at"] = (
+                                datetime.fromtimestamp(float(info_data["timestamp"]), tz=timezone.utc)
+                                .isoformat()
+                                .replace("+00:00", "Z")
+                            )
+                        except (ValueError, TypeError, OSError):
+                            pass
+                    elif info_data.get("upload_date") and len(str(info_data["upload_date"])) == 8:
+                        ud = str(info_data["upload_date"])
+                        patch["published_at"] = f"{ud[0:4]}-{ud[4:6]}-{ud[6:8]}"
+                all_vtbs = self.repo.list_vtubers()
+                matched_vtb_id = cur_video.vtuber_id
+                if matched_vtb_id is None and info_data.get("channel_id"):
+                    info_cid = str(info_data["channel_id"]).strip()
+                    for cand_vtb in all_vtbs:
+                        if cand_vtb.channel_id == info_cid:
+                            matched_vtb_id = cand_vtb.id
+                            patch["vtuber_id"] = cand_vtb.id
+                            if cand_vtb.keep_forever and not cur_video.keep_forever:
+                                patch["keep_forever"] = True
+                            break
+                if cur_video.collab_vtuber_ids is None:
+                    detect_text = "\n".join(
+                        [
+                            str(patch.get("title_orig") or cur_video.title_orig or ""),
+                            str(info_data.get("title") or ""),
+                            str(patch.get("desc_orig") or cur_video.desc_orig or ""),
+                            str(info_data.get("description") or ""),
+                        ]
+                    )
+                    detected_collab = detect_collab_vtubers(
+                        detect_text,
+                        all_vtbs,
+                        host_vtuber_id=matched_vtb_id,
+                    )
+                    if len(detected_collab) >= 2:
+                        patch["collab_vtuber_ids"] = detected_collab
+                return patch
+
             def _progress(pct: float, line: str) -> None:
-                nonlocal last_dl_pct
+                nonlocal last_dl_pct, info_backfilled, video
                 if stage_cancel.is_set() or stage_pause.is_set():
                     return
                 last_dl_pct = pct
+                if not info_backfilled and (
+                    not video.title_orig
+                    or video.title_orig == video.video_id
+                    or not video.duration_sec
+                    or video.vtuber_id is None
+                ):
+                    live_info_path = work_dir / "source.info.json"
+                    if live_info_path.is_file():
+                        live_info = load_info_json(live_info_path)
+                        if live_info:
+                            info_backfilled = True
+                            live_patch = _extract_info_backfill(video, live_info)
+                            if live_patch:
+                                updated_vid = self.repo.update_video(video.id, **live_patch)
+                                if updated_vid is not None:
+                                    video = updated_vid
+                                self.events.publish(
+                                    "video.metadata_updated",
+                                    {"video_id": video.id, "fields": list(live_patch.keys())},
+                                )
                 self._set_active(video.id, "download", pct, line)
                 self.events.publish(
                     "task.progress",
@@ -842,7 +1068,7 @@ class SerialWorker:
                 cancel_event=stage_cancel,
                 pause_event=stage_pause,
             )
-            # Backfill missing duration/title/description from downloaded info.json or ffprobe
+            # Backfill missing duration/title/description/vtuber_id from downloaded info.json or ffprobe
             patch_fields: dict[str, Any] = {
                 "status": VideoStatus.QUEUED_AI,
                 "work_dir": str(Path(result.video_path).parent),
@@ -851,39 +1077,18 @@ class SerialWorker:
                 "error_msg": "",
             }
             info = load_info_json(result.info_json_path)
-            if not video.duration_sec or video.duration_sec <= 0:
-                info_dur = int(round(float(info.get("duration") or 0)))
-                if info_dur <= 0:
-                    ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
-                    ffprobe_exec = (
-                        str(ffprobe_cand)
-                        if (ffprobe_cand and ffprobe_cand.is_file())
-                        else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
-                    )
-                    probed_dur, _, _ = probe_media_info(Path(result.video_path), ffprobe_bin=ffprobe_exec)
-                    info_dur = int(round(probed_dur))
+            patch_fields.update(_extract_info_backfill(video, info))
+            if (not video.duration_sec or video.duration_sec <= 0) and not patch_fields.get("duration_sec"):
+                ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+                ffprobe_exec = (
+                    str(ffprobe_cand)
+                    if (ffprobe_cand and ffprobe_cand.is_file())
+                    else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+                )
+                probed_dur, _, _ = probe_media_info(Path(result.video_path), ffprobe_bin=ffprobe_exec)
+                info_dur = int(round(probed_dur))
                 if info_dur > 0:
                     patch_fields["duration_sec"] = info_dur
-            if (not video.title_orig or video.title_orig == video.video_id) and info.get("title"):
-                patch_fields["title_orig"] = str(info["title"]).strip()
-            if not video.desc_orig and info.get("description"):
-                patch_fields["desc_orig"] = str(info["description"])
-            if video.collab_vtuber_ids is None:
-                detect_text = "\n".join(
-                    [
-                        str(patch_fields.get("title_orig") or video.title_orig or ""),
-                        str(info.get("title") or ""),
-                        str(patch_fields.get("desc_orig") or video.desc_orig or ""),
-                        str(info.get("description") or ""),
-                    ]
-                )
-                detected_collab = detect_collab_vtubers(
-                    detect_text,
-                    self.repo.list_vtubers(),
-                    host_vtuber_id=video.vtuber_id,
-                )
-                if len(detected_collab) >= 2:
-                    patch_fields["collab_vtuber_ids"] = detected_collab
 
             self.repo.update_video(video.id, **patch_fields)
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
@@ -1072,8 +1277,21 @@ class SerialWorker:
         stall_warnings: list[str] = []
         cancelled_by_user = False
 
+        timeouts = resolve_timeout_config(self.repo)
+        ai_max_sec = max(0, int(timeouts.get("ai_max_minutes", 360))) * 60
+        ai_stall_sec = max(0, int(timeouts.get("ai_stall_minutes", 30))) * 60
+        unit_started_mono = time.monotonic()
+        last_activity_mono = unit_started_mono
+        last_activity_sig: tuple[str, float, int] = ("", -1.0, cursor)
+        consecutive_http_errors = 0
+
         while reused_completed_doc is None:
             if self._stop_event.is_set():
+                if task_id:
+                    try:
+                        adapter.cancel_task(task_id)
+                    except (NotImplementedError, Exception):  # noqa: BLE001
+                        pass
                 raise _WorkerShutdownInterrupt("Worker stopped while AI task was running")
             with self._lock:
                 if video_id in self._cancel_requested:
@@ -1085,7 +1303,35 @@ class SerialWorker:
                     except (NotImplementedError, Exception):  # noqa: BLE001
                         pass
                 break
-            snap = adapter.get_task_status(task_id)
+
+            now_loop = time.monotonic()
+            if ai_max_sec > 0 and (now_loop - unit_started_mono) > max(60, ai_max_sec):
+                if task_id:
+                    try:
+                        adapter.cancel_task(task_id)
+                    except (NotImplementedError, Exception):  # noqa: BLE001
+                        pass
+                raise TimeoutError(f"AI 听译总耗时超过上限（{max(1, ai_max_sec // 60)} 分钟），已自动中止")
+            if ai_stall_sec > 0 and (now_loop - last_activity_mono) > max(60, ai_stall_sec):
+                if task_id:
+                    try:
+                        adapter.cancel_task(task_id)
+                    except (NotImplementedError, Exception):  # noqa: BLE001
+                        pass
+                raise TimeoutError(
+                    f"AI 听译连续 {max(1, ai_stall_sec // 60)} 分钟无进度或事件变化，已判定卡死超时"
+                )
+
+            try:
+                snap = adapter.get_task_status(task_id)
+                consecutive_http_errors = 0
+            except NonokaSidecarError as sidecar_exc:
+                if sidecar_exc.code == "http_error" and consecutive_http_errors < 5:
+                    consecutive_http_errors += 1
+                    time.sleep(min(5.0, self._ai_poll_interval_sec * consecutive_http_errors))
+                    continue
+                raise
+
             state = str(snap.get("state") or "")
             stage_name = str(snap.get("stage") or "")
             unit_pct, prog_msg = parse_task_progress(snap.get("progress"), last_unit_pct)
@@ -1095,7 +1341,10 @@ class SerialWorker:
             display_line = f"{chunk_label} · {prog_msg}" if (chunk_label and prog_msg) else (chunk_label or prog_msg)
             self._set_active(video_id, f"ai:{stage_name or state}", overall_pct, display_line)
 
-            ev_resp = adapter.get_task_events(task_id, after=cursor)
+            try:
+                ev_resp = adapter.get_task_events(task_id, after=cursor)
+            except NonokaSidecarError:
+                ev_resp = {"events": []}
             next_cursor = ev_resp.get("next_cursor")
             if isinstance(next_cursor, int):
                 cursor = max(cursor, next_cursor)
@@ -1119,6 +1368,10 @@ class SerialWorker:
                     "task.log",
                     {"video_id": video_id, "stage": "ai", "event": ev},
                 )
+            cur_activity_sig = (stage_name, round(unit_pct, 2), cursor)
+            if cur_activity_sig != last_activity_sig:
+                last_activity_sig = cur_activity_sig
+                last_activity_mono = time.monotonic()
             sig = (stage_name, overall_pct, display_line)
             now_mono = time.monotonic()
             if sig != last_prog_sig or (now_mono - last_prog_emit) >= 20.0:
@@ -1181,6 +1434,7 @@ class SerialWorker:
         manifest: dict[str, Any] | None = None,
         manifest_entry: dict[str, Any] | None = None,
         doc_file: Path | None = None,
+        cache_sig: str = "",
         on_task_id: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], str, bool, float, bool]:
         """Iteratively inspect and heal missing gaps inside a chunk (up to `MAX_RESCUE_ROUNDS` rounds).
@@ -1301,7 +1555,7 @@ class SerialWorker:
                 sub_media_id = make_chunk_media_id(
                     base_task_req.video_id,
                     1000 + round_idx * 100 + r_idx,
-                    f"{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
+                    f"{cache_sig}|{chunk_start:.1f}:{rs:.1f}:{re_:.1f}",
                 )
                 sub_cache_path = chunk_dir / f"rescue_{sub_media_id}.json"
                 if sub_cache_path.is_file():
@@ -1316,63 +1570,67 @@ class SerialWorker:
 
                 sub_dir = chunk_dir / f"rescue_r{round_idx}_{r_idx:02d}"
                 self._set_active(video.id, "ai:slicing", sp_lo, f"正在切分 {sub_label}...")
-                sub_media, sub_dur = extract_ai_chunk(
-                    source_mp4,
-                    sub_dir,
-                    start_sec=rs,
-                    end_sec=re_,
-                    correction_media=base_task_req.correction_media,
-                    ffmpeg_bin=ffmpeg_bin,
-                    ffprobe_bin=ffprobe_exec,
-                )
-                sub_fp = ""
+                sub_media: Path | None = None
                 try:
-                    sub_fp = compute_nonoka_fingerprint(sub_media)
-                except OSError:
+                    sub_media, sub_dur = extract_ai_chunk(
+                        source_mp4,
+                        sub_dir,
+                        start_sec=rs,
+                        end_sec=re_,
+                        correction_media=base_task_req.correction_media,
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffprobe_bin=ffprobe_exec,
+                    )
                     sub_fp = ""
-                sub_req = base_task_req.model_copy(
-                    update={
-                        "media_path": sub_media,
-                        "video_id": sub_media_id,
-                        "title": f"{video.title_orig or video.video_id} [{sub_label}]",
-                        "duration_sec": sub_dur,
-                        "fingerprint": sub_fp,
-                    }
-                )
+                    try:
+                        sub_fp = compute_nonoka_fingerprint(sub_media)
+                    except OSError:
+                        sub_fp = ""
+                    sub_req = base_task_req.model_copy(
+                        update={
+                            "media_path": sub_media,
+                            "video_id": sub_media_id,
+                            "title": f"{video.title_orig or video.video_id} [{sub_label}]",
+                            "duration_sec": sub_dur,
+                            "fingerprint": sub_fp,
+                        }
+                    )
 
-                def _persist_sub_tid(new_tid: str, _sk: str = sub_key) -> None:
-                    nonlocal last_tid
-                    last_tid = new_tid
-                    rescue_tasks[_sk] = new_tid
-                    if manifest_path is not None and manifest is not None:
-                        save_chunk_manifest(manifest_path, manifest)
-                    if on_task_id is not None:
-                        on_task_id(new_tid)
+                    def _persist_sub_tid(new_tid: str, _sk: str = sub_key) -> None:
+                        nonlocal last_tid
+                        last_tid = new_tid
+                        rescue_tasks[_sk] = new_tid
+                        if manifest_path is not None and manifest is not None:
+                            save_chunk_manifest(manifest_path, manifest)
+                        if on_task_id is not None:
+                            on_task_id(new_tid)
 
-                sub_doc, sub_tid, sub_cancelled, last_pct, _sub_warns = self._execute_ai_unit(
-                    adapter=adapter,
-                    video_id=video.id,
-                    run_id=run_id,
-                    engine_backend=engine_backend,
-                    task_req=sub_req,
-                    prev_task_id=str(rescue_tasks.get(sub_key) or ""),
-                    allow_list_lookup=False,
-                    on_task_id=_persist_sub_tid,
-                    progress_range=(sp_lo, sp_hi),
-                    chunk_label=sub_label,
-                )
-                if sub_tid:
-                    last_tid = sub_tid
-                if sub_cancelled:
-                    return cur_doc, last_tid, True, last_pct, any_rescued
-                if sub_doc is not None:
-                    sub_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    sub_cache_path.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-                    rescued_parts.append((rs, re_, sub_doc))
-                try:
-                    sub_media.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    sub_doc, sub_tid, sub_cancelled, last_pct, _sub_warns = self._execute_ai_unit(
+                        adapter=adapter,
+                        video_id=video.id,
+                        run_id=run_id,
+                        engine_backend=engine_backend,
+                        task_req=sub_req,
+                        prev_task_id=str(rescue_tasks.get(sub_key) or ""),
+                        allow_list_lookup=False,
+                        on_task_id=_persist_sub_tid,
+                        progress_range=(sp_lo, sp_hi),
+                        chunk_label=sub_label,
+                    )
+                    if sub_tid:
+                        last_tid = sub_tid
+                    if sub_cancelled:
+                        return cur_doc, last_tid, True, last_pct, any_rescued
+                    if sub_doc is not None:
+                        sub_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        sub_cache_path.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                        rescued_parts.append((rs, re_, sub_doc))
+                finally:
+                    if sub_media is not None:
+                        try:
+                            sub_media.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
             merged_doc = merge_rescued_chunk_document(
                 cur_doc,
@@ -1421,34 +1679,51 @@ class SerialWorker:
         adapter = self._get_adapter()
         detection = adapter.detect()
         if not detection.can_run_ai:
-            # Gatekeeper: keep video queued until Nonoka is installed/ready/closed.
-            self.events.publish(
-                "worker.blocked",
-                {
-                    "video_id": video.id,
-                    "stage": "ai",
-                    "status": detection.status.value,
-                    "message": detection.message,
-                },
-            )
+            # Gatekeeper: keep video queued until Nonoka is installed/ready/closed (throttle event floods).
+            blk_key = (video.id, detection.status.value)
+            now_m = time.monotonic()
+            with self._lock:
+                prev_m = self._last_blocked_emit.get(blk_key, 0.0)
+                should_emit = (now_m - prev_m) >= 30.0
+                if should_emit:
+                    self._last_blocked_emit[blk_key] = now_m
+            if should_emit:
+                self.events.publish(
+                    "worker.blocked",
+                    {
+                        "video_id": video.id,
+                        "stage": "ai",
+                        "status": detection.status.value,
+                        "message": detection.message,
+                    },
+                )
             return False
 
-        self._set_active(video.id, "ai", 0.0)
+        with self._lock:
+            latest_ai = self.repo.get_video(video.id)
+            if latest_ai is None or latest_ai.status == VideoStatus.SKIPPED:
+                return False
+            video = latest_ai
+            self._active_video_id = video.id
+            self._active_stage = "ai"
+            self._active_progress = 0.0
+            self._active_line = ""
         run = self.repo.create_task_run(video.id, "ai")
         self.repo.update_video(video.id, status=VideoStatus.PROCESSING_AI, error_msg="")
         self.events.publish("task.started", {"video_id": video.id, "stage": "ai"})
 
         work_dir = self._work_dir(video)
-        source_mp4 = work_dir / "source.mp4"
-        if not source_mp4.is_file():
-            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-            if not candidates:
-                msg = f"Downloaded media file not found in {work_dir}"
-                self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=msg)
-                self.repo.finish_task_run(run.id, status="failed", error_detail=msg)
-                self._set_active(None, "", 0.0)
-                return True
-            source_mp4 = candidates[0]
+        found_source = _find_source_video(work_dir)
+        if found_source is None:
+            msg = f"Downloaded media file not found in {work_dir}"
+            self.repo.update_video(video.id, status=VideoStatus.FAILED, error_msg=msg)
+            self.repo.finish_task_run(run.id, status="failed", error_detail=msg)
+            self.events.publish("task.failed", {"video_id": video.id, "stage": "ai", "error": msg})
+            with self._lock:
+                self._cancel_requested.discard(video.id)
+            self._set_active(None, "", 0.0)
+            return True
+        source_mp4 = found_source
 
         vtuber = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
         ai_cfg = self.repo.get_setting("ai", {}) or {}
@@ -1474,6 +1749,7 @@ class SerialWorker:
                 self.repo.update_video(video.id, duration_sec=int(round(probed_dur)))
 
         task_id = ""
+        video_task_id_to_persist = video.nonoka_task_id or ""
         try:
             adapter.start_session()
             fp = ""
@@ -1521,12 +1797,12 @@ class SerialWorker:
             )
 
             engine_backend = self._engine_backend()
-            task_sig = compute_ai_task_signature(engine_backend, task_req)
             chunk_policy = resolve_chunk_policy(
                 ai_cfg,
                 engine_backend=engine_backend,
                 transcription_engine=task_req.transcription_engine,
             )
+            task_sig = compute_ai_task_signature(engine_backend, task_req)
             spans = plan_chunk_spans(
                 total_dur,
                 int(chunk_policy["chunk_minutes"]),
@@ -1536,6 +1812,7 @@ class SerialWorker:
             )
 
             cancelled_by_user = False
+            paused_between_chunks = False
             last_pct = 0.0
             doc: dict[str, Any] | None = None
 
@@ -1548,8 +1825,9 @@ class SerialWorker:
                 prev_tid = (video.nonoka_task_id or "").strip() if can_inherit else ""
 
                 def _persist_single_tid(new_tid: str) -> None:
-                    nonlocal task_id
+                    nonlocal task_id, video_task_id_to_persist
                     task_id = new_tid
+                    video_task_id_to_persist = new_tid
                     self.repo.update_video(
                         video.id,
                         nonoka_video_id=nonoka_vid,
@@ -1567,6 +1845,8 @@ class SerialWorker:
                     allow_list_lookup=can_inherit and bool(video.nonoka_video_id),
                     on_task_id=_persist_single_tid,
                 )
+                if task_id:
+                    video_task_id_to_persist = task_id
                 if not cancelled_by_user and doc is not None and chunk_policy.get("mode") != "off" and total_dur >= 240.0:
                     doc, r_tid, r_cancelled, last_pct, did_rescue = self._rescue_chunk_if_needed(
                         adapter=adapter,
@@ -1585,8 +1865,10 @@ class SerialWorker:
                         ffmpeg_bin=ffmpeg_bin,
                         ffprobe_exec=ffprobe_exec,
                         progress_range=(70.0, 100.0),
+                        cache_sig=task_sig,
                     )
-                    if r_tid:
+                    # Do NOT overwrite video_task_id_to_persist with a short rescue sub-chunk task ID
+                    if r_tid and not task_id:
                         task_id = r_tid
                     if r_cancelled:
                         cancelled_by_user = True
@@ -1601,6 +1883,8 @@ class SerialWorker:
                             pass
             else:
                 # Cross-engine adaptive chunked AI execution with per-chunk checkpoint cache
+                # Chunk-level task IDs live in manifest.json; never overwrite whole-video nonoka_task_id.
+                video_task_id_to_persist = ""
                 n_chunks = len(spans)
                 chunks_root = work_dir / "ai_chunks"
                 manifest_path = chunks_root / "manifest.json"
@@ -1609,9 +1893,22 @@ class SerialWorker:
                 ).hexdigest()[:16]
 
                 manifest = load_chunk_manifest(manifest_path)
+                manifest_fp_mismatch = bool(
+                    manifest
+                    and fp
+                    and manifest.get("source_fingerprint")
+                    and manifest.get("source_fingerprint") != fp
+                )
+                manifest_mode_mismatch = bool(
+                    manifest
+                    and manifest.get("chunk_mode")
+                    and manifest.get("chunk_mode") != chunk_policy.get("mode")
+                )
                 if (
                     manifest is None
                     or manifest.get("sig") != manifest_sig
+                    or manifest_fp_mismatch
+                    or manifest_mode_mismatch
                     or not isinstance(manifest.get("chunks"), list)
                     or len(manifest["chunks"]) != n_chunks
                 ):
@@ -1623,6 +1920,8 @@ class SerialWorker:
                                 pass
                     manifest = {
                         "sig": manifest_sig,
+                        "source_fingerprint": fp,
+                        "chunk_mode": str(chunk_policy.get("mode") or "auto"),
                         "engine_key": chunk_policy["engine_key"],
                         "chunk_minutes": chunk_policy["chunk_minutes"],
                         "total_duration_sec": round(total_dur, 3),
@@ -1670,6 +1969,11 @@ class SerialWorker:
                             cancelled_by_user = True
                     if cancelled_by_user:
                         break
+                    if self._stop_event.is_set():
+                        raise _WorkerShutdownInterrupt("Worker stopped between AI chunks")
+                    if self._paused.is_set():
+                        paused_between_chunks = True
+                        break
 
                     chunk_label = f"分片 {idx + 1}/{n_chunks}"
                     p_lo = round((idx / n_chunks) * 100.0, 1)
@@ -1680,182 +1984,197 @@ class SerialWorker:
                     c_start = float(entry["start_sec"])
                     c_end = float(entry["end_sec"])
 
+                    cached_chunk_doc: dict[str, Any] | None = None
                     if entry.get("status") == "completed" and doc_file.is_file():
                         try:
-                            cached_chunk_doc = json.loads(doc_file.read_text(encoding="utf-8"))
-                            existing_rounds = int(
-                                entry.get("rescue_rounds")
-                                if entry.get("rescue_rounds") is not None
-                                else (1 if entry.get("rescue_attempted") else 0)
-                            )
-                            existing_ignored = [
-                                [float(g[0]), float(g[1])]
-                                for g in (entry.get("exhausted_gaps") or [])
-                                if isinstance(g, (list, tuple)) and len(g) >= 2
-                            ]
-                            cached_qa = inspect_chunk_quality(
-                                cached_chunk_doc,
-                                c_end - c_start,
-                                ignore_gaps=existing_ignored,
-                            )
-                            if not cached_qa.ok and existing_rounds < MAX_RESCUE_ROUNDS:
-                                repaired_doc, r_tid, r_cancelled, last_pct, did_rescue = self._rescue_chunk_if_needed(
-                                    adapter=adapter,
-                                    video=video,
-                                    run_id=run.id,
-                                    engine_backend=engine_backend,
-                                    base_task_req=task_req.model_copy(update={"video_id": str(entry["media_id"])}),
-                                    source_mp4=source_mp4,
-                                    chunk_dir=chunk_dir,
-                                    chunk_label=chunk_label,
-                                    chunk_start=c_start,
-                                    chunk_end=c_end,
-                                    chunk_doc=cached_chunk_doc,
-                                    stall_warnings=[],
-                                    base_chunk_minutes=int(chunk_policy["chunk_minutes"] or 20),
-                                    ffmpeg_bin=ffmpeg_bin,
-                                    ffprobe_exec=ffprobe_exec,
-                                    progress_range=(p_lo, p_hi),
-                                    manifest_path=manifest_path,
-                                    manifest=manifest,
-                                    manifest_entry=entry,
-                                    doc_file=doc_file,
-                                )
-                                if r_tid:
-                                    task_id = r_tid
-                                if r_cancelled:
-                                    cancelled_by_user = True
-                                    break
-                                if did_rescue:
-                                    doc_file.write_text(
-                                        json.dumps(repaired_doc, ensure_ascii=False, indent=2),
-                                        encoding="utf-8",
-                                    )
-                                    cached_chunk_doc = repaired_doc
-                                stitched_inputs.append((c_start, c_end, cached_chunk_doc))
-                                last_pct = p_hi
-                                continue
-
-                            stitched_inputs.append((c_start, c_end, cached_chunk_doc))
-                            last_pct = p_hi
-                            self._set_active(video.id, "ai:cached", p_hi, f"{chunk_label} 已命中缓存（跳过）")
-                            self.events.publish(
-                                "task.log",
-                                {
-                                    "video_id": video.id,
-                                    "stage": "ai",
-                                    "event": {
-                                        "type": "log",
-                                        "payload": {"message": f"{chunk_label} 已存在完整缓存，自动跳过（不重复消耗额度）"},
-                                    },
-                                },
-                            )
-                            self.events.publish(
-                                "task.progress",
-                                {
-                                    "video_id": video.id,
-                                    "stage": "ai",
-                                    "substage": "cached",
-                                    "progress_pct": p_hi,
-                                    "line": f"{chunk_label} 已命中缓存",
-                                },
-                            )
-                            continue
+                            loaded_c = json.loads(doc_file.read_text(encoding="utf-8"))
+                            if isinstance(loaded_c, dict):
+                                cached_chunk_doc = loaded_c
+                            else:
+                                entry["status"] = "pending"
                         except (OSError, json.JSONDecodeError):
                             entry["status"] = "pending"
 
+                    if cached_chunk_doc is not None:
+                        existing_rounds = int(
+                            entry.get("rescue_rounds")
+                            if entry.get("rescue_rounds") is not None
+                            else (1 if entry.get("rescue_attempted") else 0)
+                        )
+                        existing_ignored = [
+                            [float(g[0]), float(g[1])]
+                            for g in (entry.get("exhausted_gaps") or [])
+                            if isinstance(g, (list, tuple)) and len(g) >= 2
+                        ]
+                        cached_qa = inspect_chunk_quality(
+                            cached_chunk_doc,
+                            c_end - c_start,
+                            ignore_gaps=existing_ignored,
+                        )
+                        if not cached_qa.ok and existing_rounds < MAX_RESCUE_ROUNDS:
+                            repaired_doc, r_tid, r_cancelled, last_pct, did_rescue = self._rescue_chunk_if_needed(
+                                adapter=adapter,
+                                video=video,
+                                run_id=run.id,
+                                engine_backend=engine_backend,
+                                base_task_req=task_req.model_copy(update={"video_id": str(entry["media_id"])}),
+                                source_mp4=source_mp4,
+                                chunk_dir=chunk_dir,
+                                chunk_label=chunk_label,
+                                chunk_start=c_start,
+                                chunk_end=c_end,
+                                chunk_doc=cached_chunk_doc,
+                                stall_warnings=[],
+                                base_chunk_minutes=int(chunk_policy["chunk_minutes"] or 20),
+                                ffmpeg_bin=ffmpeg_bin,
+                                ffprobe_exec=ffprobe_exec,
+                                progress_range=(p_lo, p_hi),
+                                manifest_path=manifest_path,
+                                manifest=manifest,
+                                manifest_entry=entry,
+                                doc_file=doc_file,
+                            )
+                            if r_tid:
+                                task_id = r_tid
+                            if r_cancelled:
+                                cancelled_by_user = True
+                                break
+                            if did_rescue:
+                                doc_file.write_text(
+                                    json.dumps(repaired_doc, ensure_ascii=False, indent=2),
+                                    encoding="utf-8",
+                                )
+                                cached_chunk_doc = repaired_doc
+                            stitched_inputs.append((c_start, c_end, cached_chunk_doc))
+                            last_pct = p_hi
+                            continue
+
+                        stitched_inputs.append((c_start, c_end, cached_chunk_doc))
+                        last_pct = p_hi
+                        self._set_active(video.id, "ai:cached", p_hi, f"{chunk_label} 已命中缓存（跳过）")
+                        self.events.publish(
+                            "task.log",
+                            {
+                                "video_id": video.id,
+                                "stage": "ai",
+                                "event": {
+                                    "type": "log",
+                                    "payload": {"message": f"{chunk_label} 已存在完整缓存，自动跳过（不重复消耗额度）"},
+                                },
+                            },
+                        )
+                        self.events.publish(
+                            "task.progress",
+                            {
+                                "video_id": video.id,
+                                "stage": "ai",
+                                "substage": "cached",
+                                "progress_pct": p_hi,
+                                "line": f"{chunk_label} 已命中缓存",
+                            },
+                        )
+                        continue
+
                     self._set_active(video.id, "ai:slicing", p_lo, f"正在切分 {chunk_label}...")
-                    chunk_media, actual_dur = extract_ai_chunk(
-                        source_mp4,
-                        chunk_dir,
-                        start_sec=c_start,
-                        end_sec=c_end,
-                        correction_media=task_req.correction_media,
-                        ffmpeg_bin=ffmpeg_bin,
-                        ffprobe_bin=ffprobe_exec,
-                    )
-                    chunk_fp = ""
+                    chunk_media: Path | None = None
                     try:
-                        chunk_fp = compute_nonoka_fingerprint(chunk_media)
-                    except OSError:
+                        chunk_media, actual_dur = extract_ai_chunk(
+                            source_mp4,
+                            chunk_dir,
+                            start_sec=c_start,
+                            end_sec=c_end,
+                            correction_media=task_req.correction_media,
+                            ffmpeg_bin=ffmpeg_bin,
+                            ffprobe_bin=ffprobe_exec,
+                        )
                         chunk_fp = ""
+                        try:
+                            chunk_fp = compute_nonoka_fingerprint(chunk_media)
+                        except OSError:
+                            chunk_fp = ""
 
-                    chunk_req = task_req.model_copy(
-                        update={
-                            "media_path": chunk_media,
-                            "video_id": str(entry["media_id"]),
-                            "title": f"{video.title_orig or video.video_id} [{chunk_label}]",
-                            "duration_sec": actual_dur,
-                            "fingerprint": chunk_fp,
-                        }
-                    )
+                        chunk_req = task_req.model_copy(
+                            update={
+                                "media_path": chunk_media,
+                                "video_id": str(entry["media_id"]),
+                                "title": f"{video.title_orig or video.video_id} [{chunk_label}]",
+                                "duration_sec": actual_dur,
+                                "fingerprint": chunk_fp,
+                            }
+                        )
 
-                    def _persist_chunk_tid(new_tid: str, _entry: dict[str, Any] = entry) -> None:
-                        nonlocal task_id
-                        task_id = new_tid
-                        _entry["nonoka_task_id"] = new_tid
+                        def _persist_chunk_tid(new_tid: str, _entry: dict[str, Any] = entry) -> None:
+                            nonlocal task_id
+                            task_id = new_tid
+                            _entry["nonoka_task_id"] = new_tid
+                            save_chunk_manifest(manifest_path, manifest)
+
+                        chunk_doc, chunk_tid, chunk_cancelled, last_pct, chunk_warnings = self._execute_ai_unit(
+                            adapter=adapter,
+                            video_id=video.id,
+                            run_id=run.id,
+                            engine_backend=engine_backend,
+                            task_req=chunk_req,
+                            prev_task_id=str(entry.get("nonoka_task_id") or ""),
+                            allow_list_lookup=False,
+                            on_task_id=_persist_chunk_tid,
+                            progress_range=(p_lo, p_hi),
+                            chunk_label=chunk_label,
+                        )
+                        if chunk_tid:
+                            task_id = chunk_tid
+                        if chunk_cancelled:
+                            cancelled_by_user = True
+                            break
+                        if chunk_doc is None:
+                            raise RuntimeError(f"{chunk_label} 未返回有效字幕文档")
+
+                        # Persist base chunk transcript immediately BEFORE running gap rescue so an
+                        # interrupted rescue never loses an already-paid base chunk result.
+                        doc_file.parent.mkdir(parents=True, exist_ok=True)
+                        doc_file.write_text(json.dumps(chunk_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                        entry["status"] = "completed"
                         save_chunk_manifest(manifest_path, manifest)
 
-                    chunk_doc, chunk_tid, chunk_cancelled, last_pct, chunk_warnings = self._execute_ai_unit(
-                        adapter=adapter,
-                        video_id=video.id,
-                        run_id=run.id,
-                        engine_backend=engine_backend,
-                        task_req=chunk_req,
-                        prev_task_id=str(entry.get("nonoka_task_id") or ""),
-                        allow_list_lookup=False,
-                        on_task_id=_persist_chunk_tid,
-                        progress_range=(p_lo, p_hi),
-                        chunk_label=chunk_label,
-                    )
-                    if chunk_tid:
-                        task_id = chunk_tid
-                    if chunk_cancelled:
-                        cancelled_by_user = True
-                        break
-                    if chunk_doc is None:
-                        raise RuntimeError(f"{chunk_label} 未返回有效字幕文档")
+                        chunk_doc, r_tid, r_cancelled, last_pct, _did_rescue = self._rescue_chunk_if_needed(
+                            adapter=adapter,
+                            video=video,
+                            run_id=run.id,
+                            engine_backend=engine_backend,
+                            base_task_req=chunk_req,
+                            source_mp4=source_mp4,
+                            chunk_dir=chunk_dir,
+                            chunk_label=chunk_label,
+                            chunk_start=c_start,
+                            chunk_end=c_end,
+                            chunk_doc=chunk_doc,
+                            stall_warnings=chunk_warnings,
+                            base_chunk_minutes=int(chunk_policy["chunk_minutes"] or 20),
+                            ffmpeg_bin=ffmpeg_bin,
+                            ffprobe_exec=ffprobe_exec,
+                            progress_range=(p_lo, p_hi),
+                            manifest_path=manifest_path,
+                            manifest=manifest,
+                            manifest_entry=entry,
+                            doc_file=doc_file,
+                        )
+                        if r_tid:
+                            task_id = r_tid
+                        if r_cancelled:
+                            cancelled_by_user = True
+                            break
 
-                    chunk_doc, r_tid, r_cancelled, last_pct, _did_rescue = self._rescue_chunk_if_needed(
-                        adapter=adapter,
-                        video=video,
-                        run_id=run.id,
-                        engine_backend=engine_backend,
-                        base_task_req=chunk_req,
-                        source_mp4=source_mp4,
-                        chunk_dir=chunk_dir,
-                        chunk_label=chunk_label,
-                        chunk_start=c_start,
-                        chunk_end=c_end,
-                        chunk_doc=chunk_doc,
-                        stall_warnings=chunk_warnings,
-                        base_chunk_minutes=int(chunk_policy["chunk_minutes"] or 20),
-                        ffmpeg_bin=ffmpeg_bin,
-                        ffprobe_exec=ffprobe_exec,
-                        progress_range=(p_lo, p_hi),
-                        manifest_path=manifest_path,
-                        manifest=manifest,
-                        manifest_entry=entry,
-                        doc_file=doc_file,
-                    )
-                    if r_tid:
-                        task_id = r_tid
-                    if r_cancelled:
-                        cancelled_by_user = True
-                        break
+                        doc_file.write_text(json.dumps(chunk_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                        save_chunk_manifest(manifest_path, manifest)
+                        stitched_inputs.append((c_start, c_end, chunk_doc))
+                    finally:
+                        if chunk_media is not None:
+                            try:
+                                chunk_media.unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
-                    doc_file.parent.mkdir(parents=True, exist_ok=True)
-                    doc_file.write_text(json.dumps(chunk_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-                    entry["status"] = "completed"
-                    save_chunk_manifest(manifest_path, manifest)
-                    # Remove temporary extracted chunk media once its EditDocument is safely cached
-                    try:
-                        chunk_media.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    stitched_inputs.append((c_start, c_end, chunk_doc))
-
-                if not cancelled_by_user:
+                if not cancelled_by_user and not paused_between_chunks:
                     doc = stitch_chunk_documents(
                         stitched_inputs,
                         video_id=nonoka_vid,
@@ -1882,11 +2201,39 @@ class SerialWorker:
                                 },
                             )
 
+            if paused_between_chunks:
+                self.repo.update_video(
+                    video.id,
+                    nonoka_video_id=nonoka_vid,
+                    nonoka_task_id=video_task_id_to_persist,
+                    nonoka_task_sig=task_sig,
+                    status=VideoStatus.QUEUED_AI,
+                    next_retry_at="",
+                    error_msg="",
+                )
+                self.repo.finish_task_run(
+                    run.id,
+                    status="paused",
+                    progress_pct=last_pct,
+                    nonoka_task_id=task_id or None,
+                    error_detail="队列已暂停（已完成分片缓存已保留，恢复后自动续跑）",
+                )
+                self.events.publish(
+                    "task.paused",
+                    {
+                        "video_id": video.id,
+                        "stage": "ai",
+                        "progress_pct": last_pct,
+                        "message": "AI 分片听译已在分片间隙暂停（恢复队列后将自动复用已完成分片续跑）",
+                    },
+                )
+                return True
+
             if cancelled_by_user:
                 self.repo.update_video(
                     video.id,
                     nonoka_video_id=nonoka_vid,
-                    nonoka_task_id=task_id,
+                    nonoka_task_id=video_task_id_to_persist,
                     nonoka_task_sig=task_sig,
                     status=VideoStatus.SKIPPED,
                     next_retry_at="",
@@ -1912,7 +2259,7 @@ class SerialWorker:
             self.repo.update_video(
                 video.id,
                 nonoka_video_id=nonoka_vid,
-                nonoka_task_id=task_id,
+                nonoka_task_id=video_task_id_to_persist,
                 nonoka_task_sig=task_sig,
                 status=VideoStatus.COLORING_ASS,
                 retry_count=0,
@@ -1929,7 +2276,7 @@ class SerialWorker:
             self.repo.update_video(
                 video.id,
                 nonoka_video_id=nonoka_vid,
-                nonoka_task_id=task_id,
+                nonoka_task_id=video_task_id_to_persist,
                 nonoka_task_sig=task_sig,
                 status=VideoStatus.QUEUED_AI,
                 next_retry_at="",
@@ -1964,7 +2311,7 @@ class SerialWorker:
         adapter = self._get_adapter()
         session_started = False
         try:
-            recolor_mode = consume_recolor_request(work_dir)
+            recolor_mode = read_recolor_request(work_dir)
             det = adapter.detect()
             sync_state = load_render_sync_state(work_dir) or {}
             prev_auto_hash = str(sync_state.get("auto_written_doc_hash") or "")
@@ -2041,7 +2388,21 @@ class SerialWorker:
                 raise FileNotFoundError("Subtitle EditDocument not found in Nonoka or local cache")
 
             style_raw = self.repo.get_setting("subtitle_style", {}) or {}
-            profile = StyleProfile.model_validate(style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
+            try:
+                profile = StyleProfile.model_validate(style_raw) if isinstance(style_raw, dict) and style_raw else StyleProfile()
+            except Exception as style_exc:  # noqa: BLE001 - corrupt user style falls back to safe default
+                profile = StyleProfile()
+                self.events.publish(
+                    "task.log",
+                    {
+                        "video_id": video.id,
+                        "stage": "colorize",
+                        "event": {
+                            "type": "warning",
+                            "payload": {"message": f"字幕样式配置存在异常，已自动回退为默认样式：{style_exc}"},
+                        },
+                    },
+                )
 
             if preserve_nonoka_doc:
                 # Preserve user's exact Nonoka subtitle edits, speaker tracks & styles verbatim
@@ -2069,20 +2430,22 @@ class SerialWorker:
                     for t in (doc.get("tracks") or [])
                 )
                 if (vp_rows or has_chunk_tracks) and doc.get("tracks"):
-                    source_mp4 = work_dir / "source.mp4"
-                    if not source_mp4.is_file():
-                        cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-                        source_mp4 = cands[0] if cands else source_mp4
-                    bank = [
-                        VoiceprintEntry(
-                            vtuber_id=row["vtuber_id"],
-                            vtuber_name=row["vtuber_name"],
-                            vtuber_aliases=str(row.get("vtuber_aliases") or ""),
-                            primary_color=row["primary_color"],
-                            embedding=unpack_embedding(row["embedding_blob"]),
-                        )
-                        for row in vp_rows
-                    ]
+                    source_mp4 = _find_source_video(work_dir) or (work_dir / "source.mp4")
+                    bank: list[VoiceprintEntry] = []
+                    for row in vp_rows:
+                        try:
+                            emb = unpack_embedding(row["embedding_blob"])
+                            bank.append(
+                                VoiceprintEntry(
+                                    vtuber_id=row["vtuber_id"],
+                                    vtuber_name=row["vtuber_name"],
+                                    vtuber_aliases=str(row.get("vtuber_aliases") or ""),
+                                    primary_color=row["primary_color"],
+                                    embedding=emb,
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - skip corrupted voiceprint rows cleanly
+                            continue
                     info = load_info_json(work_dir / "source.info.json")
                     hint_text = f"{video.title_orig} {info.get('title', '')} {video.desc_orig} {info.get('description', '')}"
                     active_collab_ids: list[int] | None = video.collab_vtuber_ids
@@ -2104,16 +2467,30 @@ class SerialWorker:
                     vp_ffmpeg = resolve_tool_executable(
                         "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
                     ) or "ffmpeg"
-                    track_speaker_colors, track_embeddings = resolve_collab_track_identities(
-                        document=doc,
-                        media_path=source_mp4,
-                        voiceprint_bank=bank,
-                        detection=det,
-                        mentioned_text=hint_text,
-                        adapter=adapter if session_started else None,
-                        embedding_extractor=self._embedding_extractor,
-                        ffmpeg_bin=vp_ffmpeg,
-                    )
+                    try:
+                        track_speaker_colors, track_embeddings = resolve_collab_track_identities(
+                            document=doc,
+                            media_path=source_mp4,
+                            voiceprint_bank=bank,
+                            detection=det,
+                            mentioned_text=hint_text,
+                            adapter=adapter if session_started else None,
+                            embedding_extractor=self._embedding_extractor,
+                            ffmpeg_bin=vp_ffmpeg,
+                        )
+                    except Exception as vp_exc:  # noqa: BLE001 - degrade gracefully to default speaker colors
+                        track_speaker_colors, track_embeddings = {}, {}
+                        self.events.publish(
+                            "task.log",
+                            {
+                                "video_id": video.id,
+                                "stage": "colorize",
+                                "event": {
+                                    "type": "warning",
+                                    "payload": {"message": f"声纹匹配遇到异常，已降级为默认分色继续压制：{vp_exc}"},
+                                },
+                            },
+                        )
 
                 doc, track_speaker_colors = consolidate_chunk_tracks(
                     doc,
@@ -2157,12 +2534,14 @@ class SerialWorker:
                 auto_written_doc_hash = compute_document_hash(colored)
                 auto_written_doc_rev = int(colored["rev"]) if colored.get("rev") is not None else None
 
-            if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
-                source_mp4 = work_dir / "source.mp4"
-                if not source_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-                    source_mp4 = cands[0] if cands else source_mp4
-                thumb_src = work_dir / "source.jpg"
+            if (
+                self._engine_backend() == "nonoka"
+                and video.nonoka_video_id
+                and is_valid_nonoka_media_id(video.nonoka_video_id)
+                and not (det.desktop_running and preserve_nonoka_doc)
+            ):
+                source_mp4 = _find_source_video(work_dir) or (work_dir / "source.mp4")
+                thumb_src = _find_source_thumb(work_dir)
                 if det.data_dir and source_mp4.is_file():
                     try:
                         render_raw = self.repo.get_setting("render", {}) or {}
@@ -2181,7 +2560,7 @@ class SerialWorker:
                             media_id=video.nonoka_video_id,
                             title=video.title_zh or video.title_orig or video.video_id,
                             duration_sec=float(video.duration_sec or 0),
-                            thumbnail_source=thumb_src if thumb_src.is_file() else None,
+                            thumbnail_source=thumb_src,
                             ffprobe_bin=ffprobe_exec,
                         )
                     except Exception:  # noqa: BLE001 - non-fatal library sync
@@ -2219,7 +2598,12 @@ class SerialWorker:
                     },
                 )
 
-            ass_text = render_document_to_ass(export_doc, title=video.title_orig or video.video_id, profile=profile)
+            ass_text = render_document_to_ass(
+                export_doc,
+                title=video.title_orig or video.video_id,
+                profile=profile,
+                preserve_override_tags=preserve_nonoka_doc,
+            )
             (work_dir / "final.ass").write_text(ass_text, encoding="utf-8-sig")
 
             srt_text = render_document_to_srt(export_doc, bilingual=True)
@@ -2241,11 +2625,13 @@ class SerialWorker:
             }
             save_render_plan(work_dir, plan)
 
-            # Long-video routing: if policy is `subtitle_only` and video exceeds threshold, skip burning MP4
+            # Long-video routing: check effective (post-cut) duration; allow explicit manual recolor/sync to burn MP4.
+            check_dur = eff_dur if eff_dur > 0 else float(video.duration_sec or 0)
             subtitle_only = bool(
-                vtuber
-                and video.duration_sec > 0
-                and video.duration_sec > vtuber.max_auto_duration_sec
+                recolor_mode == "auto"
+                and vtuber
+                and check_dur > 0
+                and check_dur > vtuber.max_auto_duration_sec
                 and vtuber.long_video_policy == "subtitle_only"
             )
             if subtitle_only:
@@ -2258,8 +2644,9 @@ class SerialWorker:
                     },
                 )
             with self._lock:
-                cancelled_mid_colorize = video.id in self._cancel_requested or self._stop_event.is_set()
-            if cancelled_mid_colorize:
+                user_cancelled_colorize = video.id in self._cancel_requested
+            if user_cancelled_colorize:
+                clear_recolor_request(work_dir)
                 self.repo.update_video(
                     video.id,
                     status=VideoStatus.SKIPPED,
@@ -2269,7 +2656,16 @@ class SerialWorker:
                 self.repo.finish_task_run(run.id, status="cancelled", error_detail="已由用户取消")
                 self.events.publish("task.cancelled", {"video_id": video.id, "stage": "colorize"})
                 return True
+            if self._stop_event.is_set():
+                self.repo.finish_task_run(
+                    run.id,
+                    status="interrupted",
+                    progress_pct=0.0,
+                    error_detail="Worker stopped during colorize",
+                )
+                return True
 
+            clear_recolor_request(work_dir)
             next_status = VideoStatus.POST_PROCESSING if subtitle_only else VideoStatus.RENDERING
             self.repo.update_video(video.id, status=next_status, retry_count=0, next_retry_at="", error_msg="")
             self.repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
@@ -2302,10 +2698,7 @@ class SerialWorker:
         self.events.publish("task.started", {"video_id": video.id, "stage": "render"})
         work_dir = self._work_dir(video)
 
-        source_mp4 = work_dir / "source.mp4"
-        if not source_mp4.is_file():
-            candidates = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-            source_mp4 = candidates[0] if candidates else source_mp4
+        source_mp4 = _find_source_video(work_dir) or (work_dir / "source.mp4")
 
         ass_path = work_dir / "final.ass"
         output_mp4 = work_dir / "output.mp4"
@@ -2331,15 +2724,33 @@ class SerialWorker:
                 if isinstance(p, dict) and float(p.get("t1", 0)) > float(p.get("t0", 0))
             ]
             eff_dur = float(plan.get("effective_duration_sec") or video.duration_sec or 0)
+            render_raw = self.repo.get_setting("render", {}) or {}
+            ffmpeg_bin_res = resolve_tool_executable(
+                "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
+            )
+            ffprobe_cand = Path(ffmpeg_bin_res).with_name("ffprobe.exe") if ffmpeg_bin_res else None
+            ffprobe_exec = (
+                str(ffprobe_cand)
+                if (ffprobe_cand and ffprobe_cand.is_file())
+                else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
+            )
 
             # Pre-render disk space preflight check (auto-reclaim expired cache first if tight)
-            if eff_dur > 0:
-                try:
-                    render_raw = self.repo.get_setting("render", {}) or {}
-                    src_size = source_mp4.stat().st_size if source_mp4.is_file() else 0
+            try:
+                src_size = source_mp4.stat().st_size if source_mp4.is_file() else 0
+                probed_h = 1080
+                if source_mp4.is_file():
+                    p_dur, _p_w, p_h = probe_media_info(source_mp4, ffprobe_bin=ffprobe_exec)
+                    if eff_dur <= 0 and p_dur > 0:
+                        eff_dur = p_dur
+                    if p_h > 0:
+                        probed_h = p_h
+                if eff_dur > 0:
                     est = estimate_output_size(
                         duration_sec=eff_dur,
+                        source_height=probed_h,
                         scale_height=int(render_raw.get("scale_height") or 0),
+                        fps=60.0 if probed_h >= 1080 else 30.0,
                         crf=int(render_raw.get("crf") or 21),
                         prefer_nvenc=bool(render_raw.get("prefer_nvenc", True)),
                         preset=str(render_raw.get("preset") or "medium"),
@@ -2348,29 +2759,30 @@ class SerialWorker:
                         source_size_bytes=src_size,
                     )
                     est_bytes = int(est.get("estimated_bytes") or 0)
-                    # Need at least estimated output * 1.25 (min 256 MB safety headroom)
                     required_bytes = max(256 * 1024 * 1024, int(est_bytes * 1.25))
-                    target_dir = work_dir if work_dir.is_dir() else self.config.videos_dir
+                else:
+                    required_bytes = max(256 * 1024 * 1024, int(src_size * 1.25))
+                target_dir = work_dir if work_dir.is_dir() else self.config.videos_dir
+                free_bytes = shutil.disk_usage(target_dir).free
+                if free_bytes < required_bytes:
+                    try:
+                        report = DiskCleaner(self.repo, self.config.videos_dir).run_policy()
+                        if report.freed_bytes > 0:
+                            self.events.publish("storage.cleaned", report.model_dump())
+                    except Exception:  # noqa: BLE001
+                        pass
                     free_bytes = shutil.disk_usage(target_dir).free
-                    if free_bytes < required_bytes:
-                        try:
-                            report = DiskCleaner(self.repo, self.config.videos_dir).run_policy()
-                            if report.freed_bytes > 0:
-                                self.events.publish("storage.cleaned", report.model_dump())
-                        except Exception:  # noqa: BLE001
-                            pass
-                        free_bytes = shutil.disk_usage(target_dir).free
-                    if free_bytes < required_bytes:
-                        free_gb = free_bytes / (1024**3)
-                        req_gb = required_bytes / (1024**3)
-                        raise RuntimeError(
-                            f"磁盘剩余空间不足（当前可用 {free_gb:.2f} GB，预计压制需要约 {req_gb:.2f} GB），"
-                            "已阻止压制以防磁盘写满；请前往「存储清理」释放空间后再重试。"
-                        )
-                except RuntimeError:
-                    raise
-                except OSError:
-                    pass
+                if free_bytes < required_bytes:
+                    free_gb = free_bytes / (1024**3)
+                    req_gb = required_bytes / (1024**3)
+                    raise RuntimeError(
+                        f"磁盘剩余空间不足（当前可用 {free_gb:.2f} GB，预计压制需要约 {req_gb:.2f} GB），"
+                        "已阻止压制以防磁盘写满；请前往「存储清理」释放空间后再重试。"
+                    )
+            except RuntimeError:
+                raise
+            except OSError:
+                pass
 
             render_kwargs: dict[str, Any] = {
                 "duration_sec": eff_dur,
@@ -2380,16 +2792,6 @@ class SerialWorker:
             if "cancel_event" in sig_params:
                 render_kwargs["cancel_event"] = stage_cancel
             if render_pieces and "pieces" in sig_params:
-                render_raw = self.repo.get_setting("render", {}) or {}
-                ffmpeg_bin = resolve_tool_executable(
-                    "ffmpeg", self.config.tools_dir, str(render_raw.get("ffmpeg_bin") or "")
-                )
-                ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
-                ffprobe_exec = (
-                    str(ffprobe_cand)
-                    if (ffprobe_cand and ffprobe_cand.is_file())
-                    else (resolve_tool_executable("ffprobe", self.config.tools_dir) or "ffprobe")
-                )
                 render_kwargs["pieces"] = render_pieces
                 if "has_audio" in sig_params:
                     render_kwargs["has_audio"] = probe_has_audio(source_mp4, ffprobe_exec)
@@ -2511,17 +2913,10 @@ class SerialWorker:
 
             # Pillow cover processing (preserve user-customized cover_custom.jpg & cover_settings.json if present)
             custom_thumb = work_dir / "cover_custom.jpg"
-            if custom_thumb.is_file():
-                thumb = custom_thumb
+            if custom_thumb.is_file() and custom_thumb.stat().st_size > 0:
+                thumb: Path | None = custom_thumb
             else:
-                thumb = work_dir / "source.jpg"
-                if not thumb.is_file():
-                    thumbs = [
-                        p
-                        for p in work_dir.glob("source.*")
-                        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-                    ]
-                    thumb = thumbs[0] if thumbs else thumb
+                thumb = _find_source_thumb(work_dir)
 
             cover_badge_text = vtuber.badge_text if vtuber else ""
             cover_accent_hex = vtuber.primary_color if vtuber else "#FF7EB6"
@@ -2540,18 +2935,78 @@ class SerialWorker:
                 except (OSError, json.JSONDecodeError):
                     pass
 
-            if thumb.is_file():
-                render_cover_badge(
-                    thumb,
-                    work_dir / "cover_marked.jpg",
-                    badge_text=cover_badge_text,
-                    accent_hex=cover_accent_hex,
-                    position=cover_position,
-                )
+            if thumb is not None and thumb.is_file():
+                try:
+                    render_cover_badge(
+                        thumb,
+                        work_dir / "cover_marked.jpg",
+                        badge_text=cover_badge_text,
+                        accent_hex=cover_accent_hex,
+                        position=cover_position,
+                    )
+                except Exception as cov_exc:  # noqa: BLE001 - corrupt thumbnail never stalls post-processing
+                    fallback_ok = False
+                    src_for_frame = _find_source_video(work_dir)
+                    if src_for_frame is not None:
+                        render_raw_fb = self.repo.get_setting("render", {}) or {}
+                        fb_ffmpeg = resolve_tool_executable(
+                            "ffmpeg", self.config.tools_dir, str(render_raw_fb.get("ffmpeg_bin") or "")
+                        ) or "ffmpeg"
+                        fallback_frame = work_dir / ".cover_fallback_frame.jpg"
+                        try:
+                            comp = subprocess.run(
+                                [
+                                    fb_ffmpeg,
+                                    "-y",
+                                    "-nostdin",
+                                    "-hide_banner",
+                                    "-loglevel",
+                                    "error",
+                                    "-ss",
+                                    "5",
+                                    "-i",
+                                    str(src_for_frame),
+                                    "-frames:v",
+                                    "1",
+                                    str(fallback_frame),
+                                ],
+                                capture_output=True,
+                                timeout=20,
+                                check=False,
+                                **hidden_subprocess_kwargs(),
+                            )
+                            if comp.returncode == 0 and fallback_frame.is_file() and fallback_frame.stat().st_size > 0:
+                                render_cover_badge(
+                                    fallback_frame,
+                                    work_dir / "cover_marked.jpg",
+                                    badge_text=cover_badge_text,
+                                    accent_hex=cover_accent_hex,
+                                    position=cover_position,
+                                )
+                                fallback_ok = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                        finally:
+                            try:
+                                fallback_frame.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    if not fallback_ok:
+                        self.events.publish(
+                            "task.log",
+                            {
+                                "video_id": video.id,
+                                "stage": "post_process",
+                                "event": {
+                                    "type": "warning",
+                                    "payload": {"message": f"封面处理失败（已跳过封面渲染，可在审片台手动截帧或上传封面）：{cov_exc}"},
+                                },
+                            },
+                        )
 
             with self._lock:
-                cancelled_mid_post = video.id in self._cancel_requested or self._stop_event.is_set()
-            if cancelled_mid_post:
+                user_cancelled_post = video.id in self._cancel_requested
+            if user_cancelled_post:
                 self.repo.update_video(
                     video.id,
                     status=VideoStatus.SKIPPED,
@@ -2560,6 +3015,14 @@ class SerialWorker:
                 )
                 self.repo.finish_task_run(run.id, status="cancelled", error_detail="已由用户取消")
                 self.events.publish("task.cancelled", {"video_id": video.id, "stage": "post_process"})
+                return True
+            if self._stop_event.is_set():
+                self.repo.finish_task_run(
+                    run.id,
+                    status="interrupted",
+                    progress_pct=0.0,
+                    error_detail="Worker stopped during post_process",
+                )
                 return True
 
             self.repo.update_video(
@@ -2577,11 +3040,8 @@ class SerialWorker:
             # Refresh Nonoka Home Library entry with the newly translated Chinese title
             if self._engine_backend() == "nonoka" and video.nonoka_video_id and is_valid_nonoka_media_id(video.nonoka_video_id):
                 det = adapter.detect()
-                src_mp4 = work_dir / "source.mp4"
-                if not src_mp4.is_file():
-                    cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}]
-                    src_mp4 = cands[0] if cands else src_mp4
-                if det.data_dir and src_mp4.is_file():
+                src_mp4 = _find_source_video(work_dir)
+                if det.data_dir and not det.desktop_running and src_mp4 is not None:
                     try:
                         render_raw = self.repo.get_setting("render", {}) or {}
                         ffprobe_bin = resolve_tool_executable(
@@ -2599,7 +3059,7 @@ class SerialWorker:
                             media_id=video.nonoka_video_id,
                             title=final_title_zh or orig_title,
                             duration_sec=float(video.duration_sec or 0),
-                            thumbnail_source=thumb if thumb.is_file() else None,
+                            thumbnail_source=thumb if (thumb is not None and thumb.is_file()) else None,
                             ffprobe_bin=ffprobe_exec,
                         )
                     except Exception:  # noqa: BLE001 - non-fatal library sync
@@ -2613,8 +3073,12 @@ class SerialWorker:
             if auto_upload_enabled:
                 if video.bvid:
                     auto_skip_reason = f"该视频已投稿（{video.bvid}），已跳过自动重复投稿。"
-                elif vtuber is not None and not vtuber.allow_repost_confirmed:
-                    auto_skip_reason = "该 VTB 档案未勾选二创/搬运合规确认，已转入审片台人工确认。"
+                elif vtuber is None or not vtuber.allow_repost_confirmed:
+                    auto_skip_reason = (
+                        "该视频未绑定已确认搬运合规的 VTB 档案，已转入审片台人工确认。"
+                        if vtuber is None
+                        else "该 VTB 档案未勾选二创/搬运合规确认，已转入审片台人工确认。"
+                    )
                 else:
                     try:
                         start_bilibili_upload(

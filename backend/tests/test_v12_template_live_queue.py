@@ -396,9 +396,9 @@ def test_v12_version_and_expanded_video_list_limit(tmp_path: Path) -> None:
     _, app, client = _make_app(tmp_path)
     repo = app.state.repo
 
-    assert APP_VERSION == "V1.2"
+    assert APP_VERSION == "V1.3"
     st = client.get("/api/system/status").json()
-    assert st["app_version"] == "V1.2"
+    assert st["app_version"] == "V1.3"
 
     for i in range(120):
         repo.upsert_discovered_video(

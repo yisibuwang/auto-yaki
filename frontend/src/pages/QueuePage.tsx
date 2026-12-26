@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { VideoRecord, VideoStatus, Vtuber } from "../api/types";
+import type { TaskRunRecord, VideoDetailResponse, VideoRecord, VideoStatus, Vtuber } from "../api/types";
 import { useDialog } from "../components/ConfirmDialog";
 import { DevImportCard } from "../components/DevImportCard";
 import { Icon } from "../components/Icon";
@@ -8,6 +9,38 @@ import { MdSwitch } from "../components/MdSwitch";
 import { VideoStatusPill } from "../components/StatusPill";
 import { VtuberAvatar } from "../components/VtuberAvatar";
 import { formatDuration } from "../theme/color";
+
+const STAGE_LABEL_MAP: Record<string, string> = {
+  download: "1. 下载原片",
+  ai: "2. AI 听译与分轨",
+  colorize: "3. 应援色分轨",
+  render: "4. FFmpeg 硬压制",
+  post_process: "5. 文案与封面",
+  upload: "6. B 站投稿",
+};
+
+const RUN_STATUS_META: Record<string, { label: string; tone: "primary" | "success" | "warning" | "error" | "neutral" }> = {
+  running: { label: "运行中", tone: "primary" },
+  completed: { label: "已完成", tone: "success" },
+  failed: { label: "失败", tone: "error" },
+  cancelled: { label: "已取消", tone: "neutral" },
+  interrupted: { label: "重启中断", tone: "warning" },
+};
+
+function formatElapsedBetween(startIso?: string, endIso?: string): string {
+  if (!startIso) return "-";
+  const s = Date.parse(startIso);
+  if (Number.isNaN(s)) return "-";
+  const e = endIso ? Date.parse(endIso) : Date.now();
+  if (Number.isNaN(e) || e < s) return "-";
+  const sec = Math.max(0, Math.round((e - s) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
 
 type QueueSortBy =
   | "created_at"
@@ -137,8 +170,36 @@ export const QueuePage: React.FC<Props> = ({
   const [expandedErrId, setExpandedErrId] = useState<number | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [busyVideoIds, setBusyVideoIds] = useState<Set<number>>(() => new Set());
   const [batchDeleting, setBatchDeleting] = useState(false);
-  const urlInputRef = useRef<HTMLInputElement | null>(null);
+
+  const runRowAction = async (videoId: number, action: () => Promise<void>) => {
+    if (busyVideoIds.has(videoId)) return;
+    setBusyVideoIds((prev) => {
+      const next = new Set(prev);
+      next.add(videoId);
+      return next;
+    });
+    try {
+      await action();
+    } finally {
+      setBusyVideoIds((prev) => {
+        if (!prev.has(videoId)) return prev;
+        const next = new Set(prev);
+        next.delete(videoId);
+        return next;
+      });
+    }
+  };
+  const [batchFailedItems, setBatchFailedItems] = useState<Array<{ url: string; error: string }>>([]);
+  const [detailVideoId, setDetailVideoId] = useState<number | null>(null);
+  const [detailData, setDetailData] = useState<VideoDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [expandedRunLogId, setExpandedRunLogId] = useState<number | null>(null);
+  const detailReqSeqRef = useRef(0);
+  const detailVideoIdRef = useRef<number | null>(null);
+  detailVideoIdRef.current = detailVideoId;
+  const urlInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const handleExportDiagnostics = async () => {
     setExportingDiag(true);
@@ -180,15 +241,71 @@ export const QueuePage: React.FC<Props> = ({
     }
   }, [autoOpenUrlForm, onConsumeAutoOpen]);
 
+  const parsedInputUrls = useMemo(
+    () =>
+      urlInput
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [urlInput]
+  );
+  const isBatchOrPlaylistInput = useMemo(
+    () =>
+      parsedInputUrls.length > 1 ||
+      parsedInputUrls.some(
+        (u) =>
+          (u.toLowerCase().includes("youtube.com/") || u.toLowerCase().includes("youtu.be/")) &&
+          u.toLowerCase().includes("/playlist?")
+      ),
+    [parsedInputUrls]
+  );
+
   const handleEnqueueUrl = async (forceAllowLiveWait?: boolean) => {
-    const trimmed = urlInput.trim();
-    if (!trimmed) {
-      onToast("请粘贴要处理的视频链接（如 YouTube 视频链接）");
+    if (parsedInputUrls.length === 0) {
+      onToast("请粘贴要处理的视频链接（支持单条、多行批量或播放列表链接）");
       return;
     }
     const allowLive = forceAllowLiveWait ?? urlAllowLiveWait;
     setSubmittingUrl(true);
+    setBatchFailedItems([]);
     try {
+      if (isBatchOrPlaylistInput) {
+        const res = await api.enqueueVideoBatch({
+          urls: parsedInputUrls,
+          vtuber_id: urlVtuberId ? Number(urlVtuberId) : null,
+          allow_live_wait: allowLive,
+          collab_vtuber_ids: urlCollabIds.length > 0 ? urlCollabIds : undefined,
+        });
+        await onRefresh();
+        const okCount = res.added.length + res.requeued.length + res.waiting_live.length;
+        const parts: string[] = [];
+        if (res.added.length > 0) parts.push(`新增 ${res.added.length} 条`);
+        if (res.requeued.length > 0) parts.push(`重入队 ${res.requeued.length} 条`);
+        if (res.waiting_live.length > 0) parts.push(`托管等待 ${res.waiting_live.length} 条`);
+        if (res.failed.length > 0) parts.push(`失败 ${res.failed.length} 条`);
+        if (res.expanded_from_playlists > 0) {
+          parts.push(`含播放列表展开 ${res.expanded_from_playlists} 条`);
+        }
+        if (res.truncated_count && res.truncated_count > 0) {
+          parts.push(`超出上限未提交 ${res.truncated_count} 条`);
+        }
+        onToast(
+          okCount > 0
+            ? `批量入队完成：${parts.join("，")}`
+            : `批量入队未成功：${res.failed[0]?.error || "请检查链接格式"}`
+        );
+        if (res.failed.length > 0) {
+          setBatchFailedItems(res.failed);
+        } else {
+          setUrlInput("");
+          setUrlTitle("");
+          setUrlCollabIds([]);
+          setShowUrlForm(false);
+        }
+        return;
+      }
+
+      const trimmed = parsedInputUrls[0];
       const res = await api.enqueueVideoUrl({
         url: trimmed,
         vtuber_id: urlVtuberId ? Number(urlVtuberId) : null,
@@ -288,6 +405,9 @@ export const QueuePage: React.FC<Props> = ({
         // For status priority, "desc" means highest priority first (rank 1 -> 15)
         cmp = sortDir === "desc" ? ra - rb : rb - ra;
         if (cmp === 0) {
+          cmp = (b.priority || 0) - (a.priority || 0);
+        }
+        if (cmp === 0) {
           cmp = parseTimestampMs(b.updated_at) - parseTimestampMs(a.updated_at);
         }
         return cmp !== 0 ? cmp : b.id - a.id;
@@ -354,6 +474,63 @@ export const QueuePage: React.FC<Props> = ({
       onToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
+
+  const handleTogglePriority = async (v: VideoRecord) => {
+    const nextPinned = !(v.priority && v.priority > 0);
+    try {
+      await api.setVideoPriority(v.id, nextPinned);
+      onToast(
+        nextPinned
+          ? `已置顶优先处理：${v.title_zh || v.title_orig || v.video_id}`
+          : `已取消置顶：${v.title_zh || v.title_orig || v.video_id}`
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(`调整优先级失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const loadVideoDetail = async (id: number) => {
+    const seq = ++detailReqSeqRef.current;
+    setDetailLoading(true);
+    try {
+      const res = await api.getVideoDetail(id);
+      if (detailReqSeqRef.current !== seq || detailVideoIdRef.current !== id) return;
+      setDetailData(res);
+    } catch (err) {
+      if (detailReqSeqRef.current !== seq || detailVideoIdRef.current !== id) return;
+      onToast(`读取任务详情失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (detailReqSeqRef.current === seq) {
+        setDetailLoading(false);
+      }
+    }
+  };
+
+  const closeVideoDetail = () => {
+    detailReqSeqRef.current += 1;
+    setDetailVideoId(null);
+  };
+
+  const openVideoDetail = (id: number) => {
+    detailVideoIdRef.current = id;
+    setDetailVideoId(id);
+    setDetailData(null);
+    setExpandedRunLogId(null);
+    loadVideoDetail(id);
+  };
+
+  useEffect(() => {
+    if (detailVideoId == null) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeVideoDetail();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailVideoId]);
 
   const handleBatchDelete = async () => {
     if (visibleSelectedIds.length === 0 || batchDeleting) return;
@@ -440,27 +617,31 @@ export const QueuePage: React.FC<Props> = ({
     sortBy === col ? (sortDir === "desc" ? " ↓" : " ↑") : "";
 
   const handleRetry = async (v: VideoRecord, fresh = false) => {
-    try {
-      await api.retryVideo(v.id, undefined, fresh);
-      onToast(
-        fresh
-          ? `已清除旧任务缓存并全新重跑：${v.video_id}`
-          : `已断点续跑（保留已下载原片与 Nonoka 缓存）：${v.video_id}`
-      );
-      await onRefresh();
-    } catch (err) {
-      onToast(`重试失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await runRowAction(v.id, async () => {
+      try {
+        await api.retryVideo(v.id, undefined, fresh);
+        onToast(
+          fresh
+            ? `已清除旧任务缓存并全新重跑：${v.video_id}`
+            : `已断点续跑（保留已下载原片与 Nonoka 缓存）：${v.video_id}`
+        );
+        await onRefresh();
+      } catch (err) {
+        onToast(`重试失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   };
 
   const handleRecolor = async (v: VideoRecord) => {
-    try {
-      await api.recolorVideo(v.id);
-      onToast(`已加入重配色压制队列：${v.video_id}`);
-      await onRefresh();
-    } catch (err) {
-      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await runRowAction(v.id, async () => {
+      try {
+        await api.recolorVideo(v.id);
+        onToast(`已加入重配色压制队列：${v.video_id}`);
+        await onRefresh();
+      } catch (err) {
+        onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   };
 
   const handleRepairAi = async (v: VideoRecord) => {
@@ -475,13 +656,15 @@ export const QueuePage: React.FC<Props> = ({
       icon: "refresh",
     });
     if (!ok) return;
-    try {
-      await api.retryVideo(v.id, "QUEUED_AI", false);
-      onToast(`已加入分片质检补跑队列（复用健康分片缓存）：${v.video_id}`);
-      await onRefresh();
-    } catch (err) {
-      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await runRowAction(v.id, async () => {
+      try {
+        await api.retryVideo(v.id, "QUEUED_AI", false);
+        onToast(`已加入分片质检补跑队列（复用健康分片缓存）：${v.video_id}`);
+        await onRefresh();
+      } catch (err) {
+        onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   };
 
   const handleCancel = async (v: VideoRecord) => {
@@ -495,17 +678,19 @@ export const QueuePage: React.FC<Props> = ({
       icon: "warning",
     });
     if (!ok) return;
-    try {
-      const res = await api.cancelVideo(v.id);
-      onToast(
-        res.was_active
-          ? `已向引擎发送取消指令，任务正在安全停止：${v.video_id}`
-          : `已取消排队任务：${v.video_id}`
-      );
-      await onRefresh();
-    } catch (err) {
-      onToast(`取消失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await runRowAction(v.id, async () => {
+      try {
+        const res = await api.cancelVideo(v.id);
+        onToast(
+          res.was_active
+            ? `已向引擎发送取消指令，任务正在安全停止：${v.video_id}`
+            : `已取消排队任务：${v.video_id}`
+        );
+        await onRefresh();
+      } catch (err) {
+        onToast(`取消失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   };
 
   const handleDelete = async (v: VideoRecord) => {
@@ -521,13 +706,15 @@ export const QueuePage: React.FC<Props> = ({
       icon: "delete",
     });
     if (!ok) return;
-    try {
-      const res = await api.deleteVideo(v.id, cleanFiles);
-      onToast(res.files_deleted ? `已删除任务并清理缓存：${v.video_id}` : `已移除任务记录：${v.video_id}`);
-      await onRefresh();
-    } catch (err) {
-      onToast(`删除失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await runRowAction(v.id, async () => {
+      try {
+        const res = await api.deleteVideo(v.id, cleanFiles);
+        onToast(res.files_deleted ? `已删除任务并清理缓存：${v.video_id}` : `已移除任务记录：${v.video_id}`);
+        await onRefresh();
+      } catch (err) {
+        onToast(`删除失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   };
 
   return (
@@ -722,19 +909,36 @@ export const QueuePage: React.FC<Props> = ({
 
           <div className="md-grid-3">
             <label className="md-field md-col-span-2">
-              <span className="md-field-label">视频链接 *（支持 YouTube 普通视频 / Shorts / 直播回放等链接）</span>
-              <input
+              <span className="md-field-label">
+                视频链接 *（支持单条、多行批量粘贴或 YouTube 播放列表链接）
+                {isBatchOrPlaylistInput && (
+                  <span
+                    className="md-status-pill primary"
+                    style={{ height: 20, fontSize: 11, padding: "0 8px", marginLeft: 8 }}
+                  >
+                    批量模式 · {parsedInputUrls.length} 行
+                  </span>
+                )}
+              </span>
+              <textarea
                 ref={urlInputRef}
-                className="md-input"
+                className="md-textarea"
+                rows={isBatchOrPlaylistInput ? 4 : 2}
+                style={{ minHeight: 62 }}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !submittingUrl) {
+                  if (
+                    e.key === "Enter" &&
+                    (e.ctrlKey || (!e.shiftKey && !isBatchOrPlaylistInput)) &&
+                    !e.nativeEvent.isComposing &&
+                    !submittingUrl
+                  ) {
                     e.preventDefault();
                     handleEnqueueUrl();
                   }
                 }}
-                placeholder="例如：https://www.youtube.com/watch?v=... 或 https://youtu.be/..."
+                placeholder={"例如：https://www.youtube.com/watch?v=...\n可每行粘贴一条视频链接，或直接粘贴播放列表链接批量导入"}
               />
             </label>
 
@@ -803,13 +1007,15 @@ export const QueuePage: React.FC<Props> = ({
           )}
 
           <div className="md-row-between" style={{ flexWrap: "wrap", gap: 10 }}>
-            <input
-              className="md-input"
-              style={{ flex: 1, minWidth: 240 }}
-              value={urlTitle}
-              onChange={(e) => setUrlTitle(e.target.value)}
-              placeholder="可选：自定义原标题（留空自动通过 yt-dlp 获取原视频标题）"
-            />
+            {!isBatchOrPlaylistInput && (
+              <input
+                className="md-input"
+                style={{ flex: 1, minWidth: 240 }}
+                value={urlTitle}
+                onChange={(e) => setUrlTitle(e.target.value)}
+                placeholder="可选：自定义原标题（留空自动通过 yt-dlp 获取原视频标题）"
+              />
+            )}
             <div
               className="md-row"
               style={{ gap: 8, fontSize: 12.5, userSelect: "none" }}
@@ -825,7 +1031,7 @@ export const QueuePage: React.FC<Props> = ({
             <button
               type="button"
               className="md-btn filled"
-              disabled={submittingUrl || !urlInput.trim()}
+              disabled={submittingUrl || parsedInputUrls.length === 0}
               onClick={() => handleEnqueueUrl()}
             >
               <Icon
@@ -833,9 +1039,45 @@ export const QueuePage: React.FC<Props> = ({
                 size={18}
                 className={submittingUrl ? "md-spin" : undefined}
               />
-              {submittingUrl ? "解析并入队中..." : "加入全自动烤肉队列"}
+              {submittingUrl
+                ? "解析并入队中..."
+                : isBatchOrPlaylistInput
+                  ? `批量加入队列 (${parsedInputUrls.length} 行)`
+                  : "加入全自动烤肉队列"}
             </button>
           </div>
+
+          {batchFailedItems.length > 0 && (
+            <div
+              className="md-card"
+              style={{
+                padding: "10px 12px",
+                background: "var(--md-sys-color-error-container)",
+                color: "var(--md-sys-color-on-error-container)",
+                fontSize: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div className="md-row-between">
+                <strong>以下 {batchFailedItems.length} 条链接未能入队：</strong>
+                <button
+                  type="button"
+                  className="md-btn text sm"
+                  style={{ color: "inherit", height: 24 }}
+                  onClick={() => setBatchFailedItems([])}
+                >
+                  关闭提示
+                </button>
+              </div>
+              {batchFailedItems.slice(0, 8).map((item, idx) => (
+                <div key={idx} style={{ wordBreak: "break-all" }}>
+                  • <code>{item.url}</code>：{item.error}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -990,20 +1232,32 @@ export const QueuePage: React.FC<Props> = ({
                       />
                     </td>
                     <td style={{ overflow: "hidden" }}>
-                      <div
+                      <button
+                        type="button"
+                        onClick={() => openVideoDetail(v.id)}
                         style={{
+                          background: "transparent",
+                          border: "none",
+                          padding: 0,
+                          margin: 0,
+                          color: "inherit",
+                          fontFamily: "inherit",
+                          fontSize: "inherit",
                           fontWeight: 600,
                           lineHeight: 1.4,
+                          textAlign: "left",
+                          cursor: "pointer",
                           display: "-webkit-box",
                           WebkitLineClamp: 2,
                           WebkitBoxOrient: "vertical",
                           overflow: "hidden",
                           wordBreak: "break-word",
+                          maxWidth: "100%",
                         }}
-                        title={displayTitle}
+                        title={`${displayTitle}\n（点击查看各阶段执行日志与任务详情）`}
                       >
                         {displayTitle}
-                      </div>
+                      </button>
                       {v.source_url.startsWith("http") ? (
                         <a
                           href={v.source_url}
@@ -1107,7 +1361,21 @@ export const QueuePage: React.FC<Props> = ({
                     </td>
                     <td style={{ overflow: "hidden" }}>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
-                        <VideoStatusPill status={v.status} liveStatus={v.live_status} />
+                        <div className="md-row" style={{ gap: 4, flexWrap: "wrap" }}>
+                          <VideoStatusPill status={v.status} liveStatus={v.live_status} />
+                          {(v.priority || 0) > 0 &&
+                            ["QUEUED_DOWNLOAD", "QUEUED_AI", "WAITING_COOLDOWN", "COLORING_ASS", "RENDERING"].includes(
+                              v.status
+                            ) && (
+                              <span
+                                className="md-status-pill primary"
+                                style={{ fontSize: 10.5, height: 20, padding: "0 6px" }}
+                                title="已置顶插队，将优先处理"
+                              >
+                                高优
+                              </span>
+                            )}
+                        </div>
                         {v.status === "WAITING_COOLDOWN" && v.cooldown_until && (
                           <span
                             className="md-status-pill neutral tabular-nums"
@@ -1191,6 +1459,21 @@ export const QueuePage: React.FC<Props> = ({
                     </td>
                     <td style={{ textAlign: "right" }}>
                       <div className="md-row" style={{ justifyContent: "flex-end", gap: 4, flexWrap: "wrap" }}>
+                        {["QUEUED_DOWNLOAD", "QUEUED_AI", "WAITING_COOLDOWN"].includes(v.status) && (
+                          <button
+                            type="button"
+                            className={`md-btn ${(v.priority || 0) > 0 ? "tonal" : "text"} sm`}
+                            disabled={busyVideoIds.has(v.id)}
+                            onClick={() => runRowAction(v.id, () => handleTogglePriority(v))}
+                            title={
+                              (v.priority || 0) > 0
+                                ? "取消该任务的置顶插队优先级"
+                                : "置顶插队：优先于队列中其他等待任务执行"
+                            }
+                          >
+                            {(v.priority || 0) > 0 ? "取消置顶" : "置顶"}
+                          </button>
+                        )}
                         {v.status === "PENDING_REVIEW" && v.has_video_file !== false && (
                           <button className="md-btn filled sm" onClick={() => onOpenReview(v.id)}>
                             审片
@@ -1199,6 +1482,7 @@ export const QueuePage: React.FC<Props> = ({
                         {(ACTIVE_STATUSES.has(v.status) || (v.status === "FAILED" && Boolean(v.next_retry_at))) && (
                           <button
                             className="md-btn outlined sm"
+                            disabled={busyVideoIds.has(v.id)}
                             onClick={() => handleCancel(v)}
                             title={
                               v.status === "FAILED"
@@ -1209,28 +1493,35 @@ export const QueuePage: React.FC<Props> = ({
                             {v.status === "FAILED" ? "停止重试" : "取消"}
                           </button>
                         )}
-                        {["PENDING_REVIEW", "UPLOADED"].includes(v.status) && v.work_dir && (
+                        {["PENDING_REVIEW", "UPLOADED"].includes(v.status) && v.work_dir && v.has_video_file !== false && (
                           <button
                             className="md-btn outlined sm"
+                            disabled={busyVideoIds.has(v.id)}
                             onClick={() => handleRepairAi(v)}
                             title="复用完整分片缓存，仅自动检测并补跑缺失分片后重新分色压制"
                           >
                             补跑缺段
                           </button>
                         )}
-                        {["PENDING_REVIEW", "UPLOADED", "FAILED", "SKIPPED"].includes(v.status) && v.work_dir && (
-                          <button
-                            className="md-btn tonal sm"
-                            onClick={() => handleRecolor(v)}
-                            title="读取 Nonoka 精修字幕并重新配色压制"
-                          >
-                            重配色压制
-                          </button>
-                        )}
+                        {((["PENDING_REVIEW", "UPLOADED"].includes(v.status) && v.has_video_file !== false) ||
+                          (["FAILED", "SKIPPED"].includes(v.status) &&
+                            v.has_video_file !== false &&
+                            Boolean(v.nonoka_video_id || v.nonoka_task_id))) &&
+                          v.work_dir && (
+                            <button
+                              className="md-btn tonal sm"
+                              disabled={busyVideoIds.has(v.id)}
+                              onClick={() => handleRecolor(v)}
+                              title="读取 Nonoka 精修字幕并重新配色压制"
+                            >
+                              重配色压制
+                            </button>
+                          )}
                         {(v.status === "FAILED" || v.status === "SKIPPED") && (
                           <>
                             <button
                               className="md-btn outlined sm"
+                              disabled={busyVideoIds.has(v.id)}
                               onClick={() => handleRetry(v, false)}
                               title="原地断点续跑：保留已下载原片与 Nonoka 云端转写/翻译缓存，避免重复扣费"
                             >
@@ -1239,6 +1530,7 @@ export const QueuePage: React.FC<Props> = ({
                             {v.nonoka_task_id && (
                               <button
                                 className="md-btn text sm"
+                                disabled={busyVideoIds.has(v.id)}
                                 onClick={() => handleRetry(v, true)}
                                 title="忽略上次任务缓存，新建 Nonoka 任务从头重跑"
                               >
@@ -1261,6 +1553,7 @@ export const QueuePage: React.FC<Props> = ({
                           <button
                             type="button"
                             className="md-icon-btn sm"
+                            disabled={busyVideoIds.has(v.id)}
                             onClick={() => handleDelete(v)}
                             title="删除任务记录"
                             aria-label="删除任务记录"
@@ -1278,6 +1571,262 @@ export const QueuePage: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {/* Single-Task Execution Detail & Stage Runs Side Sheet */}
+      {detailVideoId != null &&
+        createPortal(
+          <div className="md-scrim" onClick={closeVideoDetail}>
+            <div
+              className="md-side-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="任务执行详情与阶段日志"
+              style={{ width: "min(560px, 95vw)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="md-side-sheet-header">
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 18 }}>任务执行详情</h3>
+                  <div className="md-card-subtitle tabular-nums">
+                    任务 #{detailVideoId}
+                    {detailData?.video.video_id ? ` · ${detailData.video.video_id}` : ""}
+                  </div>
+                </div>
+                <div className="md-row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className="md-icon-btn sm"
+                    disabled={detailLoading}
+                    onClick={() => loadVideoDetail(detailVideoId)}
+                    title="刷新任务详情"
+                  >
+                    <Icon name="refresh" size={18} className={detailLoading ? "md-spin" : undefined} />
+                  </button>
+                  <button
+                    type="button"
+                    className="md-icon-btn sm"
+                    onClick={closeVideoDetail}
+                    title="关闭 (Esc)"
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="md-side-sheet-body">
+                {detailLoading && !detailData ? (
+                  <div className="md-card" style={{ padding: 24, textAlign: "center" }}>
+                    正在加载任务详情与阶段日志...
+                  </div>
+                ) : detailData ? (
+                  <>
+                    <div
+                      className="md-card outlined"
+                      style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 15, wordBreak: "break-word" }}>
+                        {detailData.video.title_zh || detailData.video.title_orig || detailData.video.video_id}
+                      </div>
+                      {detailData.video.title_orig &&
+                        detailData.video.title_zh &&
+                        detailData.video.title_orig !== detailData.video.title_zh && (
+                          <div className="md-card-subtitle" style={{ wordBreak: "break-word" }}>
+                            原标题：{detailData.video.title_orig}
+                          </div>
+                        )}
+                      <div className="md-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <VideoStatusPill
+                          status={detailData.video.status}
+                          liveStatus={detailData.video.live_status}
+                        />
+                        <span className="md-card-subtitle tabular-nums">
+                          时长 {formatDuration(detailData.video.duration_sec)}
+                        </span>
+                        {detailData.video.bvid && (
+                          <a
+                            href={`https://www.bilibili.com/video/${detailData.video.bvid}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="md-status-pill success tabular-nums"
+                            style={{ textDecoration: "none", height: 24, fontSize: 12 }}
+                          >
+                            {detailData.video.bvid} ↗
+                          </a>
+                        )}
+                        {(detailData.video.retry_count || 0) > 0 && (
+                          <span className="md-card-subtitle tabular-nums">
+                            已重试 {detailData.video.retry_count} 次
+                          </span>
+                        )}
+                      </div>
+                      {detailData.video.source_url.startsWith("http") && (
+                        <a
+                          href={detailData.video.source_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="md-card-subtitle"
+                          style={{ wordBreak: "break-all" }}
+                        >
+                          原链接：{detailData.video.source_url}
+                        </a>
+                      )}
+                      {detailData.video.work_dir && (
+                        <div
+                          className="md-card-subtitle"
+                          style={{ fontFamily: "var(--md-sys-font-mono)", fontSize: 11.5, wordBreak: "break-all" }}
+                        >
+                          目录：{detailData.video.work_dir}
+                        </div>
+                      )}
+                      {detailData.video.error_msg && (
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 10,
+                            background: "var(--md-sys-color-error-container)",
+                            color: "var(--md-sys-color-on-error-container)",
+                            fontSize: 12.5,
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {detailData.video.error_msg}
+                        </div>
+                      )}
+                      <div className="md-row" style={{ gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                        {detailData.video.has_local_dir && (
+                          <button
+                            type="button"
+                            className="md-btn outlined sm"
+                            onClick={() => handleOpenFolder(detailData.video)}
+                          >
+                            <Icon name="folder" size={15} />
+                            打开目录
+                          </button>
+                        )}
+                        {detailData.video.status === "PENDING_REVIEW" &&
+                          detailData.video.has_video_file !== false && (
+                            <button
+                              type="button"
+                              className="md-btn filled sm"
+                              onClick={() => {
+                                const id = detailData.video.id;
+                                setDetailVideoId(null);
+                                onOpenReview(id);
+                              }}
+                            >
+                              前往审片台
+                            </button>
+                          )}
+                        {(detailData.video.status === "FAILED" || detailData.video.status === "SKIPPED") && (
+                          <button
+                            type="button"
+                            className="md-btn tonal sm"
+                            onClick={async () => {
+                              await handleRetry(detailData.video, false);
+                              loadVideoDetail(detailData.video.id);
+                            }}
+                          >
+                            断点续跑重试
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div className="md-row-between">
+                        <strong style={{ fontSize: 14 }}>阶段运行记录 ({detailData.runs.length})</strong>
+                      </div>
+                      {detailData.runs.length === 0 ? (
+                        <div className="md-card" style={{ padding: 20, textAlign: "center" }}>
+                          <span className="md-card-subtitle">该任务尚未进入执行阶段，暂无阶段耗时记录。</span>
+                        </div>
+                      ) : (
+                        detailData.runs.map((run: TaskRunRecord) => {
+                          const meta = RUN_STATUS_META[run.status] || { label: run.status, tone: "neutral" as const };
+                          const logOpen = expandedRunLogId === run.id;
+                          return (
+                            <div
+                              key={run.id}
+                              className="md-card"
+                              style={{
+                                padding: 12,
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 6,
+                                border: "1px solid var(--md-sys-color-outline-variant)",
+                              }}
+                            >
+                              <div className="md-row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                                <div className="md-row" style={{ gap: 8 }}>
+                                  <strong style={{ fontSize: 13.5 }}>
+                                    {STAGE_LABEL_MAP[run.stage] || run.stage}
+                                  </strong>
+                                  <span
+                                    className={`md-status-pill ${meta.tone}`}
+                                    style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                                  >
+                                    {meta.label}
+                                  </span>
+                                </div>
+                                <span className="md-card-subtitle tabular-nums" style={{ fontSize: 12 }}>
+                                  耗时 {formatElapsedBetween(run.started_at, run.finished_at)} ·{" "}
+                                  {Math.round(run.progress_pct || 0)}%
+                                </span>
+                              </div>
+                              <div className="md-card-subtitle tabular-nums" style={{ fontSize: 11.5 }}>
+                                开始 {formatShortTime(run.started_at)}
+                                {run.finished_at ? ` → 结束 ${formatShortTime(run.finished_at)}` : " · 执行中"}
+                              </div>
+                              {run.error_detail && (
+                                <div
+                                  style={{
+                                    color: "var(--md-sys-color-error)",
+                                    fontSize: 12,
+                                    whiteSpace: "pre-wrap",
+                                    wordBreak: "break-word",
+                                  }}
+                                >
+                                  {run.error_detail}
+                                </div>
+                              )}
+                              {run.log_tail && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    className="md-btn text sm"
+                                    style={{ height: 26, padding: "0 6px" }}
+                                    onClick={() => setExpandedRunLogId(logOpen ? null : run.id)}
+                                  >
+                                    {logOpen ? "收起阶段日志" : "查看阶段日志"}
+                                  </button>
+                                  {logOpen && (
+                                    <pre
+                                      className="md-log-box"
+                                      style={{
+                                        margin: "6px 0 0",
+                                        maxHeight: 200,
+                                        whiteSpace: "pre-wrap",
+                                        wordBreak: "break-word",
+                                      }}
+                                    >
+                                      {run.log_tail}
+                                    </pre>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

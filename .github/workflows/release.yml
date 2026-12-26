@@ -1,0 +1,111 @@
+name: Build and Release Windows Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. V1.3)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Create Python virtual environment and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv backend\.venv
+          backend\.venv\Scripts\python.exe -m pip install --upgrade pip
+          backend\.venv\Scripts\python.exe -m pip install -e "backend[dev,desktop]"
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: npm --prefix frontend install
+
+      - name: Build frontend
+        shell: pwsh
+        run: npm --prefix frontend run build
+
+      - name: Run backend test suite
+        shell: pwsh
+        run: backend\.venv\Scripts\pytest.exe backend/tests -q
+
+      - name: Resolve version label
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.version }}"
+          if (-not $raw) {
+            $ref = "${{ github.ref_name }}"
+            if ($ref -match "^[vV]") {
+              $raw = "V" + $ref.Substring(1)
+            } else {
+              $raw = "V$ref"
+            }
+          }
+          Write-Output "version=$raw" >> $env:GITHUB_OUTPUT
+
+      - name: Package clean Windows standalone Release zip
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File desktop\build_win.ps1 -Release -Version "${{ steps.ver.outputs.version }}"
+          $zip = "release\AutoYaki-${{ steps.ver.outputs.version }}-win64.zip"
+          if (-not (Test-Path $zip)) { throw "Expected zip missing: $zip" }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          $sizeMb = "{0:N2}" -f ((Get-Item $zip).Length / 1MB)
+          "$hash  AutoYaki-${{ steps.ver.outputs.version }}-win64.zip" | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding ascii
+          Write-Output "Built $zip ($sizeMb MB) SHA-256: $hash"
+
+      - name: Prepare release body
+        id: notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $doc = "docs\RELEASE_NOTES_$ver.md"
+          if (Test-Path $doc) {
+            Write-Output "body_path=$doc" >> $env:GITHUB_OUTPUT
+          } else {
+            $sha = (Get-Content "release\SHA256SUMS.txt" -Raw).Trim()
+            $bodyLines = @(
+              "# Auto-Yaki $ver",
+              "",
+              "Windows 10 / 11 64-bit portable build (`AutoYaki-$ver-win64.zip`).",
+              "",
+              "## Checksum",
+              '```text',
+              $sha,
+              '```'
+            )
+            ($bodyLines -join "`n") | Out-File -FilePath "release\RELEASE_BODY.md" -Encoding utf8
+            Write-Output "body_path=release\RELEASE_BODY.md" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Auto-Yaki ${{ steps.ver.outputs.version }}"
+          body_path: ${{ steps.notes.outputs.body_path }}
+          files: |
+            release/AutoYaki-${{ steps.ver.outputs.version }}-win64.zip
+            release/SHA256SUMS.txt

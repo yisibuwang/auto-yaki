@@ -7,12 +7,14 @@ to use their independently installed FineSub environment without bundling any Fi
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,7 @@ from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from .base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
 
 _SRT_TIME_RE = re.compile(
-    r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
+    r"(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})"
 )
 
 
@@ -32,7 +34,8 @@ def _srt_ts_to_sec(h: str, m: str, s: str, ms: str) -> float:
 
 def parse_srt_to_edit_document(srt_text: str, *, video_id: str, title: str = "") -> dict[str, Any]:
     """Convert a standard bilingual or monolingual SRT file into our unified EditDocument shape."""
-    blocks = re.split(r"\r?\n\r?\n+", srt_text.strip())
+    cleaned = (srt_text or "").lstrip("\ufeff").strip()
+    blocks = re.split(r"\r?\n[ \t]*\r?\n+", cleaned) if cleaned else []
     subtitles: list[dict[str, Any]] = []
     for block in blocks:
         lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -84,22 +87,26 @@ class FinesubDetector:
         self.cli_override = str(cli_override).strip() if cli_override else ""
         self.work_dir_override = Path(work_dir_override).expanduser() if work_dir_override else None
 
+    @staticmethod
+    def _cmd_for_bin(bin_path: str) -> list[str]:
+        if Path(bin_path).name.lower().startswith("python"):
+            return [bin_path, "-m", "finesub"]
+        return [bin_path]
+
     def _resolve_command(self) -> list[str]:
         if self.cli_override:
             p = Path(self.cli_override).expanduser()
             if p.is_file():
-                if p.name.lower().startswith("python"):
-                    return [str(p), "-m", "finesub"]
-                return [str(p)]
+                return self._cmd_for_bin(str(p))
             found = shutil.which(self.cli_override)
             if found:
-                return [found]
+                return self._cmd_for_bin(found)
 
         env_bin = os.environ.get("FINESUB_CLI", "").strip()
         if env_bin:
             found = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else "")
             if found:
-                return [found]
+                return self._cmd_for_bin(found)
 
         if self.work_dir_override and self.work_dir_override.is_dir():
             for rel in (
@@ -107,6 +114,12 @@ class FinesubDetector:
                 ".venv/Scripts/python.exe",
                 "venv/Scripts/finesub.exe",
                 "venv/Scripts/python.exe",
+                ".venv/bin/finesub",
+                ".venv/bin/python3",
+                ".venv/bin/python",
+                "venv/bin/finesub",
+                "venv/bin/python3",
+                "venv/bin/python",
             ):
                 cand = self.work_dir_override / rel
                 if cand.is_file():
@@ -140,9 +153,18 @@ class FinesubDetector:
 class FinesubExternalAdapter(SubtitleEngineAdapter):
     """Runs caca2331/finesub CLI asynchronously and exposes the same SubtitleEngineAdapter interface."""
 
-    def __init__(self, detector: FinesubDetector, *, extra_args: str = "") -> None:
+    def __init__(
+        self,
+        detector: FinesubDetector,
+        *,
+        extra_args: str = "",
+        timeout_sec: int = 21600,
+        stall_timeout_sec: int = 1800,
+    ) -> None:
         self._detector = detector
         self._extra_args = extra_args.strip()
+        self._timeout_sec = max(0, int(timeout_sec))
+        self._stall_timeout_sec = max(0, int(stall_timeout_sec))
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._documents: dict[str, dict[str, Any]] = {}
@@ -157,7 +179,16 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
         return {"engine_kind": "finesub", "ready": True}
 
     def stop_session(self) -> None:
-        return None
+        procs_to_stop: list[subprocess.Popen[str]] = []
+        with self._lock:
+            for st in self._tasks.values():
+                if st.get("state") == "running":
+                    st["cancelled"] = True
+                    proc = st.get("proc")
+                    if proc is not None and proc.poll() is None:
+                        procs_to_stop.append(proc)
+        for proc in procs_to_stop:
+            terminate_process_tree(proc, timeout_sec=3.0)
 
     def build_command(self, base_cmd: list[str], req: SubtitleTaskRequest, out_dir: Path) -> list[str]:
         """Build CLI invocation matching `caca2331/finesub` argument names."""
@@ -240,16 +271,33 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
         }
         with self._lock:
             self._tasks[task_id] = state
+            # Bound in-memory completed task history to avoid unbounded growth in long-running daemons
+            if len(self._tasks) > 32:
+                removable = [
+                    tid
+                    for tid, st in self._tasks.items()
+                    if tid != task_id and st.get("state") in {"completed", "failed", "cancelled"}
+                ]
+                for old_tid in removable[: max(0, len(self._tasks) - 32)]:
+                    self._tasks.pop(old_tid, None)
 
         def _runner() -> None:
+            proc: subprocess.Popen[str] | None = None
+            stop_watch = threading.Event()
+            watcher: threading.Thread | None = None
             try:
+                child_env = dict(os.environ)
+                child_env["PYTHONIOENCODING"] = "utf-8"
+                child_env["PYTHONUTF8"] = "1"
                 proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=child_env,
                     cwd=det.data_dir if (det.data_dir and Path(det.data_dir).is_dir()) else str(req.media_path.parent),
                     **hidden_subprocess_kwargs(),
                 )
@@ -258,10 +306,40 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     was_cancelled = bool(state.get("cancelled"))
                 if was_cancelled:
                     terminate_process_tree(proc)
+
+                started_mono = time.monotonic()
+                watch_lock = threading.Lock()
+                watch_state: dict[str, Any] = {"last_activity": started_mono, "timeout_reason": ""}
+                deadline = (started_mono + max(60, self._timeout_sec)) if self._timeout_sec > 0 else None
+                stall_sec = self._stall_timeout_sec
+
+                def _watch() -> None:
+                    while proc is not None and proc.poll() is None and not stop_watch.is_set():
+                        now_m = time.monotonic()
+                        with watch_lock:
+                            idle = now_m - float(watch_state["last_activity"])
+                        if stall_sec > 0 and idle > stall_sec:
+                            with watch_lock:
+                                watch_state["timeout_reason"] = "stall"
+                            terminate_process_tree(proc)
+                            return
+                        if deadline is not None and now_m > deadline:
+                            with watch_lock:
+                                watch_state["timeout_reason"] = "total"
+                            terminate_process_tree(proc)
+                            return
+                        stop_watch.wait(0.5)
+
+                if deadline is not None or stall_sec > 0:
+                    watcher = threading.Thread(target=_watch, name=f"finesub-watch-{task_id[:8]}", daemon=True)
+                    watcher.start()
+
                 assert proc.stdout is not None
                 cursor = 0
                 tail: list[str] = []
                 for raw in proc.stdout:
+                    with watch_lock:
+                        watch_state["last_activity"] = time.monotonic()
                     line = raw.strip()
                     if not line:
                         continue
@@ -270,20 +348,37 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                     if len(tail) > 30:
                         tail = tail[-30:]
                     with self._lock:
-                        state["events"].append({"cursor": cursor, "type": "log", "payload": {"message": line}})
+                        evs = state["events"]
+                        evs.append({"cursor": cursor, "type": "log", "payload": {"message": line}})
+                        if len(evs) > 2000:
+                            del evs[: len(evs) - 2000]
                 rc = proc.wait()
+                with watch_lock:
+                    timeout_reason = str(watch_state["timeout_reason"])
                 with self._lock:
                     if state.get("cancelled"):
                         state["state"] = "cancelled"
                         state["error"] = {"message": "Cancelled by user"}
                         return
+                if timeout_reason == "stall" and rc != 0:
+                    raise TimeoutError(f"FineSub 连续 {max(1, stall_sec // 60)} 分钟无输出，已判定卡死超时")
+                if timeout_reason == "total" and rc != 0:
+                    raise TimeoutError(f"FineSub 执行总耗时超过上限（{max(1, self._timeout_sec // 60)} 分钟）")
                 if rc != 0:
                     raise RuntimeError(f"FineSub exited with code {rc}: " + " | ".join(tail[-5:]))
 
                 # Locate resulting correction.json or .srt
-                doc = self._load_output_document(out_dir, video_id=req.video_id, title=req.media_path.stem)
+                doc = self._load_output_document(
+                    out_dir,
+                    video_id=req.video_id,
+                    title=(req.title or req.media_path.stem),
+                )
                 with self._lock:
                     self._documents[req.video_id] = doc
+                    if len(self._documents) > 16:
+                        oldest_key = next(iter(self._documents))
+                        if oldest_key != req.video_id:
+                            self._documents.pop(oldest_key, None)
                     state["state"] = "completed"
                     state["progress"] = 1.0
             except Exception as exc:  # noqa: BLE001
@@ -295,6 +390,14 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                         state["state"] = "failed"
                         state["error"] = {"message": str(exc)}
             finally:
+                stop_watch.set()
+                if proc is not None and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if watcher is not None:
+                    watcher.join(timeout=2.0)
                 with self._lock:
                     state["proc"] = None
 
@@ -319,14 +422,48 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
             try:
                 raw = json.loads(corr.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and isinstance(raw.get("lines"), list):
-                    subs = [
-                        {
-                            "t0": float(ln.get("start", 0.0)),
-                            "t1": float(ln.get("end", 0.0)),
+                    raw_lines = raw["lines"]
+                    # Group by speaker if FineSub diarization annotated speaker/track labels
+                    speaker_counts: dict[str, int] = {}
+                    for ln in raw_lines:
+                        spk = str(ln.get("speaker") or ln.get("speaker_id") or "").strip()
+                        if spk:
+                            speaker_counts[spk] = speaker_counts.get(spk, 0) + 1
+                    primary_spk = max(speaker_counts, key=lambda k: speaker_counts[k]) if len(speaker_counts) >= 2 else ""
+
+                    subs: list[dict[str, Any]] = []
+                    guest_tracks: dict[str, list[dict[str, Any]]] = {}
+                    for ln in raw_lines:
+                        if not isinstance(ln, dict):
+                            continue
+                        try:
+                            t0 = float(ln.get("start", 0.0))
+                            t1 = float(ln.get("end", 0.0))
+                        except (TypeError, ValueError):
+                            continue
+                        if not (math.isfinite(t0) and math.isfinite(t1)):
+                            continue
+                        seg = {
+                            "t0": t0,
+                            "t1": t1,
                             "ja": str(ln.get("source") or ""),
                             "zh": str(ln.get("translation") or ""),
                         }
-                        for ln in raw["lines"]
+                        spk = str(ln.get("speaker") or ln.get("speaker_id") or "").strip()
+                        if primary_spk and spk and spk != primary_spk:
+                            guest_tracks.setdefault(spk, []).append(seg)
+                        else:
+                            subs.append(seg)
+
+                    tracks = [
+                        {
+                            "id": f"spk_{idx + 1}",
+                            "name": spk_name,
+                            "ja": {"hidden": False, "style": "Guest_JP"},
+                            "zh": {"hidden": False, "style": "Guest_CN"},
+                            "segs": segs,
+                        }
+                        for idx, (spk_name, segs) in enumerate(guest_tracks.items())
                     ]
                     return {
                         "schema": 1,
@@ -335,21 +472,22 @@ class FinesubExternalAdapter(SubtitleEngineAdapter):
                         "title": title,
                         "subtitles": subs,
                         "track_meta": {
-                            "name": "主说话人",
+                            "name": primary_spk or "主说话人",
                             "ja": {"hidden": False, "style": "origin"},
                             "zh": {"hidden": False, "style": "cn"},
                         },
-                        "tracks": [],
+                        "tracks": tracks,
                         "effects": [],
                         "styles": "",
                     }
             except Exception:  # noqa: BLE001
                 continue
 
-        srts = sorted(out_dir.rglob("*.srt"), key=lambda p: (0 if "final" in p.name.lower() else 1, -p.stat().st_size))
+        non_empty_srts = [p for p in out_dir.rglob("*.srt") if p.is_file() and p.stat().st_size > 0]
+        srts = sorted(non_empty_srts, key=lambda p: (0 if "final" in p.name.lower() else 1, -p.stat().st_size))
         if srts:
             return parse_srt_to_edit_document(
-                srts[0].read_text(encoding="utf-8", errors="replace"),
+                srts[0].read_text(encoding="utf-8-sig", errors="replace"),
                 video_id=video_id,
                 title=title,
             )

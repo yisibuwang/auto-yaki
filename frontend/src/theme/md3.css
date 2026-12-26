@@ -989,7 +989,7 @@ body,
   gap: 8px;
   height: 40px;
   padding: 0 24px;
-  border-radius: var(--md-sys-shape-full);
+  border-radius: 20px;
   border: none;
   font-family: inherit;
   font-size: var(--md-sys-typescale-label-large-size);
@@ -1039,6 +1039,7 @@ body,
   padding: 0 14px;
   gap: 6px;
   font-size: 13px;
+  border-radius: 16px;
 }
 
 .md-btn.sm:not(:disabled):active {
@@ -1123,7 +1124,7 @@ body,
   overflow: hidden;
   width: 40px;
   height: 40px;
-  border-radius: var(--md-sys-shape-full);
+  border-radius: 20px;
   border: none;
   background: transparent;
   color: var(--md-sys-color-on-surface-variant);
@@ -1171,6 +1172,7 @@ body,
 .md-icon-btn.sm {
   width: 30px;
   height: 30px;
+  border-radius: 15px;
 }
 
 /* =========================================================================
@@ -1178,20 +1180,28 @@ body,
    (Officially replaces deprecated Segmented Buttons in M3 Expressive)
    ========================================================================= */
 .md-btn-group {
+  --md-btn-group-outer-radius: 20px;
+  --md-btn-group-inner-radius: var(--md-sys-shape-sm);
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
 }
 
+.md-btn-group.sm {
+  --md-btn-group-outer-radius: 16px;
+  --md-btn-group-inner-radius: 6px;
+}
+
 .md-btn-group-item {
   position: relative;
   overflow: hidden;
   flex-shrink: 0;
+  min-width: 40px;
   height: 40px;
   padding: 0 16px;
   border: none;
-  border-radius: var(--md-sys-shape-sm);
+  border-radius: var(--md-btn-group-inner-radius);
   background: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface-variant);
   font-family: inherit;
@@ -1210,19 +1220,21 @@ body,
 }
 
 .md-btn-group.sm .md-btn-group-item {
+  min-width: 32px;
   height: 32px;
   padding: 0 12px;
   font-size: 12px;
 }
 
+/* Use exact half-height outer radius (not 9999px) so CSS corner-overlap clamping never collapses inner corners to 0px */
 .md-btn-group-item:first-child {
-  border-top-left-radius: var(--md-sys-shape-full);
-  border-bottom-left-radius: var(--md-sys-shape-full);
+  border-top-left-radius: var(--md-btn-group-outer-radius);
+  border-bottom-left-radius: var(--md-btn-group-outer-radius);
 }
 
 .md-btn-group-item:last-child {
-  border-top-right-radius: var(--md-sys-shape-full);
-  border-bottom-right-radius: var(--md-sys-shape-full);
+  border-top-right-radius: var(--md-btn-group-outer-radius);
+  border-bottom-right-radius: var(--md-btn-group-outer-radius);
 }
 
 .md-btn-group-item::before {
@@ -1256,7 +1268,7 @@ body,
 .md-btn-group-item.active {
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
-  border-radius: var(--md-sys-shape-full);
+  border-radius: var(--md-btn-group-outer-radius);
   font-weight: 600;
 }
 
@@ -1331,7 +1343,7 @@ body,
   gap: 6px;
   height: 28px;
   padding: 0 12px;
-  border-radius: var(--md-sys-shape-full);
+  border-radius: 14px;
   font-size: var(--md-sys-typescale-label-medium-size);
   line-height: var(--md-sys-typescale-label-medium-line);
   font-weight: 600;

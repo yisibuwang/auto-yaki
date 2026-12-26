@@ -15,8 +15,6 @@ from urllib.parse import urlparse
 
 from ..config import AppConfig
 from ..db.repository import Repository
-from ..pipeline.cleaner import DiskCleaner
-from ..pipeline.upload_orchestrator import resolve_retry_config, resolve_timeout_config
 from .updater import APP_VERSION
 
 _SENSITIVE_KEY_PARTS = (
@@ -40,6 +38,10 @@ _WEBHOOK_TAIL_RE = re.compile(
     r"(https?://[^/\s]+/(?:api/webhooks/|open-apis/bot/v2/hook/|robot/send\?access_token=|cgi-bin/webhook/send\?key=))([^\s\"'&]+)",
     re.IGNORECASE,
 )
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:access_token|sign|secret|key|token)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
 
 MAX_LOG_TAIL_BYTES = 512 * 1024
 
@@ -54,6 +56,7 @@ def redact_text(text: str) -> str:
     out = _SK_KEY_RE.sub("***REDACTED_KEY***", out)
     out = _TELEGRAM_BOT_URL_RE.sub(r"\1***REDACTED***", out)
     out = _WEBHOOK_TAIL_RE.sub(r"\1***REDACTED***", out)
+    out = _QUERY_SECRET_RE.sub(r"\1***REDACTED***", out)
     return out
 
 
@@ -63,8 +66,12 @@ def redact_webhook_url(url: str) -> str:
         return ""
     try:
         parsed = urlparse(raw)
-        if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}/***REDACTED***"
+        host = parsed.hostname or ""
+        if parsed.scheme and host:
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port_part = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{host}{port_part}/***REDACTED***"
     except ValueError:
         pass
     return "***REDACTED***"
@@ -112,6 +119,9 @@ def build_diagnostics_zip(
     recent_events: list[dict[str, Any]],
 ) -> tuple[bytes, str]:
     """Build a sanitized ZIP archive containing system snapshot, recent jobs/events, and desktop log."""
+    from ..pipeline.cleaner import DiskCleaner
+    from ..pipeline.upload_orchestrator import resolve_retry_config, resolve_timeout_config
+
     now = datetime.now(timezone.utc)
     filename = f"auto-yaki-diagnostics-{now.strftime('%Y%m%d-%H%M%S')}.zip"
 

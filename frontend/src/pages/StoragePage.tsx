@@ -34,7 +34,10 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
   const [busy, setBusy] = useState(false);
 
   const BUSY_STATUSES = new Set([
+    "WAITING_COOLDOWN",
+    "QUEUED_DOWNLOAD",
     "DOWNLOADING",
+    "QUEUED_AI",
     "PROCESSING_AI",
     "COLORING_ASS",
     "RENDERING",
@@ -99,9 +102,12 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
     (item) => item.reclaimable_bytes > 0 || item.archive_bytes > 0
   );
   const selectableIds = visibleItems
-    .filter((item) => !BUSY_STATUSES.has(item.status))
+    .filter((item) => !BUSY_STATUSES.has(item.status) && !item.keep_forever && !item.vtuber_keep_forever)
     .map((item) => item.video_row_id);
   const selectedItems = visibleItems.filter((item) => selectedIds.includes(item.video_row_id));
+  const selectedPinnedCount = selectedItems.filter(
+    (item) => item.keep_forever || item.vtuber_keep_forever
+  ).length;
   const selectedMediaIds = selectedItems
     .filter((item) => item.reclaimable_bytes > 0)
     .map((item) => item.video_row_id);
@@ -114,14 +120,21 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
 
   const cleanSelected = async () => {
     if (cleanTargetIds.length === 0) return;
+    const pinnedWarn =
+      selectedPinnedCount > 0
+        ? [`注意：所选项中包含 ${selectedPinnedCount} 条已锁定永久保留的视频，本次手动清理将强制覆盖锁定并释放空间`]
+        : [];
     const ok = await dialog.confirm({
       title: deleteArchivesWithClean ? "彻底清理选中视频与字幕" : "清理选中视频缓存",
       message: deleteArchivesWithClean
         ? `确认清理选中的 ${cleanTargetIds.length} 条视频的大体积缓存与归档字幕/元数据吗？`
         : `确认清理选中的 ${cleanTargetIds.length} 条视频大体积缓存吗？`,
-      details: deleteArchivesWithClean
-        ? ["原片、压制成品以及 ASS/SRT 字幕、封面与元数据都将一并删除（不可撤销）"]
-        : ["原片与压制成品会被清理以释放空间，字幕与元数据将保留"],
+      details: [
+        ...(deleteArchivesWithClean
+          ? ["原片、压制成品以及 ASS/SRT 字幕、封面与元数据都将一并删除（不可撤销）"]
+          : ["原片与压制成品会被清理以释放空间，字幕与元数据将保留"]),
+        ...pinnedWarn,
+      ],
       confirmLabel: deleteArchivesWithClean ? "彻底清理" : "确认清理",
       tone: "danger",
       icon: "delete",
@@ -146,12 +159,17 @@ export const StoragePage: React.FC<Props> = ({ onRefreshGlobal, onToast }) => {
 
   const cleanSelectedSubtitles = async () => {
     if (selectedArchiveIds.length === 0) return;
+    const pinnedWarn =
+      selectedPinnedCount > 0
+        ? [`注意：所选项中包含 ${selectedPinnedCount} 条已锁定永久保留的视频，本次手动删除将覆盖锁定`]
+        : [];
     const ok = await dialog.confirm({
       title: "删除选中视频的字幕与归档",
       message: `确认删除选中的 ${selectedArchiveIds.length} 条视频的归档字幕与元数据文件吗？`,
       details: [
         "将清理 ASS/SRT 字幕、封面与元数据文件（此操作不可撤销）",
         "如该视频仍保留原片或成品 MP4，不会删除视频文件",
+        ...pinnedWarn,
       ],
       confirmLabel: "删除字幕",
       tone: "danger",

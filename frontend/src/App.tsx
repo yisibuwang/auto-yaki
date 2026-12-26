@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, startTransition, useCallback, useEffect, useRef, useState } from "react";
 import { api, connectEventStream } from "./api/client";
 import type {
   AppUpdateState,
@@ -12,16 +12,62 @@ import { Icon, type IconName } from "./components/Icon";
 import { MdLinearProgress } from "./components/MdLinearProgress";
 import { OnboardingDepsDialog, buildDependencyChecks } from "./components/OnboardingDepsDialog";
 import { NonokaStatusPill } from "./components/StatusPill";
-import { AboutPage } from "./pages/AboutPage";
-import { BilibiliPage } from "./pages/BilibiliPage";
 import { DashboardPage } from "./pages/DashboardPage";
-import { EnvironmentPage } from "./pages/EnvironmentPage";
-import { QueuePage } from "./pages/QueuePage";
-import { ReviewPage } from "./pages/ReviewPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { StoragePage } from "./pages/StoragePage";
-import { SubtitleRenderPage } from "./pages/SubtitleRenderPage";
-import { VtubersPage } from "./pages/VtubersPage";
+
+function createPreloadablePage<P extends object>(loader: () => Promise<React.ComponentType<P>>) {
+  let Resolved: React.ComponentType<P> | null = null;
+  let pending: Promise<{ default: React.ComponentType<P> }> | null = null;
+
+  const preload = () => {
+    if (!pending) {
+      pending = loader()
+        .then((Comp) => {
+          Resolved = Comp;
+          return { default: Comp };
+        })
+        .catch((err) => {
+          pending = null;
+          throw err;
+        });
+    }
+    return pending;
+  };
+
+  const LazyComp = lazy(preload);
+
+  const Component: React.FC<P> = (props) => {
+    if (Resolved) {
+      return <Resolved {...props} />;
+    }
+    return <LazyComp {...props} />;
+  };
+
+  return { Component, preload };
+}
+
+const aboutPageEntry = createPreloadablePage(() => import("./pages/AboutPage").then((m) => m.AboutPage));
+const bilibiliPageEntry = createPreloadablePage(() => import("./pages/BilibiliPage").then((m) => m.BilibiliPage));
+const environmentPageEntry = createPreloadablePage(() =>
+  import("./pages/EnvironmentPage").then((m) => m.EnvironmentPage)
+);
+const queuePageEntry = createPreloadablePage(() => import("./pages/QueuePage").then((m) => m.QueuePage));
+const reviewPageEntry = createPreloadablePage(() => import("./pages/ReviewPage").then((m) => m.ReviewPage));
+const settingsPageEntry = createPreloadablePage(() => import("./pages/SettingsPage").then((m) => m.SettingsPage));
+const storagePageEntry = createPreloadablePage(() => import("./pages/StoragePage").then((m) => m.StoragePage));
+const subtitleRenderPageEntry = createPreloadablePage(() =>
+  import("./pages/SubtitleRenderPage").then((m) => m.SubtitleRenderPage)
+);
+const vtubersPageEntry = createPreloadablePage(() => import("./pages/VtubersPage").then((m) => m.VtubersPage));
+
+const AboutPage = aboutPageEntry.Component;
+const BilibiliPage = bilibiliPageEntry.Component;
+const EnvironmentPage = environmentPageEntry.Component;
+const QueuePage = queuePageEntry.Component;
+const ReviewPage = reviewPageEntry.Component;
+const SettingsPage = settingsPageEntry.Component;
+const StoragePage = storagePageEntry.Component;
+const SubtitleRenderPage = subtitleRenderPageEntry.Component;
+const VtubersPage = vtubersPageEntry.Component;
 
 type TabId =
   | "dashboard"
@@ -34,6 +80,24 @@ type TabId =
   | "environment"
   | "settings"
   | "about";
+
+const TAB_PRELOADERS: Partial<Record<TabId, () => Promise<unknown>>> = {
+  vtubers: vtubersPageEntry.preload,
+  queue: queuePageEntry.preload,
+  review: reviewPageEntry.preload,
+  subtitle: subtitleRenderPageEntry.preload,
+  bilibili: bilibiliPageEntry.preload,
+  storage: storagePageEntry.preload,
+  environment: environmentPageEntry.preload,
+  settings: settingsPageEntry.preload,
+  about: aboutPageEntry.preload,
+};
+
+function preloadTab(tabId: TabId): void {
+  const loader = TAB_PRELOADERS[tabId];
+  if (!loader) return;
+  loader().catch(() => {});
+}
 
 const NAV_SECTIONS: Array<{
   title: string;
@@ -87,12 +151,33 @@ export const App: React.FC = () => {
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
-  const [toast, setToast] = useState<string>("");
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [polling, setPolling] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [topBarScrolled, setTopBarScrolled] = useState(false);
   const pageScrollRef = useRef<HTMLElement | null>(null);
   const onboardingCheckedRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const toastSeqRef = useRef(0);
+  const unsavedGuardRef = useRef<(() => Promise<boolean>) | null>(null);
+
+  const registerUnsavedGuard = useCallback((guard: (() => Promise<boolean>) | null) => {
+    unsavedGuardRef.current = guard;
+  }, []);
+
+  const navigateToTab = useCallback(
+    async (nextTab: TabId) => {
+      if (nextTab === tab) return;
+      if (unsavedGuardRef.current) {
+        const ok = await unsavedGuardRef.current();
+        if (!ok) return;
+      }
+      startTransition(() => {
+        setTab(nextTab);
+      });
+    },
+    [tab]
+  );
 
   useEffect(() => {
     if (pageScrollRef.current) {
@@ -102,7 +187,8 @@ export const App: React.FC = () => {
   }, [tab]);
 
   const showToast = useCallback((msg: string) => {
-    setToast(msg);
+    toastSeqRef.current += 1;
+    setToast({ id: toastSeqRef.current, text: msg });
   }, []);
 
   const handleCheckUpdate = useCallback(
@@ -178,24 +264,62 @@ export const App: React.FC = () => {
     handleCheckUpdate(true);
   }, [handleCheckUpdate]);
 
+  // Keep route-level code splitting for fast initial paint, then quietly preload other tab chunks when idle
+  useEffect(() => {
+    const tabIds = Object.keys(TAB_PRELOADERS) as TabId[];
+    const preloadAll = () => {
+      for (const id of tabIds) {
+        preloadTab(id);
+      }
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const handle = win.requestIdleCallback(preloadAll, { timeout: 1200 });
+      return () => {
+        if (typeof win.cancelIdleCallback === "function") {
+          win.cancelIdleCallback(handle);
+        }
+      };
+    }
+    const timer = window.setTimeout(preloadAll, 300);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(""), 3600);
+    const t = window.setTimeout(() => setToast(null), 3600);
     return () => window.clearTimeout(t);
   }, [toast]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     window.localStorage.setItem("ay_theme", theme);
+    const syncNativeTitlebar = () => {
+      try {
+        const pyApi = (window as unknown as { pywebview?: { api?: { set_theme?: (dark: boolean) => void } } })
+          .pywebview?.api;
+        pyApi?.set_theme?.(theme === "dark");
+      } catch {
+        // ignore outside desktop WebView2 host
+      }
+    };
+    syncNativeTitlebar();
+    window.addEventListener("pywebviewready", syncNativeTitlebar);
+    return () => window.removeEventListener("pywebviewready", syncNativeTitlebar);
   }, [theme]);
 
   const refreshAll = useCallback(async () => {
+    const reqSeq = ++refreshSeqRef.current;
     try {
       const [st, vtbs, vids] = await Promise.all([
         api.getSystemStatus(),
         api.listVtubers(),
         api.listVideos(),
       ]);
+      if (reqSeq !== refreshSeqRef.current) return;
       setSystem(st);
       if (st.update_state) {
         setUpdateState(st.update_state);
@@ -215,13 +339,25 @@ export const App: React.FC = () => {
       setVtubers(vtbs);
       setVideos(vids);
     } catch (err) {
+      if (reqSeq !== refreshSeqRef.current) return;
       showToast(`无法连接后台服务：${err instanceof Error ? err.message : String(err)}`);
     }
   }, [showToast]);
 
   useEffect(() => {
     refreshAll();
-    const timer = window.setInterval(refreshAll, 8000);
+    // On-demand fallback polling: pause while minimized/hidden in system tray and refresh immediately on restore
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        refreshAll();
+      }
+    }, 8000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        refreshAll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     let connectedAtMs = Date.now();
     const seenEventKeys = new Set<string>();
     let refreshDebounce: number | undefined;
@@ -321,6 +457,9 @@ export const App: React.FC = () => {
             "monitor.polled",
             "storage.cleaned",
             "vtuber.avatar_updated",
+            "video.metadata_updated",
+            "tools.installed",
+            "tools.install_failed",
           ].includes(ev.type)
         ) {
           scheduleRefresh();
@@ -335,6 +474,7 @@ export const App: React.FC = () => {
     );
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (refreshDebounce !== undefined) window.clearTimeout(refreshDebounce);
       disconnect();
     };
@@ -420,7 +560,9 @@ export const App: React.FC = () => {
                     type="button"
                     aria-current={active ? "page" : undefined}
                     className={`md-nav-item ${active ? "active" : ""}`}
-                    onClick={() => setTab(item.id)}
+                    onMouseEnter={() => preloadTab(item.id)}
+                    onFocus={() => preloadTab(item.id)}
+                    onClick={() => navigateToTab(item.id)}
                   >
                     <span className="md-nav-pill">
                       <Icon name={item.icon} size={22} filled={active} />
@@ -467,7 +609,7 @@ export const App: React.FC = () => {
               <NonokaStatusPill
                 status={system.nonoka.status}
                 backend={system.engine_backend || "nonoka"}
-                onClick={() => setTab("environment")}
+                onClick={() => navigateToTab("environment")}
               />
             )}
             <button type="button" className="md-btn tonal sm" disabled={polling} onClick={handlePollNow}>
@@ -540,7 +682,7 @@ export const App: React.FC = () => {
                         </strong>
                         <span style={{ marginLeft: 8, fontSize: 13, opacity: 0.92 }}>
                           {updateState?.message ||
-                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.2"}）${
+                            `（当前 ${updateInfo?.current_version || system?.app_version || "V1.3"}）${
                               updateInfo?.release_name ? `· ${updateInfo.release_name}` : ""
                             }`}
                         </span>
@@ -630,7 +772,7 @@ export const App: React.FC = () => {
                     <div style={{ fontSize: 13, opacity: 0.92 }}>{system.nonoka.message}</div>
                   </div>
                 </div>
-                <button className="md-btn filled sm" onClick={() => setTab("environment")}>
+                <button className="md-btn filled sm" onClick={() => navigateToTab("environment")}>
                   前往环境配置 / 下载引导
                 </button>
               </div>
@@ -638,21 +780,32 @@ export const App: React.FC = () => {
           )}
 
           <div key={tab} className="md-page-stage">
+            <Suspense
+              fallback={
+                <div
+                  className="md-page-inner"
+                  style={{ alignItems: "center", justifyContent: "center", padding: "64px 0" }}
+                >
+                  <span className="md-loading-indicator" aria-label="页面加载中" />
+                </div>
+              }
+            >
             {tab === "dashboard" && (
               <DashboardPage
                 system={system}
                 videos={videos}
                 vtubers={vtubers}
                 events={events}
+                onClearEvents={() => setEvents([])}
                 onTogglePause={handleTogglePause}
-                onNavigate={(next) => setTab(next)}
+                onNavigate={(next) => navigateToTab(next)}
                 onAddVideoUrl={() => {
                   setOpenQueueUrlForm(true);
-                  setTab("queue");
+                  navigateToTab("queue");
                 }}
                 onOpenReview={(id) => {
                   setReviewVideoId(id);
-                  setTab("review");
+                  navigateToTab("review");
                 }}
               />
             )}
@@ -672,7 +825,7 @@ export const App: React.FC = () => {
                 onToast={showToast}
                 onOpenReview={(id) => {
                   setReviewVideoId(id);
-                  setTab("review");
+                  navigateToTab("review");
                 }}
               />
             )}
@@ -684,9 +837,10 @@ export const App: React.FC = () => {
                 system={system}
                 selectedVideoId={reviewVideoId}
                 onSelectVideo={setReviewVideoId}
-                onGoBilibili={() => setTab("bilibili")}
+                onGoBilibili={() => navigateToTab("bilibili")}
                 onRefresh={refreshAll}
                 onToast={showToast}
+                onRegisterUnsavedGuard={registerUnsavedGuard}
               />
             )}
 
@@ -701,9 +855,9 @@ export const App: React.FC = () => {
                 onRefreshSystem={refreshAll}
                 onOpenReview={(id) => {
                   setReviewVideoId(id);
-                  setTab("review");
+                  navigateToTab("review");
                 }}
-                onGoEnvironment={() => setTab("environment")}
+                onGoEnvironment={() => navigateToTab("environment")}
                 onToast={showToast}
               />
             )}
@@ -720,8 +874,8 @@ export const App: React.FC = () => {
               <SettingsPage
                 system={system}
                 onRefreshSystem={refreshAll}
-                onGoEnvironment={() => setTab("environment")}
-                onGoSubtitle={() => setTab("subtitle")}
+                onGoEnvironment={() => navigateToTab("environment")}
+                onGoSubtitle={() => navigateToTab("subtitle")}
                 onToast={showToast}
               />
             )}
@@ -738,10 +892,11 @@ export const App: React.FC = () => {
                 onApplyUpdate={handleApplyUpdate}
                 onCancelUpdate={handleCancelUpdate}
                 onRefreshSystem={refreshAll}
-                onGoQueue={() => setTab("queue")}
+                onGoQueue={() => navigateToTab("queue")}
                 onToast={showToast}
               />
             )}
+            </Suspense>
           </div>
         </main>
       </div>
@@ -763,12 +918,12 @@ export const App: React.FC = () => {
 
       {toast && (
         <div className="md-snackbar" role="status" aria-live="polite">
-          <span>{toast}</span>
+          <span>{toast.text}</span>
           <button
             type="button"
             className="md-snackbar-close"
             aria-label="关闭通知"
-            onClick={() => setToast("")}
+            onClick={() => setToast(null)}
           >
             <Icon name="close" size={16} />
           </button>

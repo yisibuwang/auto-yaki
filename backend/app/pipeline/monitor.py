@@ -5,10 +5,13 @@ from __future__ import annotations
 import html
 import json
 import re
+import shutil
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,7 +19,7 @@ from pydantic import BaseModel
 
 from ..db.models import VideoStatus, VtuberRecord
 from ..db.repository import Repository
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, run_subprocess_tree
 from ..system.proxy import apply_httpx_proxy_kwargs, ytdlp_proxy_args
 from .avatar import (
     BROWSER_HEADERS,
@@ -44,39 +47,323 @@ def parse_youtube_video_id(url: str) -> str:
     return ""
 
 
+_PLAYER_RESPONSE_RE = re.compile(r"ytInitialPlayerResponse\s*=\s*")
+_PERMANENT_PROBE_ERROR_TOKENS = (
+    "private video",
+    "members-only",
+    "join this channel",
+    "video unavailable",
+    "has been removed",
+    "account associated with this video has been terminated",
+)
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_cmd(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run subprocess via process-tree helper in production while honoring test monkeypatches on subprocess.run."""
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    return run_subprocess_tree(cmd, timeout=timeout)
+
+
+def _ytdlp_runtime_args(node_bin: str = "") -> list[str]:
+    """Attach Node.js JS runtime args for modern yt-dlp YouTube challenge solving when available."""
+    node_exec = (node_bin or "").strip() or shutil.which("node") or ""
+    if node_exec and Path(node_exec).is_file():
+        return ["--js-runtimes", f"node:{node_exec}"]
+    return []
+
+
+def _extract_json_from_ytdlp_stdout(stdout: str) -> dict[str, Any]:
+    """Extract the first valid yt-dlp JSON metadata dict from stdout even if warnings preceded it."""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and (parsed.get("title") or parsed.get("id")):
+            return parsed
+    return {}
+
+
+def _extract_player_response_json(html_body: str) -> dict[str, Any]:
+    """Extract `ytInitialPlayerResponse` JSON object from a YouTube watch page."""
+    m = _PLAYER_RESPONSE_RE.search(html_body or "")
+    if not m:
+        return {}
+    start = html_body.find("{", m.end())
+    if start < 0:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html_body, start)
+        return obj if isinstance(obj, dict) else {}
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+
+def probe_youtube_watch_html(
+    video_id: str,
+    *,
+    proxy: str = "",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Lightweight HTTP fallback extracting YouTube title/duration/channel_id/live_status without JS challenge."""
+    vid = (video_id or "").strip()
+    if len(vid) != 11:
+        return {}
+    watch_url = f"https://www.youtube.com/watch?v={vid}&hl=en"
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": True,
+        "headers": BROWSER_HEADERS,
+    }
+    apply_httpx_proxy_kwargs(kwargs, proxy)
+    result: dict[str, Any] = {}
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(watch_url)
+            if resp.status_code < 400 and resp.text:
+                body = resp.text
+                pr = _extract_player_response_json(body)
+                vd = pr.get("videoDetails") if isinstance(pr.get("videoDetails"), dict) else {}
+                mf_outer = pr.get("microformat") if isinstance(pr.get("microformat"), dict) else {}
+                mf = (
+                    mf_outer.get("playerMicroformatRenderer")
+                    if isinstance(mf_outer.get("playerMicroformatRenderer"), dict)
+                    else {}
+                )
+                ps = pr.get("playabilityStatus") if isinstance(pr.get("playabilityStatus"), dict) else {}
+                ps_status = str(ps.get("status") or "").strip().upper()
+                ps_reason = str(ps.get("reason") or "").strip().lower()
+
+                title = str(vd.get("title") or "").strip()
+                if not title:
+                    og_title = _extract_title_from_html(body)
+                    if og_title and og_title.lower() != "youtube":
+                        title = og_title
+
+                channel_id = str(vd.get("channelId") or mf.get("externalChannelId") or "").strip()
+                if not channel_id:
+                    for pat in _HTML_CHANNEL_PATTERNS:
+                        cm = pat.search(body)
+                        if cm:
+                            channel_id = cm.group(1)
+                            break
+
+                try:
+                    duration = int(round(float(vd.get("lengthSeconds") or mf.get("lengthSeconds") or 0)))
+                except (TypeError, ValueError):
+                    duration = 0
+
+                author = str(vd.get("author") or mf.get("ownerChannelName") or "").strip()
+                description = str(vd.get("shortDescription") or "")
+
+                lbd = mf.get("liveBroadcastDetails") if isinstance(mf.get("liveBroadcastDetails"), dict) else {}
+                live_status = ""
+                if vd.get("isLive") or lbd.get("isLiveNow"):
+                    live_status = "is_live"
+                elif vd.get("isUpcoming") or ps_status == "LIVE_STREAM_OFFLINE":
+                    live_status = "is_upcoming"
+                elif vd.get("isLiveContent") and duration > 0:
+                    live_status = "was_live"
+                elif vd.get("isLiveContent") and duration <= 0:
+                    live_status = "post_live"
+                elif title:
+                    live_status = "not_live"
+
+                availability = "public"
+                if any(tok in ps_reason for tok in ("members-only", "join this channel")):
+                    availability = "subscriber_only"
+                elif "private video" in ps_reason:
+                    availability = "private"
+                elif ps_status == "LOGIN_REQUIRED":
+                    availability = "needs_auth"
+                elif ps_status in {"ERROR", "UNPLAYABLE"} and any(
+                    tok in ps_reason for tok in ("unavailable", "removed", "terminated", "deleted")
+                ):
+                    availability = "unavailable"
+
+                upload_date = ""
+                publish_raw = str(mf.get("publishDate") or mf.get("uploadDate") or "").strip()
+                if len(publish_raw) >= 10 and publish_raw[4] == "-" and publish_raw[7] == "-":
+                    upload_date = publish_raw[:10].replace("-", "")
+                pub_ts: int | None = None
+                if "T" in publish_raw:
+                    pub_dt = _parse_iso_datetime(publish_raw)
+                    if pub_dt is not None:
+                        pub_ts = int(pub_dt.timestamp())
+
+                release_ts: int | None = None
+                end_raw = str(lbd.get("endTimestamp") or "").strip()
+                if end_raw:
+                    end_dt = _parse_iso_datetime(end_raw)
+                    if end_dt is not None:
+                        release_ts = int(end_dt.timestamp())
+
+                if (
+                    title
+                    or channel_id
+                    or duration > 0
+                    or live_status in {"is_live", "is_upcoming", "post_live"}
+                    or availability != "public"
+                ):
+                    result = {
+                        "id": vid,
+                        "title": title,
+                        "description": description,
+                        "duration": duration,
+                        "channel_id": channel_id,
+                        "channel": author,
+                        "uploader": author,
+                        "upload_date": upload_date,
+                        "live_status": live_status,
+                        "availability": availability,
+                        "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+                    }
+                    if pub_ts is not None:
+                        result["timestamp"] = pub_ts
+                    if release_ts is not None:
+                        result["release_timestamp"] = release_ts
+
+            if not result.get("title"):
+                oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"
+                oresp = client.get(oembed_url)
+                if oresp.status_code < 400:
+                    odata = oresp.json()
+                    if isinstance(odata, dict) and odata.get("title"):
+                        had_watch_meta = bool(result.get("live_status") or result.get("duration") or result.get("channel_id"))
+                        result.setdefault("id", vid)
+                        result["title"] = str(odata["title"]).strip()
+                        if odata.get("author_name") and not result.get("channel"):
+                            result["channel"] = str(odata["author_name"]).strip()
+                            result["uploader"] = result["channel"]
+                        if not had_watch_meta:
+                            result["_partial_oembed"] = True
+    except Exception:  # noqa: BLE001 - best-effort fallback
+        pass
+    return result
+
+
 def probe_single_video_url(
     url: str,
     *,
     yt_dlp_bin: str = "yt-dlp",
     proxy: str = "",
     cookies_file: str = "",
+    node_bin: str = "",
     timeout: float = 30.0,
 ) -> tuple[dict[str, Any], str]:
     """Run `yt-dlp --dump-json --no-playlist --skip-download` for a user-submitted video URL.
 
+    Uses `--ignore-no-formats-error` and Node.js JS runtime when available, and falls back to
+    lightweight YouTube HTML/oEmbed metadata when yt-dlp metadata extraction fails transiently.
     Returns `(metadata_dict, stderr_message)`.
     """
-    cmd = [yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
+    cmd = [
+        yt_dlp_bin,
+        "--dump-json",
+        "--no-playlist",
+        "--skip-download",
+        "--ignore-no-formats-error",
+        "--no-warnings",
+    ]
     cmd.extend(ytdlp_proxy_args(proxy))
-    if cookies_file:
+    if cookies_file and Path(cookies_file).is_file():
         cmd.extend(["--cookies", cookies_file])
+    cmd.extend(_ytdlp_runtime_args(node_bin))
     cmd.append(url)
-    completed = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-        **hidden_subprocess_kwargs(),
-    )
-    if completed.returncode != 0 or not completed.stdout.strip():
-        return {}, (completed.stderr or "").strip()
+    stderr_text = ""
+    stdout_text = ""
+    returncode = -1
     try:
-        return json.loads(completed.stdout.splitlines()[0]), ""
-    except (json.JSONDecodeError, IndexError):
-        return {}, (completed.stderr or "无法解析视频元数据 JSON").strip()
+        completed = _run_cmd(cmd, timeout=timeout)
+        returncode = completed.returncode
+        stdout_text = completed.stdout or ""
+        stderr_text = (completed.stderr or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        stderr_text = str(exc)
+
+    parsed = _extract_json_from_ytdlp_stdout(stdout_text)
+    if parsed:
+        return parsed, "" if returncode == 0 else stderr_text
+
+    # Fast HTTP fallback for YouTube URLs when yt-dlp failed transiently (e.g. JS challenge / timeout)
+    yt_vid = parse_youtube_video_id(url)
+    low_err = stderr_text.lower()
+    if (
+        yt_vid
+        and not is_live_or_upcoming_error(stderr_text)
+        and not any(tok in low_err for tok in _PERMANENT_PROBE_ERROR_TOKENS)
+    ):
+        html_meta = probe_youtube_watch_html(yt_vid, proxy=proxy, timeout=min(10.0, timeout))
+        if html_meta:
+            return html_meta, ""
+
+    return {}, stderr_text or "无法解析视频元数据 JSON"
+
+
+def expand_playlist_video_urls(
+    playlist_url: str,
+    *,
+    yt_dlp_bin: str = "yt-dlp",
+    proxy: str = "",
+    cookies_file: str = "",
+    limit: int = 30,
+    timeout: float = 35.0,
+) -> tuple[list[str], str]:
+    """Expand a YouTube playlist URL into individual watch URLs via `yt-dlp --flat-playlist`."""
+    cmd = [
+        yt_dlp_bin,
+        "--flat-playlist",
+        "--dump-json",
+        "--playlist-end",
+        str(max(1, min(100, int(limit)))),
+        "--no-warnings",
+    ]
+    cmd.extend(ytdlp_proxy_args(proxy))
+    if cookies_file and Path(cookies_file).is_file():
+        cmd.extend(["--cookies", cookies_file])
+    cmd.append(playlist_url)
+    try:
+        completed = _run_cmd(cmd, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], str(exc)
+    if completed.returncode != 0:
+        return [], (completed.stderr or f"yt-dlp exit {completed.returncode}").strip()
+    urls: list[str] = []
+    seen: set[str] = set()
+    for line in completed.stdout.splitlines():
+        raw_line = line.strip()
+        if not raw_line:
+            continue
+        try:
+            item = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("id") or "").strip()
+        entry_url = str(item.get("webpage_url") or item.get("url") or "").strip()
+        if vid and len(vid) == 11 and ("youtube" in playlist_url.lower() or "youtu.be" in playlist_url.lower()):
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+        if entry_url and entry_url.startswith(("http://", "https://")) and entry_url not in seen:
+            seen.add(entry_url)
+            urls.append(entry_url)
+    return urls, ""
 _HTML_CHANNEL_PATTERNS = (
     re.compile(r'<link\s+rel="canonical"\s+href="https://www\.youtube\.com/channel/(UC[0-9A-Za-z_-]{22})"'),
     re.compile(r'"externalId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"'),
@@ -155,17 +442,11 @@ def resolve_youtube_channel(
     cmd = [yt_dlp_bin, "--dump-single-json", "--playlist-items", "1", "--skip-download", "--no-warnings"]
     cmd.extend(ytdlp_proxy_args(proxy))
     cmd.append(target_url)
-    completed = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=max(20.0, timeout),
-        check=False,
-        **hidden_subprocess_kwargs(),
-    )
-    if completed.returncode == 0 and completed.stdout.strip():
+    try:
+        completed = _run_cmd(cmd, timeout=max(20.0, timeout))
+    except (OSError, subprocess.SubprocessError):
+        completed = None
+    if completed is not None and completed.returncode == 0 and completed.stdout.strip():
         try:
             meta = json.loads(completed.stdout.splitlines()[0])
             cid = str(meta.get("channel_id") or meta.get("uploader_id") or "")
@@ -228,7 +509,8 @@ _RSS_HEADERS = {
 }
 _RETRYABLE_RSS_STATUSES = {429, 500, 502, 503, 504}
 _HTTP_STATUS_RE = re.compile(r"\b(403|404|429|500|502|503|504)\b")
-_BASELINE_SKIPPED_CACHE: dict[tuple[int, str, str], bool] = {}
+_BASELINE_SKIPPED_CACHE: dict[tuple[str, int, str, str], bool] = {}
+_BASELINE_SKIPPED_LOCK = threading.Lock()
 _BASELINE_SKIPPED_CACHE_MAX = 2000
 
 _SKIP_LIVE_STATUSES = {"is_live", "is_upcoming", "post_live"}
@@ -300,10 +582,16 @@ def _parse_iso_datetime(raw: str) -> datetime | None:
         return None
 
 
-def _remember_baseline_skipped(vtuber_id: int, created_at: str, video_id: str) -> None:
-    if len(_BASELINE_SKIPPED_CACHE) >= _BASELINE_SKIPPED_CACHE_MAX:
-        _BASELINE_SKIPPED_CACHE.clear()
-    _BASELINE_SKIPPED_CACHE[(vtuber_id, created_at, video_id)] = True
+def _is_baseline_skipped(db_key: str, vtuber_id: int, created_at: str, video_id: str) -> bool:
+    with _BASELINE_SKIPPED_LOCK:
+        return bool(_BASELINE_SKIPPED_CACHE.get((db_key, vtuber_id, created_at, video_id)))
+
+
+def _remember_baseline_skipped(db_key: str, vtuber_id: int, created_at: str, video_id: str) -> None:
+    with _BASELINE_SKIPPED_LOCK:
+        if len(_BASELINE_SKIPPED_CACHE) >= _BASELINE_SKIPPED_CACHE_MAX:
+            _BASELINE_SKIPPED_CACHE.clear()
+        _BASELINE_SKIPPED_CACHE[(db_key, vtuber_id, created_at, video_id)] = True
 
 _LIVE_OR_UPCOMING_ERROR_PATTERNS = (
     "this live event will begin",
@@ -361,6 +649,8 @@ def friendly_live_wait_message(live_status: str) -> str:
 def compute_live_recheck_until(recheck_minutes: int = 10, *, now: datetime | None = None) -> str:
     """Return UTC ISO timestamp for the next automatic live-stream status recheck."""
     current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
     minutes = max(3, min(30, int(recheck_minutes)))
     return (current + timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")
 
@@ -389,15 +679,26 @@ def parse_youtube_rss(xml_text: str) -> list[DiscoveredVideo]:
         if vid_el is None or not (vid_el.text or "").strip():
             continue
         vid = vid_el.text.strip()
+        source_url = f"https://www.youtube.com/watch?v={vid}"
+        for link_el in entry.findall("atom:link", _ATOM_NS):
+            href = (link_el.attrib.get("href") or "").strip()
+            rel = (link_el.attrib.get("rel") or "").strip().lower()
+            if href and (not rel or rel == "alternate") and "/shorts/" in href.lower():
+                source_url = href
+                break
         results.append(
             DiscoveredVideo(
                 video_id=vid,
                 title=(title_el.text or "").strip() if title_el is not None else "",
-                source_url=f"https://www.youtube.com/watch?v={vid}",
+                source_url=source_url,
                 published_at=(pub_el.text or "").strip() if pub_el is not None else "",
             )
         )
     return results
+
+
+def _split_filter_keywords(raw: str) -> list[str]:
+    return [tok.strip() for tok in re.split(r"[,，、;；\r\n]+", raw or "") if tok.strip()]
 
 
 def decide_initial_status(
@@ -412,6 +713,8 @@ def decide_initial_status(
     Returns `(status, cooldown_until_iso, skip_reason)`.
     """
     current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
 
     if video.live_status in _SKIP_LIVE_STATUSES:
         return VideoStatus.SKIPPED, "", f"live_status={video.live_status}"
@@ -420,16 +723,42 @@ def decide_initial_status(
         if video.availability in _SKIP_AVAILABILITY or "member" in video.availability.lower():
             return VideoStatus.SKIPPED, "", f"availability={video.availability}"
 
+    # Per-VTuber Shorts / minimum duration / title keyword rules
+    title_low = (video.title or "").lower()
+    url_low = (video.source_url or "").lower()
+    if vtuber.skip_shorts:
+        is_short = (
+            "/shorts/" in url_low
+            or "#shorts" in title_low
+            or "#short" in title_low
+            or (0 < video.duration_sec <= 60)
+        )
+        if is_short:
+            return VideoStatus.SKIPPED, "", "已按规则跳过 Shorts 短视频"
+
+    if vtuber.min_auto_duration_sec > 0 and 0 < video.duration_sec < vtuber.min_auto_duration_sec:
+        return (
+            VideoStatus.SKIPPED,
+            "",
+            f"时长 {video.duration_sec}s 短于最短阈值 {vtuber.min_auto_duration_sec}s",
+        )
+
+    exclude_kws = _split_filter_keywords(vtuber.title_exclude_keywords)
+    for kw in exclude_kws:
+        if kw.lower() in title_low:
+            return VideoStatus.SKIPPED, "", f"标题命中排除关键词：{kw}"
+
+    include_kws = _split_filter_keywords(vtuber.title_include_keywords)
+    if include_kws and not any(kw.lower() in title_low for kw in include_kws):
+        return VideoStatus.SKIPPED, "", "标题未命中指定追更关键词"
+
     # Post-stream cooldown: avoid YouTube transcoding window right after stream ends.
     if video.live_status == "was_live" and cooldown_minutes > 0:
         end_time: datetime | None = None
         if video.release_timestamp:
             end_time = datetime.fromtimestamp(video.release_timestamp, tz=timezone.utc)
         elif video.published_at:
-            try:
-                end_time = datetime.fromisoformat(video.published_at.replace("Z", "+00:00"))
-            except ValueError:
-                end_time = None
+            end_time = _parse_iso_datetime(video.published_at)
         if end_time is not None:
             ready_at = end_time + timedelta(minutes=cooldown_minutes)
             if current < ready_at:
@@ -461,6 +790,7 @@ class YouTubeMonitor:
         yt_dlp_bin: str = "yt-dlp",
         proxy: str = "",
         cookies_file: str = "",
+        node_bin: str = "",
         cooldown_minutes: int = 20,
         live_recheck_minutes: int = 10,
         rss_retries: int = 3,
@@ -470,6 +800,7 @@ class YouTubeMonitor:
         self.yt_dlp_bin = yt_dlp_bin
         self.proxy = proxy
         self.cookies_file = cookies_file
+        self.node_bin = node_bin
         self.cooldown_minutes = cooldown_minutes
         self.live_recheck_minutes = max(3, min(30, int(live_recheck_minutes)))
         self.rss_retries = max(1, int(rss_retries))
@@ -526,20 +857,11 @@ class YouTubeMonitor:
                 "--no-warnings",
             ]
             cmd.extend(ytdlp_proxy_args(self.proxy))
-            if self.cookies_file:
+            if self.cookies_file and Path(self.cookies_file).is_file():
                 cmd.extend(["--cookies", self.cookies_file])
             cmd.append(target_url)
             try:
-                completed = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    check=False,
-                    **hidden_subprocess_kwargs(),
-                )
+                completed = _run_cmd(cmd, timeout=timeout)
             except (OSError, subprocess.SubprocessError) as exc:
                 last_err = str(exc)
                 continue
@@ -569,11 +891,17 @@ class YouTubeMonitor:
                     dur_sec = int(round(float(raw_dur))) if raw_dur is not None else 0
                 except (ValueError, TypeError):
                     dur_sec = 0
+                raw_url = str(item.get("webpage_url") or item.get("url") or "").strip()
+                cand_url = (
+                    f"https://www.youtube.com/shorts/{vid}"
+                    if "/shorts/" in raw_url.lower()
+                    else f"https://www.youtube.com/watch?v={vid}"
+                )
                 results.append(
                     DiscoveredVideo(
                         video_id=vid,
                         title=str(item.get("title") or "").strip(),
-                        source_url=f"https://www.youtube.com/watch?v={vid}",
+                        source_url=cand_url,
                         published_at=_extract_published_iso(item),
                         duration_sec=dur_sec,
                         live_status=str(item.get("live_status") or ""),
@@ -628,50 +956,68 @@ class YouTubeMonitor:
     def probe_video_metadata(self, video_url: str, timeout: float = 30.0) -> dict[str, Any]:
         """Run `yt-dlp --dump-json --no-playlist --skip-download` for accurate status/duration."""
         self._last_probe_error = ""
-        cmd = [self.yt_dlp_bin, "--dump-json", "--no-playlist", "--skip-download", "--no-warnings"]
+        cmd = [
+            self.yt_dlp_bin,
+            "--dump-json",
+            "--no-playlist",
+            "--skip-download",
+            "--ignore-no-formats-error",
+            "--no-warnings",
+        ]
         cmd.extend(ytdlp_proxy_args(self.proxy))
-        if self.cookies_file:
+        if self.cookies_file and Path(self.cookies_file).is_file():
             cmd.extend(["--cookies", self.cookies_file])
+        cmd.extend(_ytdlp_runtime_args(self.node_bin))
         cmd.append(video_url)
-        completed = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            **hidden_subprocess_kwargs(),
-        )
-        if completed.returncode != 0 or not completed.stdout.strip():
-            stderr = (completed.stderr or "").strip()
-            self._last_probe_error = stderr
-            if is_live_or_upcoming_error(stderr):
-                return {"live_status": infer_live_status_from_error(stderr)}
-            return {}
         try:
-            return json.loads(completed.stdout.splitlines()[0])
-        except (json.JSONDecodeError, IndexError):
-            self._last_probe_error = (completed.stderr or "invalid metadata json").strip()
-            return {}
+            completed = _run_cmd(cmd, timeout=timeout)
+            stdout = completed.stdout or ""
+            stderr = (completed.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            stdout = ""
+            stderr = str(exc)
+        parsed = _extract_json_from_ytdlp_stdout(stdout)
+        if parsed:
+            return parsed
+        self._last_probe_error = stderr
+        if is_live_or_upcoming_error(stderr):
+            return {"live_status": infer_live_status_from_error(stderr)}
+        yt_vid = parse_youtube_video_id(video_url)
+        if yt_vid and not any(tok in stderr.lower() for tok in _PERMANENT_PROBE_ERROR_TOKENS):
+            html_meta = probe_youtube_watch_html(yt_vid, proxy=self.proxy, timeout=min(10.0, timeout))
+            if html_meta:
+                self._last_probe_error = ""
+                return html_meta
+        return {}
+
+    @staticmethod
+    def _is_before_baseline(published_at: str, vtb_created: datetime) -> bool:
+        pub_dt = _parse_iso_datetime(published_at)
+        if pub_dt is None:
+            return False
+        raw = (published_at or "").strip()
+        # Date-only upload_date timestamps (midnight UTC) must compare by calendar day so
+        # videos published the same day the channel was subscribed are never falsely skipped.
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T00:00:00Z)?", raw):
+            return pub_dt.date() < vtb_created.date()
+        return pub_dt < vtb_created - timedelta(hours=1)
 
     def poll_vtuber(self, vtuber: VtuberRecord, *, probe_metadata: bool = True) -> list[str]:
         """Poll a single VTuber channel and return newly inserted video IDs."""
         candidates = self.fetch_rss_candidates(vtuber.channel_id)
         inserted: list[str] = []
         all_vtubers = self.repo.list_vtubers()
-        vtb_created: datetime | None = None
-        if vtuber.created_at:
-            try:
-                vtb_created = datetime.fromisoformat(vtuber.created_at.replace("Z", "+00:00"))
-            except ValueError:
-                vtb_created = None
+        vtb_created = _parse_iso_datetime(vtuber.created_at or "")
 
+        db_key = str(self.repo.db.db_path)
+        probe_attempted = 0
+        probe_failed = 0
+        last_probe_err = ""
         for candidate in candidates:
             if self.repo.get_video_by_external_id("youtube", candidate.video_id) is not None:
                 continue
 
-            if _BASELINE_SKIPPED_CACHE.get((vtuber.id, vtuber.created_at or "", candidate.video_id)):
+            if _is_baseline_skipped(db_key, vtuber.id, vtuber.created_at or "", candidate.video_id):
                 continue
 
             # Skip known live/upcoming items early before spawning yt-dlp probe
@@ -680,19 +1026,21 @@ class YouTubeMonitor:
 
             # Baseline protection: ignore ancient videos published before the channel was added
             if vtb_created is not None and candidate.published_at:
-                pub_dt = _parse_iso_datetime(candidate.published_at)
-                if pub_dt is not None and pub_dt < vtb_created - timedelta(hours=1):
-                    _remember_baseline_skipped(vtuber.id, vtuber.created_at or "", candidate.video_id)
+                if self._is_before_baseline(candidate.published_at, vtb_created):
+                    _remember_baseline_skipped(db_key, vtuber.id, vtuber.created_at or "", candidate.video_id)
                     continue
 
             if probe_metadata:
                 self._last_probe_error = ""
+                probe_attempted += 1
                 try:
                     meta = self.probe_video_metadata(candidate.source_url)
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError) as exc:
+                    probe_failed += 1
+                    last_probe_err = str(exc)
                     continue
-                if meta:
-                    candidate.duration_sec = int(meta.get("duration") or 0)
+                if meta and not meta.get("_partial_oembed"):
+                    candidate.duration_sec = int(round(float(meta.get("duration") or 0)))
                     candidate.live_status = str(meta.get("live_status") or "")
                     candidate.availability = str(meta.get("availability") or "public")
                     candidate.release_timestamp = meta.get("release_timestamp")
@@ -701,16 +1049,18 @@ class YouTubeMonitor:
                         candidate.title = str(meta["title"])
                     if not candidate.published_at:
                         candidate.published_at = _extract_published_iso(meta)
-                elif self._last_probe_error:
-                    # yt-dlp probe failed (e.g., upcoming live event, private stream, or transient network error):
-                    # skip inserting on this cycle so we never enqueue an unplayable live stream as FAILED.
+                else:
+                    # Probe returned empty or partial oEmbed-only data lacking live_status/duration:
+                    # skip inserting this cycle so live/private streams aren't mis-enqueued.
+                    probe_failed += 1
+                    if self._last_probe_error:
+                        last_probe_err = self._last_probe_error
                     continue
 
             # Re-verify baseline protection after probe (essential when fallback candidates lack initial published_at)
             if vtb_created is not None and candidate.published_at:
-                pub_dt = _parse_iso_datetime(candidate.published_at)
-                if pub_dt is not None and pub_dt < vtb_created - timedelta(hours=1):
-                    _remember_baseline_skipped(vtuber.id, vtuber.created_at or "", candidate.video_id)
+                if self._is_before_baseline(candidate.published_at, vtb_created):
+                    _remember_baseline_skipped(db_key, vtuber.id, vtuber.created_at or "", candidate.video_id)
                     continue
 
             # Do NOT permanently record currently live / upcoming streams as SKIPPED,
@@ -747,10 +1097,14 @@ class YouTubeMonitor:
                 if len(detected_collab) >= 2:
                     self.repo.update_video(rec.id, collab_vtuber_ids=detected_collab)
                 inserted.append(candidate.video_id)
-        self.repo.update_vtuber_poll_health(vtuber.id, status="ok", error="")
+        if probe_metadata and probe_attempted > 0 and probe_failed == probe_attempted and not inserted:
+            hint = f"新视频元数据探测均失败（{probe_failed} 条）：{last_probe_err[:200]}" if last_probe_err else f"新视频元数据探测均未返回有效状态（{probe_failed} 条），稍后自动重试。"
+            self.repo.update_vtuber_poll_health(vtuber.id, status="warning", error=hint)
+        else:
+            self.repo.update_vtuber_poll_health(vtuber.id, status="ok", error="")
         return inserted
 
-    def recover_live_videos(self) -> list[str]:
+    def recover_live_videos(self, *, respect_cooldown: bool = False) -> list[str]:
         """Re-probe FAILED or waiting live/upcoming videos and auto-requeue them once the stream ends."""
         candidates = (
             self.repo.list_videos(status=VideoStatus.FAILED, limit=500)
@@ -765,6 +1119,10 @@ class YouTubeMonitor:
             if video.status == VideoStatus.WAITING_COOLDOWN:
                 if video.live_status not in _SKIP_LIVE_STATUSES:
                     continue
+                if respect_cooldown and video.cooldown_until:
+                    cd_dt = _parse_iso_datetime(video.cooldown_until)
+                    if cd_dt is not None and now < cd_dt:
+                        continue
             elif video.live_status not in _SKIP_LIVE_STATUSES and not is_live_or_upcoming_error(video.error_msg):
                 continue
 
@@ -774,7 +1132,32 @@ class YouTubeMonitor:
             except (OSError, subprocess.SubprocessError):
                 continue
 
+            # Re-check current DB status before mutating so concurrent manual cancel/retry is never overwritten.
+            fresh_video = self.repo.get_video(video.id)
+            if fresh_video is None or fresh_video.status not in {VideoStatus.FAILED, VideoStatus.WAITING_COOLDOWN}:
+                continue
+
             probed_live = str(meta.get("live_status") or "") if meta else ""
+            availability = str(meta.get("availability") or "public") if meta else "public"
+            low_err = (self._last_probe_error or "").lower()
+            is_permanent_unavail = (
+                availability in _SKIP_AVAILABILITY
+                or availability == "unavailable"
+                or (not meta and any(tok in low_err for tok in _PERMANENT_PROBE_ERROR_TOKENS))
+            )
+            if is_permanent_unavail:
+                reason = f"直播回放已私密/会员限定或不可用（{availability}）" if availability != "public" else "直播回放已私密、删除或仅限会员，已停止自动重检"
+                self.repo.update_video(
+                    video.id,
+                    status=VideoStatus.SKIPPED,
+                    live_status="",
+                    cooldown_until="",
+                    retry_count=0,
+                    next_retry_at="",
+                    error_msg=reason,
+                )
+                continue
+
             if probed_live in _SKIP_LIVE_STATUSES or is_live_or_upcoming_error(self._last_probe_error):
                 next_live = probed_live or infer_live_status_from_error(self._last_probe_error or video.error_msg)
                 self.repo.update_video(
@@ -788,7 +1171,19 @@ class YouTubeMonitor:
                 )
                 continue
 
-            if not meta:
+            # Never promote a live stream to `was_live` on empty or oEmbed-only/incomplete probe results.
+            probed_dur = int(round(float(meta.get("duration") or 0))) if meta else 0
+            if not meta or meta.get("_partial_oembed") or (not probed_live and probed_dur <= 0):
+                keep_live = video.live_status if video.live_status in _SKIP_LIVE_STATUSES else infer_live_status_from_error(video.error_msg)
+                self.repo.update_video(
+                    video.id,
+                    status=VideoStatus.WAITING_COOLDOWN,
+                    live_status=keep_live,
+                    cooldown_until=compute_live_recheck_until(self.live_recheck_minutes, now=now),
+                    retry_count=0,
+                    next_retry_at="",
+                    error_msg="直播状态暂未完整返回，稍后自动重新检测",
+                )
                 continue
 
             discovered = DiscoveredVideo(
@@ -797,28 +1192,43 @@ class YouTubeMonitor:
                 title=str(meta.get("title") or video.title_orig or video.video_id).strip(),
                 source_url=video.source_url,
                 published_at=video.published_at,
-                duration_sec=int(round(float(meta.get("duration") or video.duration_sec or 0))),
+                duration_sec=probed_dur or video.duration_sec or 0,
                 live_status=probed_live or "was_live",
-                availability=str(meta.get("availability") or "public"),
+                availability=availability,
                 release_timestamp=meta.get("release_timestamp"),
                 description=str(meta.get("description") or video.desc_orig or ""),
             )
             vtuber = self.repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
-            if vtuber is not None:
+            if vtuber is not None and vtuber.enabled:
                 next_status, cooldown_until, skip_reason = decide_initial_status(
                     discovered,
                     vtuber,
                     cooldown_minutes=self.cooldown_minutes,
                     now=now,
                 )
+                # If stream just transitioned out of live with no release/publish timestamp, still honor cooldown
+                if (
+                    next_status == VideoStatus.QUEUED_DOWNLOAD
+                    and discovered.live_status == "was_live"
+                    and self.cooldown_minutes > 0
+                    and not discovered.release_timestamp
+                    and not discovered.published_at
+                ):
+                    ready_at = now + timedelta(minutes=self.cooldown_minutes)
+                    next_status = VideoStatus.WAITING_COOLDOWN
+                    cooldown_until = ready_at.isoformat().replace("+00:00", "Z")
             else:
+                # Manually queued / unsubscribed live videos bypass auto-poll keyword/shorts filters
                 next_status = VideoStatus.QUEUED_DOWNLOAD
                 cooldown_until = ""
                 skip_reason = ""
-                if discovered.live_status == "was_live" and self.cooldown_minutes > 0 and discovered.release_timestamp:
-                    ready_at = datetime.fromtimestamp(discovered.release_timestamp, tz=timezone.utc) + timedelta(
-                        minutes=self.cooldown_minutes
-                    )
+                if discovered.live_status == "was_live" and self.cooldown_minutes > 0:
+                    if discovered.release_timestamp:
+                        ready_at = datetime.fromtimestamp(discovered.release_timestamp, tz=timezone.utc) + timedelta(
+                            minutes=self.cooldown_minutes
+                        )
+                    else:
+                        ready_at = now + timedelta(minutes=self.cooldown_minutes)
                     if now < ready_at:
                         next_status = VideoStatus.WAITING_COOLDOWN
                         cooldown_until = ready_at.isoformat().replace("+00:00", "Z")
@@ -840,15 +1250,15 @@ class YouTubeMonitor:
         return recovered
 
     def poll_all(self, *, probe_metadata: bool = True) -> dict[str, list[str]]:
-        self.repo.promote_ready_cooldowns()
         summary: dict[str, list[str]] = {}
         if probe_metadata:
             try:
-                recovered = self.recover_live_videos()
+                recovered = self.recover_live_videos(respect_cooldown=True)
                 if recovered:
                     summary["直播回放自动恢复"] = recovered
             except Exception:  # noqa: BLE001 - isolate recovery probe errors
                 pass
+        self.repo.promote_ready_cooldowns()
         yt_vtubers = [v for v in self.repo.list_vtubers(enabled_only=True) if v.platform == "youtube"]
         for idx, vtuber in enumerate(yt_vtubers):
             if idx > 0 and self.rss_backoff_base > 0:

@@ -33,7 +33,7 @@
 ## 二、首次使用：5 分钟完成初始化
 
 ### 第 1 步：下载并启动软件
-1. 前往 [GitHub Releases](https://github.com/yisibuwang/auto-yaki/releases/latest) 下载最新版压缩包（例如 `AutoYaki-V1.2-win64.zip`）。
+1. 前往 [GitHub Releases](https://github.com/yisibuwang/auto-yaki/releases/latest) 下载最新版压缩包（例如 `AutoYaki-V1.3-win64.zip`）。
 2. 先解压到任意文件夹（不要在压缩包里直接双击运行），然后双击 **`AutoYaki.exe`** 启动。
 3. 首次运行会在软件旁边自动创建 `data/` 文件夹，你的配置、工具和视频缓存都存放在这里。
 4. 软件首次启动时会弹出**依赖检查向导**，带你确认外部 AI 字幕引擎和常用工具是否就绪；以后每次打开也会在后台自动追更已订阅的频道。

@@ -88,6 +88,7 @@ export const BilibiliPage: React.FC<Props> = ({
   const [tplDelayInput, setTplDelayInput] = useState("8");
   const [tplDefault, setTplDefault] = useState(false);
   const [tplDesc, setTplDesc] = useState(DEFAULT_TEMPLATE_DESC);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [autoUploadAll, setAutoUploadAll] = useState(Boolean(system?.auto_upload_all));
   const [savingAutoUpload, setSavingAutoUpload] = useState(false);
 
@@ -141,11 +142,11 @@ export const BilibiliPage: React.FC<Props> = ({
       setTemplates(tpls);
       setPartitions(parts);
       setBiliCookieStatus(ck.bilibili);
-    } catch {
-      // ignore
+    } catch (err) {
+      onToast(`加载 B 站配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
     loadSeasons();
-  }, [loadSeasons]);
+  }, [loadSeasons, onToast]);
 
   useEffect(() => {
     loadData();
@@ -245,6 +246,15 @@ export const BilibiliPage: React.FC<Props> = ({
   };
 
   const handleClearBiliCookies = async () => {
+    const ok = await dialog.confirm({
+      title: "退出 B 站账号并清除凭据",
+      message: "确定清除本地保存的 B 站登录凭据（biliup_cookies.json）吗？",
+      details: ["清除后需重新扫码或导入 Cookies 才可继续投稿或读取 B 站合集"],
+      confirmLabel: "清除凭据",
+      tone: "warning",
+      icon: "warning",
+    });
+    if (!ok) return;
     try {
       const res = await api.clearBilibiliCookies();
       setBiliCookieStatus(res);
@@ -261,6 +271,7 @@ export const BilibiliPage: React.FC<Props> = ({
   const readFileInto = (file: File, setter: (text: string) => void) => {
     const reader = new FileReader();
     reader.onload = () => setter(String(reader.result || ""));
+    reader.onerror = () => onToast(`读取文件失败：${reader.error?.message || "无法读取所选文件"}`);
     reader.readAsText(file, "utf-8");
   };
 
@@ -295,6 +306,7 @@ export const BilibiliPage: React.FC<Props> = ({
   };
 
   const handleSaveTemplate = async () => {
+    if (savingTemplate) return;
     if (!tplName.trim()) {
       onToast("请填写发布模板名称");
       return;
@@ -303,8 +315,10 @@ export const BilibiliPage: React.FC<Props> = ({
       .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const parsedDelay = Number(tplDelayInput.trim());
+    const rawDelay = tplDelayInput.trim();
+    const parsedDelay = rawDelay === "" ? NaN : Number(rawDelay);
     const safeDelay = Number.isFinite(parsedDelay) ? Math.max(4, Math.min(48, Math.round(parsedDelay))) : 8;
+    setSavingTemplate(true);
     try {
       if (editingTplId == null) {
         await api.createPublishTemplate({
@@ -341,6 +355,8 @@ export const BilibiliPage: React.FC<Props> = ({
       await loadData();
     } catch (err) {
       onToast(`保存模板失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingTemplate(false);
     }
   };
 
@@ -627,7 +643,8 @@ export const BilibiliPage: React.FC<Props> = ({
                     value={tplDelayInput}
                     onChange={(e) => setTplDelayInput(e.target.value)}
                     onBlur={() => {
-                      const n = Number(tplDelayInput.trim());
+                      const raw = tplDelayInput.trim();
+                      const n = raw === "" ? NaN : Number(raw);
                       const clamped = Number.isFinite(n) ? Math.max(4, Math.min(48, Math.round(n))) : 8;
                       setTplDelayInput(String(clamped));
                     }}
@@ -669,8 +686,8 @@ export const BilibiliPage: React.FC<Props> = ({
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button type="button" className="md-btn filled sm" onClick={handleSaveTemplate}>
-                {editingTplId == null ? "创建模板" : "更新模板"}
+              <button type="button" className="md-btn filled sm" disabled={savingTemplate} onClick={handleSaveTemplate}>
+                {savingTemplate ? "保存中..." : editingTplId == null ? "创建模板" : "更新模板"}
               </button>
             </div>
           </div>

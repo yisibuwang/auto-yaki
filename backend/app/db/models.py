@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class NonokaStatus(StrEnum):
@@ -150,6 +150,10 @@ class VtuberCreate(BaseModel):
     bili_season_id: int | None = Field(default=None)
     bili_section_id: int | None = Field(default=None)
     max_auto_duration_sec: int = Field(default=2700, ge=60)
+    min_auto_duration_sec: int = Field(default=0, ge=0, le=86400)
+    skip_shorts: bool = Field(default=False)
+    title_include_keywords: str = Field(default="", max_length=512)
+    title_exclude_keywords: str = Field(default="", max_length=512)
     long_video_policy: str = Field(default="subtitle_only")
     allow_repost_confirmed: bool = Field(default=False)
     keep_forever: bool = Field(default=False)
@@ -158,6 +162,12 @@ class VtuberCreate(BaseModel):
     avatar_url: str = Field(default="", max_length=1024)  # 频道主页头像（本地缓存于 data/avatars）
     auto_upload: bool = Field(default=False)  # 成品就绪后自动按缓冲模式投稿至 B 站
     aliases: str = Field(default="", max_length=512)  # 联动检测别名/昵称（逗号分隔）
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self) -> "VtuberCreate":
+        if self.min_auto_duration_sec > 0 and self.min_auto_duration_sec > self.max_auto_duration_sec:
+            raise ValueError("最短自动收录时长（秒）不能大于自动压制时长上限（秒）")
+        return self
 
 
 class VtuberUpdate(BaseModel):
@@ -172,6 +182,10 @@ class VtuberUpdate(BaseModel):
     bili_season_id: int | None = None
     bili_section_id: int | None = None
     max_auto_duration_sec: int | None = Field(default=None, ge=60)
+    min_auto_duration_sec: int | None = Field(default=None, ge=0, le=86400)
+    skip_shorts: bool | None = None
+    title_include_keywords: str | None = Field(default=None, max_length=512)
+    title_exclude_keywords: str | None = Field(default=None, max_length=512)
     long_video_policy: str | None = None
     allow_repost_confirmed: bool | None = None
     keep_forever: bool | None = None
@@ -180,6 +194,17 @@ class VtuberUpdate(BaseModel):
     avatar_url: str | None = Field(default=None, max_length=1024)
     auto_upload: bool | None = None
     aliases: str | None = Field(default=None, max_length=512)
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self) -> "VtuberUpdate":
+        if (
+            self.min_auto_duration_sec is not None
+            and self.max_auto_duration_sec is not None
+            and self.min_auto_duration_sec > 0
+            and self.min_auto_duration_sec > self.max_auto_duration_sec
+        ):
+            raise ValueError("最短自动收录时长（秒）不能大于自动压制时长上限（秒）")
+        return self
 
 
 class VtuberRecord(VtuberCreate):
@@ -221,6 +246,7 @@ class VideoRecord(BaseModel):
     nonoka_task_sig: str = ""
     bvid: str = ""
     keep_forever: bool = False
+    priority: int = 0
     cooldown_until: str = ""
     retry_count: int = 0
     next_retry_at: str = ""

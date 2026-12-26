@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS vtubers (
     bili_season_id INTEGER,
     bili_section_id INTEGER,
     max_auto_duration_sec INTEGER NOT NULL DEFAULT 2700,
+    min_auto_duration_sec INTEGER NOT NULL DEFAULT 0,
+    skip_shorts INTEGER NOT NULL DEFAULT 0,
+    title_include_keywords TEXT NOT NULL DEFAULT '',
+    title_exclude_keywords TEXT NOT NULL DEFAULT '',
     long_video_policy TEXT NOT NULL DEFAULT 'subtitle_only',
     allow_repost_confirmed INTEGER NOT NULL DEFAULT 0,
     keep_forever INTEGER NOT NULL DEFAULT 0,
@@ -108,6 +112,7 @@ CREATE TABLE IF NOT EXISTS videos (
     nonoka_task_sig TEXT NOT NULL DEFAULT '',
     bvid TEXT NOT NULL DEFAULT '',
     keep_forever INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 0,
     cooldown_until TEXT NOT NULL DEFAULT '',
     retry_count INTEGER NOT NULL DEFAULT 0,
     next_retry_at TEXT NOT NULL DEFAULT '',
@@ -185,6 +190,14 @@ class Database:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN last_poll_status TEXT NOT NULL DEFAULT ''")
             if "last_poll_error" not in cols:
                 conn.execute("ALTER TABLE vtubers ADD COLUMN last_poll_error TEXT NOT NULL DEFAULT ''")
+            if "min_auto_duration_sec" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN min_auto_duration_sec INTEGER NOT NULL DEFAULT 0")
+            if "skip_shorts" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN skip_shorts INTEGER NOT NULL DEFAULT 0")
+            if "title_include_keywords" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN title_include_keywords TEXT NOT NULL DEFAULT ''")
+            if "title_exclude_keywords" not in cols:
+                conn.execute("ALTER TABLE vtubers ADD COLUMN title_exclude_keywords TEXT NOT NULL DEFAULT ''")
             tpl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(publish_templates)").fetchall()}
             if "title_template" not in tpl_cols:
                 conn.execute(
@@ -223,6 +236,8 @@ class Database:
                 conn.execute("ALTER TABLE videos ADD COLUMN bili_section_id INTEGER")
             if "collab_vtuber_ids_json" not in vid_cols:
                 conn.execute("ALTER TABLE videos ADD COLUMN collab_vtuber_ids_json TEXT NOT NULL DEFAULT ''")
+            if "priority" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

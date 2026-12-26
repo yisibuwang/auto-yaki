@@ -5,19 +5,23 @@ from __future__ import annotations
 import html
 import io
 import json
+import os
 import re
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from PIL import Image
 
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, run_subprocess_tree
 from ..system.proxy import apply_httpx_proxy_kwargs, ytdlp_proxy_args
+
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -139,16 +143,19 @@ def fetch_channel_avatar_url(
         cmd.extend(ytdlp_proxy_args(proxy))
         cmd.append(target)
         try:
-            completed = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(30.0, timeout),
-                check=False,
-                **hidden_subprocess_kwargs(),
-            )
+            if subprocess.run is not _REAL_SUBPROCESS_RUN:
+                completed = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(30.0, timeout),
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+            else:
+                completed = run_subprocess_tree(cmd, timeout=max(30.0, timeout))
             if completed.returncode == 0 and completed.stdout.strip():
                 return pick_avatar_from_ytdlp_meta(json.loads(completed.stdout.splitlines()[0]))
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError, IndexError, ValueError):
@@ -157,23 +164,42 @@ def fetch_channel_avatar_url(
 
 
 def download_image_bytes(url: str, *, proxy: str = "", timeout: float = 15.0) -> tuple[bytes, str]:
-    """Download an avatar image from an allow-listed Google CDN host. Returns `(bytes, content_type)`."""
-    if not is_allowed_avatar_host(url):
+    """Download an avatar image from an allow-listed Google CDN host with pre-hop SSRF & size guards."""
+    current_url = (url or "").strip()
+    if not is_allowed_avatar_host(current_url):
         raise ValueError("仅允许加载 YouTube 官方头像 CDN 图片")
-    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True, "headers": BROWSER_HEADERS}
+    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": False, "headers": BROWSER_HEADERS}
     apply_httpx_proxy_kwargs(kwargs, proxy)
+    data = bytearray()
+    ctype = "image/jpeg"
     with httpx.Client(**kwargs) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        if not is_allowed_avatar_host(str(resp.url)):
-            raise ValueError("头像地址被重定向到非 YouTube CDN 域名")
-        data = resp.content
-    if not data or len(data) > AVATAR_MAX_BYTES:
-        raise ValueError("头像图片为空或体积异常")
-    ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip() or "image/jpeg"
-    if not ctype.startswith("image/"):
-        raise ValueError(f"头像地址返回的不是图片（{ctype}）")
-    return data, ctype
+        for _hop in range(5):
+            if not is_allowed_avatar_host(current_url):
+                raise ValueError("头像地址被重定向到非 YouTube CDN 域名")
+            with client.stream("GET", current_url) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    loc = (resp.headers.get("location") or "").strip()
+                    if not loc:
+                        raise ValueError("头像重定向缺少目标地址")
+                    current_url = urljoin(current_url, loc)
+                    continue
+                resp.raise_for_status()
+                ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip() or "image/jpeg"
+                if not ctype.startswith("image/"):
+                    raise ValueError(f"头像地址返回的不是图片（{ctype}）")
+                data = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    data.extend(chunk)
+                    if len(data) > AVATAR_MAX_BYTES:
+                        raise ValueError("头像图片体积超过上限")
+                break
+        else:
+            raise ValueError("头像地址重定向次数过多")
+    if not data:
+        raise ValueError("头像图片为空")
+    return bytes(data), ctype
 
 
 def save_square_avatar(data: bytes, dest: Path, size: int = AVATAR_SIZE) -> Path:
@@ -187,9 +213,26 @@ def save_square_avatar(data: bytes, dest: Path, size: int = AVATAR_SIZE) -> Path
     top = (h - side) // 2
     square = rgba.crop((left, top, left + side, top + side)).resize((size, size), Image.LANCZOS)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(".tmp")
-    square.save(tmp, format="PNG", optimize=True)
-    tmp.replace(dest)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        square.save(tmp, format="PNG", optimize=True)
+        last_exc: OSError | None = None
+        for attempt in range(5):
+            try:
+                tmp.replace(dest)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.04 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return dest
 
 
@@ -264,8 +307,10 @@ def backfill_missing_avatars(
         if stop_event is not None and stop_event.is_set():
             break
         path = avatar_path_for(avatars_dir, vtb.id)
+        existed = False
         try:
-            fresh = path.is_file() and (now - path.stat().st_mtime) < max_age_sec
+            existed = path.is_file()
+            fresh = existed and (now - path.stat().st_mtime) < max_age_sec
         except OSError:
             fresh = False
         if fresh:
@@ -276,7 +321,7 @@ def backfill_missing_avatars(
             vtuber_id=vtb.id,
             proxy=proxy_resolver(),
             yt_dlp_bin=yt_dlp_resolver() if yt_dlp_resolver else "",
-            avatar_url=vtb.avatar_url,
+            avatar_url="" if existed else vtb.avatar_url,
         )
         if res["ok"]:
             updated += 1

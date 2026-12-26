@@ -1,14 +1,146 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import type { LiveEvent, SystemStatus, VideoRecord, Vtuber } from "../api/types";
 import { Icon } from "../components/Icon";
 import { MdLinearProgress } from "../components/MdLinearProgress";
 import { VideoStatusPill } from "../components/StatusPill";
+import { formatBytes } from "../theme/color";
+
+type EventCategoryFilter = "all" | "task" | "monitor" | "error";
+
+const EVENT_STAGE_NAMES: Record<string, string> = {
+  download: "下载原片",
+  ai: "AI 听译分轨",
+  colorize: "应援色分轨",
+  render: "FFmpeg 硬压",
+  post_process: "文案封面",
+  upload: "B 站投稿",
+};
+
+function describeLiveEvent(ev: LiveEvent): {
+  label: string;
+  detail: string;
+  category: "task" | "monitor" | "error" | "system";
+  tone: "primary" | "success" | "warning" | "error" | "neutral";
+} {
+  const p = ev.payload || {};
+  const vid = p.video_id != null ? `#${p.video_id}` : "";
+  const stageRaw = String(p.stage || "");
+  const stage = EVENT_STAGE_NAMES[stageRaw] || stageRaw;
+
+  switch (ev.type) {
+    case "task.started":
+      return { label: "开始执行", detail: `任务 ${vid} 进入「${stage || "处理"}」阶段`, category: "task", tone: "primary" };
+    case "task.progress": {
+      const pct = typeof p.progress_pct === "number" ? `${p.progress_pct.toFixed(1)}%` : "";
+      const line = String(p.line || p.substage || "").trim();
+      return {
+        label: stage || "执行进度",
+        detail: [vid ? `任务 ${vid}` : "", pct, line].filter(Boolean).join(" · ") || "进行中",
+        category: "task",
+        tone: "neutral",
+      };
+    }
+    case "task.completed": {
+      const bvid = p.bvid ? `（${p.bvid}）` : "";
+      return { label: "阶段完成", detail: `任务 ${vid} 完成「${stage || "处理"}」${bvid}`, category: "task", tone: "success" };
+    }
+    case "task.failed":
+      return {
+        label: "任务失败",
+        detail: `任务 ${vid}${stage ? ` [${stage}]` : ""}：${String(p.error || p.message || "执行出错")}`,
+        category: "error",
+        tone: "error",
+      };
+    case "task.cancelled":
+      return { label: "已取消", detail: `任务 ${vid} 已中止`, category: "task", tone: "neutral" };
+    case "task.paused":
+      return { label: "已暂停", detail: `任务 ${vid} 已暂停（可断点续跑）`, category: "task", tone: "warning" };
+    case "task.deferred":
+      return { label: "等待队列", detail: `任务 ${vid}：${String(p.reason || p.message || "稍后自动检测")}`, category: "task", tone: "warning" };
+    case "task.retry_scheduled":
+      return { label: "排程重试", detail: `任务 ${vid} 将于稍后自动退避重试`, category: "task", tone: "warning" };
+    case "task.auto_retried":
+      return { label: "自动重试", detail: `任务 ${vid} 开始自动重试`, category: "task", tone: "primary" };
+    case "upload.auto_skipped":
+      return { label: "跳过自动投稿", detail: `任务 ${vid}：${String(p.reason || "未满足自动投稿条件")}`, category: "task", tone: "warning" };
+    case "monitor.polled": {
+      const disc = p.discovered as Record<string, string[]> | undefined;
+      const count = disc
+        ? Object.values(disc).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+        : 0;
+      const src = String(p.source || "");
+      const srcLabel =
+        src === "startup"
+          ? "启动自动追更"
+          : src === "manual_url" || src === "manual_url_requeue"
+            ? "手动添加链接"
+            : src === "single_channel"
+              ? "单频道追更"
+              : "频道追更";
+      return {
+        label: srcLabel,
+        detail: count > 0 ? `发现 ${count} 条新视频已入队` : p.video_id ? `已入队 ${p.video_id}` : "暂无新更新",
+        category: "monitor",
+        tone: count > 0 ? "success" : "neutral",
+      };
+    }
+    case "monitor.poll_error":
+      return {
+        label: "追更异常",
+        detail: String(p.error || "追更请求失败"),
+        category: "error",
+        tone: "error",
+      };
+    case "storage.cleaned": {
+      const freed = typeof p.freed_bytes === "number" ? formatBytes(p.freed_bytes) : "";
+      const cnt = Array.isArray(p.cleaned_video_ids) ? p.cleaned_video_ids.length : 0;
+      return {
+        label: "存储清理",
+        detail: freed ? `已释放 ${freed}（${cnt} 条记录）` : "已完成磁盘回收",
+        category: "system",
+        tone: "success",
+      };
+    }
+    case "vtuber.avatar_updated":
+      return { label: "头像同步", detail: `VTB #${p.vtuber_id ?? ""} 头像已缓存`, category: "monitor", tone: "neutral" };
+    case "worker.state":
+      return {
+        label: "队列状态",
+        detail: p.action === "priority" ? `已调整任务 ${vid} 处理优先级` : p.paused ? "任务队列已暂停" : "任务队列已恢复",
+        category: "task",
+        tone: "neutral",
+      };
+    case "worker.recovered":
+      return { label: "重启恢复", detail: "已自动恢复上次未完成的排队任务", category: "system", tone: "warning" };
+    case "tools.install":
+      return { label: "下载工具", detail: `${String(p.tool_id || "")}：${String(p.message || "")}`, category: "system", tone: "primary" };
+    case "tools.installed":
+      return { label: "工具就绪", detail: `${String(p.tool_id || "")} 安装完成`, category: "system", tone: "success" };
+    case "tools.install_failed":
+      return { label: "工具下载失败", detail: `${String(p.tool_id || "")}：${String(p.error || "")}`, category: "error", tone: "error" };
+    case "app.update_status":
+      return {
+        label: "软件更新",
+        detail: String(p.message || p.error || p.state || ""),
+        category: p.state === "error" ? "error" : "system",
+        tone: p.state === "error" ? "error" : "primary",
+      };
+    default:
+      return {
+        label: ev.type,
+        detail: JSON.stringify(p),
+        category: "system",
+        tone: "neutral",
+      };
+  }
+}
 
 interface Props {
   system: SystemStatus | null;
   videos: VideoRecord[];
   vtubers: Vtuber[];
   events: LiveEvent[];
+  onClearEvents?: () => void;
   onOpenReview: (videoId: number) => void;
   onAddVideoUrl: () => void;
   onNavigate: (
@@ -22,11 +154,28 @@ export const DashboardPage: React.FC<Props> = ({
   videos,
   vtubers,
   events,
+  onClearEvents,
   onOpenReview,
   onAddVideoUrl,
   onNavigate,
   onTogglePause,
 }) => {
+  const [eventFilter, setEventFilter] = useState<EventCategoryFilter>("all");
+  const formattedEvents = useMemo(
+    () =>
+      events
+        .slice(-60)
+        .reverse()
+        .map((ev) => ({ raw: ev, ...describeLiveEvent(ev) })),
+    [events]
+  );
+  const visibleEvents = useMemo(
+    () =>
+      eventFilter === "all"
+        ? formattedEvents
+        : formattedEvents.filter((item) => item.category === eventFilter),
+    [formattedEvents, eventFilter]
+  );
   const stages = [
     { key: "download", label: "1. 下载原片" },
     { key: "ai", label: system?.engine_backend === "finesub" ? "2. FineSub AI 听译" : "2. Nonoka AI 听译" },
@@ -331,26 +480,75 @@ export const DashboardPage: React.FC<Props> = ({
 
           {hasLiveEvents && (
             <div className="md-card md-card-reveal">
-              <div className="md-row-between" style={{ marginBottom: 12 }}>
-                <h3 className="md-card-title">实时运行事件流</h3>
-                <span className="md-status-pill primary">
-                  <span className="md-status-dot live" />
-                  WebSocket
-                </span>
-              </div>
-              <div className="md-log-box">
-                {events
-                  .slice(-40)
-                  .reverse()
-                  .map((ev, idx) => (
-                    <div key={`${ev.timestamp}-${idx}`} style={{ wordBreak: "break-all" }}>
-                      <span style={{ opacity: 0.55 }} className="tabular-nums">
-                        [{ev.timestamp.slice(11, 19)}]{" "}
-                      </span>
-                      <strong style={{ color: "var(--md-sys-color-primary)" }}>{ev.type}</strong>{" "}
-                      <span style={{ opacity: 0.85 }}>{JSON.stringify(ev.payload)}</span>
-                    </div>
+              <div className="md-row-between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
+                <div className="md-row" style={{ gap: 8 }}>
+                  <h3 className="md-card-title" style={{ margin: 0 }}>实时运行事件流</h3>
+                  <span className="md-status-pill primary" style={{ height: 22, fontSize: 11, padding: "0 8px" }}>
+                    <span className="md-status-dot live" />
+                    实时
+                  </span>
+                </div>
+                <div className="md-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {(
+                    [
+                      ["all", "全部"],
+                      ["task", "任务"],
+                      ["monitor", "追更"],
+                      ["error", "异常"],
+                    ] as const
+                  ).map(([id, text]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={eventFilter === id}
+                      className={`md-chip ${eventFilter === id ? "selected" : ""}`}
+                      style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                      onClick={() => setEventFilter(id)}
+                    >
+                      {text}
+                    </button>
                   ))}
+                  {onClearEvents && (
+                    <button
+                      type="button"
+                      className="md-btn text sm"
+                      style={{ height: 26, padding: "0 8px", fontSize: 12 }}
+                      onClick={onClearEvents}
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="md-log-box" style={{ fontFamily: "var(--md-sys-font-sans)", gap: 6 }}>
+                {visibleEvents.length === 0 ? (
+                  <div className="md-card-subtitle" style={{ padding: 12, textAlign: "center" }}>
+                    当前筛选下暂无事件记录
+                  </div>
+                ) : (
+                  visibleEvents.map((item, idx) => (
+                    <div
+                      key={`${item.raw.timestamp}-${idx}`}
+                      className="md-row"
+                      style={{ gap: 8, alignItems: "flex-start", fontSize: 12.5, lineHeight: 1.45 }}
+                      title={`${item.raw.type} ${JSON.stringify(item.raw.payload)}`}
+                    >
+                      <span
+                        className="tabular-nums"
+                        style={{ opacity: 0.55, fontFamily: "var(--md-sys-font-mono)", fontSize: 11.5, flexShrink: 0 }}
+                      >
+                        {item.raw.timestamp.slice(11, 19)}
+                      </span>
+                      <span
+                        className={`md-status-pill ${item.tone}`}
+                        style={{ height: 20, fontSize: 11, padding: "0 7px", flexShrink: 0 }}
+                      >
+                        {item.label}
+                      </span>
+                      <span style={{ wordBreak: "break-word", flex: 1, minWidth: 0 }}>{item.detail}</span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}

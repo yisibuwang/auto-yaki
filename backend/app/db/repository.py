@@ -93,6 +93,10 @@ class Repository:
             bili_season_id=row["bili_season_id"] if "bili_season_id" in keys else None,
             bili_section_id=row["bili_section_id"] if "bili_section_id" in keys else None,
             max_auto_duration_sec=row["max_auto_duration_sec"],
+            min_auto_duration_sec=int(row["min_auto_duration_sec"]) if "min_auto_duration_sec" in keys else 0,
+            skip_shorts=bool(row["skip_shorts"]) if "skip_shorts" in keys else False,
+            title_include_keywords=row["title_include_keywords"] if "title_include_keywords" in keys else "",
+            title_exclude_keywords=row["title_exclude_keywords"] if "title_exclude_keywords" in keys else "",
             long_video_policy=row["long_video_policy"],
             allow_repost_confirmed=bool(row["allow_repost_confirmed"]),
             keep_forever=bool(row["keep_forever"]),
@@ -117,10 +121,12 @@ class Repository:
                     name, channel_id, channel_url, platform, primary_color, secondary_color,
                     knowledge_subject, badge_text, bili_tid, bili_tags_json,
                     bili_season_id, bili_section_id,
-                    max_auto_duration_sec, long_video_policy, allow_repost_confirmed,
+                    max_auto_duration_sec, min_auto_duration_sec, skip_shorts,
+                    title_include_keywords, title_exclude_keywords,
+                    long_video_policy, allow_repost_confirmed,
                     keep_forever, enabled, publish_template_id, avatar_url, auto_upload,
                     aliases, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -136,6 +142,10 @@ class Repository:
                     data.bili_season_id,
                     data.bili_section_id,
                     data.max_auto_duration_sec,
+                    data.min_auto_duration_sec,
+                    int(data.skip_shorts),
+                    data.title_include_keywords,
+                    data.title_exclude_keywords,
                     data.long_video_policy,
                     int(data.allow_repost_confirmed),
                     int(data.keep_forever),
@@ -178,7 +188,7 @@ class Repository:
             if key == "bili_tags":
                 assignments.append("bili_tags_json = ?")
                 values.append(json.dumps(value, ensure_ascii=False))
-            elif key in {"allow_repost_confirmed", "keep_forever", "enabled", "auto_upload"}:
+            elif key in {"allow_repost_confirmed", "keep_forever", "enabled", "auto_upload", "skip_shorts"}:
                 assignments.append(f"{key} = ?")
                 values.append(int(bool(value)))
             else:
@@ -188,6 +198,24 @@ class Repository:
         values.append(utc_now_iso())
         values.append(vtuber_id)
         with self.db.transaction() as conn:
+            cur_row = conn.execute(
+                "SELECT min_auto_duration_sec, max_auto_duration_sec FROM vtubers WHERE id = ?",
+                (vtuber_id,),
+            ).fetchone()
+            if cur_row is None:
+                return None
+            eff_min = int(
+                fields["min_auto_duration_sec"]
+                if fields.get("min_auto_duration_sec") is not None
+                else cur_row["min_auto_duration_sec"]
+            )
+            eff_max = int(
+                fields["max_auto_duration_sec"]
+                if fields.get("max_auto_duration_sec") is not None
+                else cur_row["max_auto_duration_sec"]
+            )
+            if eff_min > 0 and eff_min > eff_max:
+                raise ValueError("最短自动收录时长（秒）不能大于自动压制时长上限（秒）")
             conn.execute(f"UPDATE vtubers SET {', '.join(assignments)} WHERE id = ?", tuple(values))
             row = conn.execute("SELECT * FROM vtubers WHERE id = ?", (vtuber_id,)).fetchone()
         return self._row_to_vtuber(row) if row else None
@@ -271,6 +299,7 @@ class Repository:
             nonoka_task_sig=row["nonoka_task_sig"] if "nonoka_task_sig" in keys else "",
             bvid=row["bvid"],
             keep_forever=bool(row["keep_forever"]),
+            priority=int(row["priority"]) if "priority" in keys else 0,
             cooldown_until=row["cooldown_until"],
             retry_count=int(row["retry_count"]) if "retry_count" in keys else 0,
             next_retry_at=row["next_retry_at"] if "next_retry_at" in keys else "",
@@ -363,9 +392,28 @@ class Repository:
         placeholders = ",".join("?" for _ in statuses)
         with self.db.read() as conn:
             row = conn.execute(
-                f"SELECT * FROM videos WHERE status IN ({placeholders}) ORDER BY id ASC LIMIT 1",
+                f"SELECT * FROM videos WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC LIMIT 1",
                 tuple(s.value for s in statuses),
             ).fetchone()
+        return self._row_to_video(row) if row else None
+
+    def set_video_priority(self, row_id: int, *, pinned: bool = True) -> VideoRecord | None:
+        """Promote a queued video ahead of other queued tasks (`pinned=True`) or clear its boost."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM videos WHERE id = ?", (row_id,)).fetchone()
+            if exists is None:
+                return None
+            if pinned:
+                max_row = conn.execute("SELECT COALESCE(MAX(priority), 0) AS mp FROM videos").fetchone()
+                next_prio = int(max_row["mp"] or 0) + 1
+            else:
+                next_prio = 0
+            conn.execute(
+                "UPDATE videos SET priority = ?, updated_at = ? WHERE id = ?",
+                (next_prio, now, row_id),
+            )
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (row_id,)).fetchone()
         return self._row_to_video(row) if row else None
 
     def promote_ready_cooldowns(self, now_iso: str | None = None) -> int:
@@ -423,6 +471,7 @@ class Repository:
             "nonoka_task_sig",
             "bvid",
             "keep_forever",
+            "priority",
             "cooldown_until",
             "retry_count",
             "next_retry_at",
@@ -618,6 +667,24 @@ class Repository:
             )
             for r in rows
         ]
+
+    def get_voiceprint(self, voiceprint_id: int) -> VoiceprintRecord | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT id, vtuber_id, sample_path, length(embedding_blob) AS blob_len, model_version, created_at "
+                "FROM voiceprints WHERE id = ?",
+                (voiceprint_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return VoiceprintRecord(
+            id=row["id"],
+            vtuber_id=row["vtuber_id"],
+            sample_path=row["sample_path"],
+            model_version=row["model_version"],
+            dim=int(row["blob_len"] or 0) // 4,
+            created_at=row["created_at"],
+        )
 
     def delete_voiceprint(self, voiceprint_id: int) -> bool:
         with self.db.transaction() as conn:

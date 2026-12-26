@@ -14,6 +14,9 @@ import copy
 import hashlib
 import json
 import math
+import os
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -123,6 +126,20 @@ def src_to_out(pieces: Sequence[tuple[float, float]], t: float) -> float:
     return acc
 
 
+def out_to_src(pieces: Sequence[tuple[float, float]], out_t: float) -> float:
+    """Inverse mapping from cut output time back to original source-media time."""
+    target = max(0.0, float(out_t or 0.0))
+    if not pieces:
+        return target
+    acc = 0.0
+    for t0, t1 in pieces:
+        span = max(0.0, float(t1) - float(t0))
+        if target <= acc + span:
+            return round(float(t0) + (target - acc), 3)
+        acc += span
+    return round(float(pieces[-1][1]), 3)
+
+
 def remap_document_for_pieces(
     document: Mapping[str, Any],
     pieces: Sequence[tuple[float, float]],
@@ -138,10 +155,14 @@ def remap_document_for_pieces(
     def _remap_segs(segs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for seg in segs or ():
+            if not isinstance(seg, Mapping):
+                continue
             try:
                 t0 = float(seg.get("t0", 0.0))
                 t1 = float(seg.get("t1", t0))
             except (TypeError, ValueError):
+                continue
+            if not (_is_finite(t0) and _is_finite(t1)):
                 continue
             nt0 = src_to_out(pieces, t0)
             nt1 = src_to_out(pieces, t1)
@@ -162,6 +183,32 @@ def remap_document_for_pieces(
         if t_copy["segs"]:
             new_tracks.append(t_copy)
     remapped["tracks"] = new_tracks
+    if isinstance(document.get("effects"), list):
+        remapped_effects: list[dict[str, Any]] = []
+        for eff in document.get("effects") or []:
+            if not isinstance(eff, Mapping):
+                continue
+            if "t0" in eff or "t1" in eff:
+                try:
+                    e0 = float(eff.get("t0", 0.0))
+                    e1 = float(eff.get("t1", e0))
+                except (TypeError, ValueError):
+                    continue
+                if not (_is_finite(e0) and _is_finite(e1)):
+                    continue
+                ne0 = src_to_out(pieces, e0)
+                ne1 = src_to_out(pieces, e1)
+                if "t1" in eff and (ne1 - ne0) <= 0.02:
+                    continue
+                e_copy = copy.deepcopy(dict(eff))
+                if "t0" in e_copy:
+                    e_copy["t0"] = round(ne0, 3)
+                if "t1" in e_copy:
+                    e_copy["t1"] = round(ne1, 3)
+                remapped_effects.append(e_copy)
+            else:
+                remapped_effects.append(copy.deepcopy(dict(eff)))
+        remapped["effects"] = remapped_effects
     return remapped
 
 
@@ -223,7 +270,12 @@ def read_nonoka_video_edit_pieces(
     raw_pieces = edit.get("pieces")
     if not isinstance(raw_pieces, list) or not raw_pieces:
         return []
-    entry_dur = float(duration_sec or entry.get("duration") or 0.0)
+    # Prefer Nonoka library.json's exact float duration over integer-rounded DB duration_sec
+    try:
+        lib_dur = float(entry.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        lib_dur = 0.0
+    entry_dur = lib_dur if (math.isfinite(lib_dur) and lib_dur > 0.0) else float(duration_sec or 0.0)
     normalized = normalize_pieces(raw_pieces, entry_dur)
     return join_pieces(normalized, entry_dur)
 
@@ -243,9 +295,27 @@ def read_nonoka_disk_document(nonoka_data_dir: str | Path | None, media_id: str)
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    text = json.dumps(dict(payload), ensure_ascii=False, indent=2)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        last_exc: OSError | None = None
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.04 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -279,17 +349,27 @@ def write_recolor_request(work_dir: Path, mode: str) -> None:
     _atomic_write_json(work_dir / RECOLOR_REQUEST_FILE, {"mode": clean_mode})
 
 
-def consume_recolor_request(work_dir: Path) -> str:
-    req_path = work_dir / RECOLOR_REQUEST_FILE
-    data = _read_json_dict(req_path)
-    try:
-        req_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+def read_recolor_request(work_dir: Path) -> str:
+    """Non-destructively read the pending recolor mode without deleting `.recolor_request.json`."""
+    data = _read_json_dict(work_dir / RECOLOR_REQUEST_FILE)
     if not data:
         return "auto"
     mode = str(data.get("mode") or "auto").strip().lower()
     return mode if mode in {"auto", "sync_nonoka", "force_recolor"} else "auto"
+
+
+def clear_recolor_request(work_dir: Path) -> None:
+    """Remove `.recolor_request.json` once Stage 3 colorization succeeds."""
+    try:
+        (work_dir / RECOLOR_REQUEST_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def consume_recolor_request(work_dir: Path) -> str:
+    mode = read_recolor_request(work_dir)
+    clear_recolor_request(work_dir)
+    return mode
 
 
 def inspect_nonoka_sync_status(
@@ -321,11 +401,20 @@ def inspect_nonoka_sync_status(
     if lib_entry is None and nonoka_doc is None:
         return empty_res
 
-    src_dur = float(source_duration_sec or (lib_entry.get("duration") if lib_entry else 0.0) or 0.0)
+    try:
+        lib_dur = float(lib_entry.get("duration") or 0.0) if lib_entry else 0.0
+    except (TypeError, ValueError):
+        lib_dur = 0.0
+    src_dur = lib_dur if (math.isfinite(lib_dur) and lib_dur > 0.0) else float(source_duration_sec or 0.0)
     pieces = read_nonoka_video_edit_pieces(nonoka_data_dir, media_id, duration_sec=src_dur)
     cur_pieces_hash = compute_pieces_hash(pieces)
     cur_doc_hash = compute_document_hash(nonoka_doc)
-    cur_doc_rev = int(nonoka_doc["rev"]) if (nonoka_doc and nonoka_doc.get("rev") is not None) else None
+    cur_doc_rev: int | None = None
+    if nonoka_doc and nonoka_doc.get("rev") is not None:
+        try:
+            cur_doc_rev = int(nonoka_doc["rev"])
+        except (TypeError, ValueError):
+            cur_doc_rev = None
 
     state = load_render_sync_state(work_dir)
     rendered_doc_rev: int | None = None

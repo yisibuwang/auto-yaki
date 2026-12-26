@@ -59,6 +59,12 @@ def pick_local_file(*, kind: str = "video") -> str:
     buf = ctypes.create_unicode_buffer(4096)
     ofn = _OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(_OPENFILENAMEW)
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow() or ctypes.windll.user32.GetActiveWindow()
+        if hwnd:
+            ofn.hwndOwner = hwnd
+    except Exception:  # noqa: BLE001
+        pass
     ofn.lpstrFilter = file_filter
     ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
     ofn.nMaxFile = len(buf)
@@ -69,5 +75,19 @@ def pick_local_file(*, kind: str = "video") -> str:
     get_open_file_name.argtypes = [ctypes.POINTER(_OPENFILENAMEW)]
     get_open_file_name.restype = wintypes.BOOL
 
-    ok = get_open_file_name(ctypes.byref(ofn))
-    return buf.value.strip() if ok else ""
+    # Initialize COM STA on FastAPI worker thread for Explorer shell extensions inside the dialog
+    coinit_ok = False
+    try:
+        hr = ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        coinit_ok = hr in (0, 1)  # S_OK or S_FALSE
+    except Exception:  # noqa: BLE001
+        coinit_ok = False
+    try:
+        ok = get_open_file_name(ctypes.byref(ofn))
+        return buf.value.strip() if ok else ""
+    finally:
+        if coinit_ok:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass

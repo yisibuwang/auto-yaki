@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from ..adapters.base import SubtitleEngineAdapter
+
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
 
 _WINDOWS_CJK_FONTS = (
     r"C:\Windows\Fonts\msyhbd.ttc",
@@ -30,10 +34,13 @@ class MetadataResult(BaseModel):
 
 
 def parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
-    cleaned = hex_color.strip().lstrip("#")
+    cleaned = (hex_color or "").strip().lstrip("#")
     if len(cleaned) != 6:
         return (255, 126, 182)
-    return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+    try:
+        return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+    except ValueError:
+        return (255, 126, 182)
 
 
 def contrasting_text_color(rgb: tuple[int, int, int]) -> tuple[int, int, int, int]:
@@ -53,6 +60,29 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _atomic_save_jpeg(image: Image.Image, output_image: Path, *, quality: int = 92) -> None:
+    tmp = output_image.with_name(f".{output_image.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        image.convert("RGB").save(tmp, format="JPEG", quality=quality, optimize=True)
+        last_exc: OSError | None = None
+        for attempt in range(5):
+            try:
+                tmp.replace(output_image)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.04 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def render_cover_badge(
     source_image: Path,
     output_image: Path,
@@ -70,7 +100,11 @@ def render_cover_badge(
     output_image.parent.mkdir(parents=True, exist_ok=True)
 
     with Image.open(source_image) as im:
-        base = im.convert("RGBA")
+        transposed = ImageOps.exif_transpose(im)
+        rgba_src = transposed.convert("RGBA")
+        # Composite onto an opaque dark backdrop so transparent PNG/WebP covers never turn muddy in JPEG
+        backdrop = Image.new("RGBA", rgba_src.size, (18, 18, 22, 255))
+        base = Image.alpha_composite(backdrop, rgba_src)
         target_w, target_h = 1280, 720
         src_ratio = base.width / max(1, base.height)
         target_ratio = target_w / target_h
@@ -88,20 +122,39 @@ def render_cover_badge(
 
         label = (badge_text or "").strip()
         if not label:
-            base.convert("RGB").save(output_image, format="JPEG", quality=92, optimize=True)
+            _atomic_save_jpeg(base, output_image)
             return output_image
 
         overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        font = _load_font(44)
+        margin = 32
+        pad_x, pad_y = 28, 16
+        max_pill_w = target_w - margin * 2
+        max_text_w = max(120, max_pill_w - pad_x * 2)
+
+        font_size = 44
+        font = _load_font(font_size)
         bbox = draw.textbbox((0, 0), label, font=font)
         text_w = bbox[2] - bbox[0]
+        while text_w > max_text_w and font_size > 22:
+            font_size -= 4
+            font = _load_font(font_size)
+            bbox = draw.textbbox((0, 0), label, font=font)
+            text_w = bbox[2] - bbox[0]
+        if text_w > max_text_w and len(label) > 2:
+            trimmed = label
+            while len(trimmed) > 2:
+                trimmed = trimmed[:-1]
+                cand = f"{trimmed}…"
+                bbox = draw.textbbox((0, 0), cand, font=font)
+                if (bbox[2] - bbox[0]) <= max_text_w:
+                    label = cand
+                    text_w = bbox[2] - bbox[0]
+                    break
         text_h = bbox[3] - bbox[1]
 
-        pad_x, pad_y = 28, 16
-        pill_w = text_w + pad_x * 2
+        pill_w = min(max_pill_w, text_w + pad_x * 2)
         pill_h = text_h + pad_y * 2
-        margin = 32
 
         if position == "top-right":
             x0, y0 = target_w - margin - pill_w, margin
@@ -131,8 +184,8 @@ def render_cover_badge(
         fg = contrasting_text_color(rgb)
         draw.text((x0 + pad_x - bbox[0], y0 + pad_y - bbox[1]), label, font=font, fill=fg)
 
-        composited = Image.alpha_composite(base, overlay).convert("RGB")
-        composited.save(output_image, format="JPEG", quality=92, optimize=True)
+        composited = Image.alpha_composite(base, overlay)
+        _atomic_save_jpeg(composited, output_image)
     return output_image
 
 
@@ -154,6 +207,11 @@ def _normalize_date(published_at: str) -> str:
     return raw
 
 
+def _render_safe_template(tpl: str, mapping: dict[str, str]) -> str:
+    """Safely substitute known `{placeholder}` tokens without crashing on literal braces."""
+    return _PLACEHOLDER_RE.sub(lambda m: mapping[m.group(1)] if m.group(1) in mapping else m.group(0), tpl)
+
+
 def build_compliant_title(
     translated_title: str,
     *,
@@ -164,33 +222,35 @@ def build_compliant_title(
     author: str = "",
     published_at: str = "",
 ) -> str:
-    cleaned_zh = translated_title.strip().replace("\n", " ")
-    cleaned_orig = (orig_title or translated_title).strip().replace("\n", " ")
+    cleaned_zh = translated_title.strip().replace("\r", " ").replace("\n", " ")
+    cleaned_orig = (orig_title or translated_title).strip().replace("\r", " ").replace("\n", " ")
     vtb = vtuber_name.strip()
     pref = prefix.strip()
 
     if title_template.strip():
+        eff_title_zh = cleaned_zh or cleaned_orig
+        # Avoid duplicating `{prefix}` when the translated title already starts with `prefix`
+        if pref and "{prefix}" in title_template and eff_title_zh.startswith(pref):
+            eff_title_zh = eff_title_zh[len(pref) :].strip()
+        norm_date = _normalize_date(published_at)
         mapping = {
             "prefix": pref,
             "vtuber_name": vtb or author.strip(),
-            "title_zh": cleaned_zh or cleaned_orig,
+            "title_zh": eff_title_zh,
             "orig_title": cleaned_orig,
             "author": author.strip() or vtb,
-            "date": _normalize_date(published_at),
+            "date": norm_date,
+            "published_at": published_at.strip() or norm_date,
         }
-        try:
-            # Avoid duplicating `{vtuber_name}｜` if `{title_zh}` already contains it
-            tpl_str = title_template
-            if mapping["vtuber_name"] and mapping["vtuber_name"] in mapping["title_zh"]:
-                tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
-            elif not mapping["vtuber_name"]:
-                tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
-            rendered = tpl_str.format_map(mapping).strip()
-            rendered = rendered.replace("｜｜", "｜").strip("｜| ")
-            if rendered:
-                return rendered[:80]
-        except Exception:  # noqa: BLE001 - safe fallback below
-            pass
+        tpl_str = title_template
+        if mapping["vtuber_name"] and mapping["vtuber_name"] in mapping["title_zh"]:
+            tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
+        elif not mapping["vtuber_name"]:
+            tpl_str = tpl_str.replace("{vtuber_name}｜", "").replace("{vtuber_name}|", "")
+        rendered = _render_safe_template(tpl_str, mapping).strip()
+        rendered = rendered.replace("｜｜", "｜").strip("｜| ")
+        if rendered:
+            return rendered[:80]
 
     cleaned = cleaned_zh
     if pref and not cleaned.startswith(pref):
@@ -211,40 +271,66 @@ def build_compliant_description(
     vtuber_name: str = "",
     desc_template: str = "",
 ) -> str:
-    if desc_template.strip():
-        mapping = {
-            "summary": summary_zh.strip(),
-            "orig_title": orig_title,
-            "author": author or vtuber_name,
-            "published_at": published_at,
-            "source_url": source_url,
-            "vtuber_name": vtuber_name or author,
-        }
-        try:
-            rendered = desc_template.format_map(mapping).strip()
-            if source_url and source_url not in rendered:
-                rendered = f"{rendered}\n原链接：{source_url}"
-            return rendered[:2000]
-        except Exception:  # noqa: BLE001 - fall back to default template on bad format braces
-            pass
+    max_len = 2000
+    clean_summary = summary_zh.strip()
+    source_tail = f"\n原链接：{source_url}" if source_url else ""
 
-    lines = []
-    if summary_zh.strip():
-        lines.append(summary_zh.strip())
-        lines.append("")
-    lines.extend(
-        [
-            "──────── 原视频信息 ────────",
-            f"原标题：{orig_title}",
-            f"原作者：{author}" if author else "",
-            f"发布时间：{published_at}" if published_at else "",
-            f"原链接：{source_url}",
-            "",
-            "※ 声明：本视频为转载搬运，字幕由 AI 辅助听译与自动分色生成，非人工精翻；如有错漏欢迎在评论区或弹幕指正。",
-        ]
-    )
-    text = "\n".join(line for line in lines if line is not None)
-    return text[:2000]
+    if desc_template.strip():
+        norm_date = _normalize_date(published_at)
+
+        def _render_tpl(sum_text: str) -> str:
+            mapping = {
+                "summary": sum_text,
+                "orig_title": orig_title,
+                "author": author or vtuber_name,
+                "published_at": published_at,
+                "date": norm_date,
+                "source_url": source_url,
+                "vtuber_name": vtuber_name or author,
+            }
+            return _render_safe_template(desc_template, mapping).strip()
+
+        rendered = _render_tpl(clean_summary)
+        if len(rendered) > max_len and "{summary}" in desc_template and clean_summary:
+            overhead = len(_render_tpl(""))
+            budget = max(0, max_len - overhead - (len(source_tail) if source_url and source_url not in rendered else 0))
+            trimmed = (clean_summary[: max(0, budget - 1)] + "…") if budget > 1 else ""
+            rendered = _render_tpl(trimmed)
+        if source_url and source_url not in rendered:
+            if len(rendered) + len(source_tail) > max_len:
+                keep = max(0, max_len - len(source_tail))
+                rendered = rendered[:keep].rstrip()
+            rendered = f"{rendered}{source_tail}"
+        elif len(rendered) > max_len:
+            if source_url and source_url not in rendered[:max_len]:
+                keep = max(0, max_len - len(source_tail))
+                rendered = rendered[:keep].rstrip() + source_tail
+            else:
+                rendered = rendered[:max_len]
+        return rendered[:max_len]
+
+    footer_lines = [
+        "──────── 原视频信息 ────────",
+        f"原标题：{orig_title}",
+        f"原作者：{author}" if author else "",
+        f"发布时间：{published_at}" if published_at else "",
+        f"原链接：{source_url}",
+        "",
+        "※ 声明：本视频为转载搬运，字幕由 AI 辅助听译与自动分色生成，非人工精翻；如有错漏欢迎在评论区或弹幕指正。",
+    ]
+    footer = "\n".join(line for line in footer_lines if line is not None)
+    if clean_summary:
+        budget = max_len - len(footer) - 2
+        if budget > 0:
+            if len(clean_summary) > budget:
+                sum_part = clean_summary[: max(0, budget - 1)].rstrip() + "…" if budget > 1 else clean_summary[:budget]
+            else:
+                sum_part = clean_summary
+            return f"{sum_part}\n\n{footer}"[:max_len]
+    if len(footer) > max_len and source_url and source_url not in footer[:max_len]:
+        keep = max(0, max_len - len(source_tail))
+        return (footer[:keep].rstrip() + source_tail)[:max_len]
+    return footer[:max_len]
 
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
@@ -268,16 +354,20 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
             return parsed
     except json.JSONDecodeError:
         pass
-    # 3) Fallback to outer `{ ... }` span
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end > start:
+    # 3) Incremental JSONDecoder scan (handles multiple `{...}` spans in surrounding prose)
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = raw.find("{", idx)
+        if pos == -1:
+            break
         try:
-            parsed = json.loads(raw[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
+            obj, _end = decoder.raw_decode(raw, pos)
+            if isinstance(obj, dict):
+                return obj
+        except (json.JSONDecodeError, ValueError):
             pass
+        idx = pos + 1
     return None
 
 
@@ -320,11 +410,14 @@ def translate_metadata(
             content = str(resp.get("content") or "").strip()
             parsed = extract_json_object(content)
             if isinstance(parsed, dict):
-                if parsed.get("title_zh"):
-                    translated_title = str(parsed["title_zh"])
-                if parsed.get("summary_zh"):
-                    summary_zh = str(parsed["summary_zh"])
-                used_llm = True
+                got_title = parsed.get("title_zh")
+                got_summary = parsed.get("summary_zh")
+                if isinstance(got_title, str) and got_title.strip():
+                    translated_title = got_title.strip()
+                    used_llm = True
+                if isinstance(got_summary, str) and got_summary.strip():
+                    summary_zh = got_summary.strip()
+                    used_llm = True
         except Exception:  # noqa: BLE001 - safe fallback to original title
             pass
 

@@ -77,6 +77,10 @@ const EMPTY_FORM = {
   bili_season_id: null as number | null,
   bili_section_id: null as number | null,
   max_auto_duration_min: 45,
+  min_auto_duration_sec: 0,
+  skip_shorts: false,
+  title_include_keywords: "",
+  title_exclude_keywords: "",
   long_video_policy: "subtitle_only" as "subtitle_only" | "skip" | "full",
   allow_repost_confirmed: true,
   keep_forever: false,
@@ -130,7 +134,9 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         setPartitions(parts);
         setTemplates(tpls);
       })
-      .catch(() => {});
+      .catch((err) => {
+        onToast(`加载 B 站分区/发布模板失败：${err instanceof Error ? err.message : String(err)}`);
+      });
     loadSeasons();
   }, []);
 
@@ -186,6 +192,10 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
       bili_season_id: v.bili_season_id ?? null,
       bili_section_id: v.bili_section_id ?? null,
       max_auto_duration_min: Math.round(v.max_auto_duration_sec / 60),
+      min_auto_duration_sec: v.min_auto_duration_sec ?? 0,
+      skip_shorts: Boolean(v.skip_shorts),
+      title_include_keywords: v.title_include_keywords || "",
+      title_exclude_keywords: v.title_exclude_keywords || "",
       long_video_policy: v.long_video_policy,
       allow_repost_confirmed: v.allow_repost_confirmed,
       keep_forever: v.keep_forever,
@@ -229,9 +239,13 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         `解析成功：${res.name || res.channel_id}${res.avatar_url ? "（已获取频道头像）" : ""}`
       );
     } catch (err) {
-      onToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
+      if (sheetSessionRef.current === sess) {
+        onToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setResolving(false);
+      if (sheetSessionRef.current === sess) {
+        setResolving(false);
+      }
     }
   };
 
@@ -328,49 +342,62 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
     let vname = form.name.trim();
     let avatarUrl = form.avatar_url.trim();
 
-    // Auto-resolve transparently if user pasted a URL/@handle and clicked Save directly
-    if (!cid && form.channel_input.trim()) {
-      setSaving(true);
-      try {
-        const res = await api.resolveYoutubeChannel(form.channel_input.trim());
-        cid = res.channel_id;
-        curl = res.channel_url;
-        if (!vname && res.name) vname = res.name;
-        if (!avatarUrl && res.avatar_url) avatarUrl = res.avatar_url;
-      } catch (err) {
-        setSaving(false);
-        onToast(`自动解析频道链接失败：${err instanceof Error ? err.message : String(err)}`);
-        return;
-      }
-    }
-
-    if (!vname || !cid) {
-      onToast("请填写 VTB 名称并粘贴 YouTube 频道链接（或点击自动解析）");
-      return;
-    }
-
-    const normColor = (raw: string): string | null => {
-      const trimmed = raw.trim();
-      const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
-      return /^#[0-9A-Fa-f]{6}$/.test(withHash) ? withHash.toUpperCase() : null;
-    };
-    const safePrimary = normColor(form.primary_color);
-    const safeSecondary = normColor(form.secondary_color);
-    if (!safePrimary || !safeSecondary) {
-      onToast("应援色格式无效，请填写 6 位十六进制色值（例如 #FF7EB6）");
-      return;
-    }
-
     setSaving(true);
     try {
+      // Auto-resolve transparently if user pasted a URL/@handle and clicked Save directly
+      if (!cid && form.channel_input.trim()) {
+        try {
+          const res = await api.resolveYoutubeChannel(form.channel_input.trim());
+          cid = res.channel_id;
+          curl = res.channel_url;
+          if (!vname && res.name) vname = res.name;
+          if (!avatarUrl && res.avatar_url) avatarUrl = res.avatar_url;
+          setForm((prev) => ({
+            ...prev,
+            channel_id: cid,
+            channel_url: curl,
+            name: vname || prev.name,
+            avatar_url: avatarUrl || prev.avatar_url,
+          }));
+        } catch (err) {
+          onToast(`自动解析频道链接失败：${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
+
+      if (!vname || !cid) {
+        onToast("请填写 VTB 名称并粘贴 YouTube 频道链接（或点击自动解析）");
+        return;
+      }
+
+      const normColor = (raw: string): string | null => {
+        const trimmed = raw.trim();
+        const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+        return /^#[0-9A-Fa-f]{6}$/.test(withHash) ? withHash.toUpperCase() : null;
+      };
+      const safePrimary = normColor(form.primary_color);
+      const safeSecondary = normColor(form.secondary_color);
+      if (!safePrimary || !safeSecondary) {
+        onToast("应援色格式无效，请填写 6 位十六进制色值（例如 #FF7EB6）");
+        return;
+      }
+
+      const safeMin =
+        Number.isFinite(form.max_auto_duration_min) && form.max_auto_duration_min > 0
+          ? form.max_auto_duration_min
+          : 45;
+      const safeMaxSec = Math.max(60, Math.round(safeMin * 60));
+      const safeMinSec = Math.max(0, Math.min(86400, Math.round(Number(form.min_auto_duration_sec) || 0)));
+      if (safeMinSec > 0 && safeMinSec > safeMaxSec) {
+        onToast(`最短收录时长（${safeMinSec} 秒）不能大于自动压制时长上限（${safeMaxSec} 秒）`);
+        return;
+      }
+
       const tags = form.bili_tags_text
         .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
       const url = curl || `https://www.youtube.com/channel/${cid}`;
-      const safeMin = Number.isFinite(form.max_auto_duration_min) && form.max_auto_duration_min > 0
-        ? form.max_auto_duration_min
-        : 45;
       const payloadCommon = {
         name: vname,
         aliases: form.aliases.trim(),
@@ -383,7 +410,11 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
         bili_tags: tags,
         bili_season_id: form.bili_season_id,
         bili_section_id: form.bili_season_id ? form.bili_section_id : null,
-        max_auto_duration_sec: Math.max(60, Math.round(safeMin * 60)),
+        max_auto_duration_sec: safeMaxSec,
+        min_auto_duration_sec: safeMinSec,
+        skip_shorts: Boolean(form.skip_shorts),
+        title_include_keywords: form.title_include_keywords.trim(),
+        title_exclude_keywords: form.title_exclude_keywords.trim(),
         long_video_policy: form.long_video_policy,
         allow_repost_confirmed: form.allow_repost_confirmed,
         keep_forever: form.keep_forever,
@@ -533,6 +564,24 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                   {v.auto_upload && (
                     <span className="md-status-pill success">
                       <Icon name="upload" size={13} /> 自动投稿
+                    </span>
+                  )}
+                  {(v.skip_shorts ||
+                    (v.min_auto_duration_sec || 0) > 0 ||
+                    Boolean(v.title_include_keywords) ||
+                    Boolean(v.title_exclude_keywords)) && (
+                    <span
+                      className="md-status-pill neutral"
+                      title={[
+                        v.skip_shorts ? "跳过 Shorts" : "",
+                        (v.min_auto_duration_sec || 0) > 0 ? `最短 ${v.min_auto_duration_sec}s` : "",
+                        v.title_include_keywords ? `仅含：${v.title_include_keywords}` : "",
+                        v.title_exclude_keywords ? `排除：${v.title_exclude_keywords}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    >
+                      已设过滤规则
                     </span>
                   )}
                   {v.last_poll_status === "ok" && v.last_poll_at && (
@@ -905,6 +954,56 @@ export const VtubersPage: React.FC<Props> = ({ vtubers, onRefresh, onToast }) =>
                       <option value="skip">直接跳过不下载</option>
                       <option value="full">仍全自动压制</option>
                     </select>
+                  </label>
+                </div>
+
+                <div
+                  className="md-card outlined"
+                  style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>追更内容过滤规则（可选）</div>
+                  <div className="md-row-between" style={{ gap: 10 }}>
+                    <div>
+                      <div style={{ fontWeight: 500, fontSize: 13 }}>跳过 YouTube Shorts 短视频</div>
+                      <div className="md-card-subtitle">自动跳过 #shorts 标签或 60 秒以内的短视频</div>
+                    </div>
+                    <MdSwitch
+                      checked={form.skip_shorts}
+                      label="跳过 YouTube Shorts 短视频"
+                      onChange={() => setForm((prev) => ({ ...prev, skip_shorts: !prev.skip_shorts }))}
+                    />
+                  </div>
+                  <label className="md-field">
+                    <span className="md-field-label">最短自动收录时长（秒，0 表示不限）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={86400}
+                      className="md-input tabular-nums"
+                      value={form.min_auto_duration_sec}
+                      onChange={(e) =>
+                        setForm({ ...form, min_auto_duration_sec: Math.max(0, Number(e.target.value) || 0) })
+                      }
+                      placeholder="例如 120 表示跳过 2 分钟以内的预告/短片"
+                    />
+                  </label>
+                  <label className="md-field">
+                    <span className="md-field-label">仅追更标题关键词（逗号分隔，留空不限）</span>
+                    <input
+                      className="md-input"
+                      value={form.title_include_keywords}
+                      onChange={(e) => setForm({ ...form, title_include_keywords: e.target.value })}
+                      placeholder="例如：歌枠, 雑談, 朝雑（填写后仅收录标题含任一词的视频）"
+                    />
+                  </label>
+                  <label className="md-field">
+                    <span className="md-field-label">排除标题关键词（逗号分隔，命中则跳过）</span>
+                    <input
+                      className="md-input"
+                      value={form.title_exclude_keywords}
+                      onChange={(e) => setForm({ ...form, title_exclude_keywords: e.target.value })}
+                      placeholder="例如：メン限, 告知, Shorts, メンバー限定"
+                    />
                   </label>
                 </div>
 

@@ -8,12 +8,14 @@ import os
 import re
 import subprocess
 import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 import httpx
 
-from ..system.process import hidden_subprocess_kwargs
+from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from .base import EngineDetectionResult, SubtitleEngineAdapter, SubtitleTaskRequest
 from .nonoka_detector import NonokaDetector
 
@@ -228,8 +230,9 @@ def build_nonoka_task_payload(
     if engine_id:
         engine_id = _TRANSCRIPTION_ENGINE_ALIASES.get(engine_id.lower(), engine_id)
         payload["transcription"] = {"engine": engine_id}
-    if req.llm_model:
-        payload["llm_model"] = req.llm_model.strip()
+    llm_model = (req.llm_model or "").strip()
+    if llm_model:
+        payload["llm_model"] = llm_model
     return payload
 
 
@@ -310,6 +313,7 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
 
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -318,11 +322,14 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                 cwd=str(Path(detection.sidecar_script).parent),
                 **hidden_subprocess_kwargs(),
             )
+            # Drain stderr IMMEDIATELY so startup warnings >4KB can never deadlock Windows pipes
+            stderr_tail: deque[str] = deque(maxlen=80)
+            self._start_stderr_drain(proc, stderr_tail)
 
-            handshake_line = self._read_handshake(proc)
+            handshake_line = self._read_handshake(proc, stderr_tail)
             try:
                 handshake = json.loads(handshake_line)
-                host = str(handshake["host"])
+                host = str(handshake["host"]).strip()
                 port = int(handshake["port"])
                 token = str(handshake["token"])
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
@@ -332,10 +339,11 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                     f"Nonoka sidecar returned invalid handshake: {handshake_line!r}",
                 ) from exc
 
+            url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
             self._proc = proc
-            self._base_url = f"http://{host}:{port}"
+            self._base_url = f"http://{url_host}:{port}"
             self._token = token
-            self._start_pipe_drains(proc)
+            self._start_stdout_drain(proc)
             self._client = httpx.Client(
                 base_url=self._base_url,
                 headers={"Authorization": f"Bearer {self._token}"},
@@ -349,35 +357,69 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
                 raise
 
     @staticmethod
-    def _start_pipe_drains(proc: subprocess.Popen[str]) -> None:
-        """Continuously drain stdout/stderr after handshake so long AI tasks never deadlock OS pipes."""
-        def _drain(stream: Any) -> None:
-            if stream is None:
-                return
+    def _start_stderr_drain(proc: subprocess.Popen[str], tail_buf: deque[str]) -> None:
+        """Drain stderr immediately from spawn so Windows 4KB pipe buffers never deadlock."""
+        stream = proc.stderr
+        if stream is None:
+            return
+
+        def _drain() -> None:
+            try:
+                for raw in stream:
+                    line = raw.rstrip()
+                    if line:
+                        tail_buf.append(line)
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=_drain, name="nonoka-sidecar-drain-stderr", daemon=True).start()
+
+    @staticmethod
+    def _start_stdout_drain(proc: subprocess.Popen[str]) -> None:
+        """Continuously drain stdout after handshake so long AI tasks never deadlock OS pipes."""
+        stream = proc.stdout
+        if stream is None:
+            return
+
+        def _drain() -> None:
             try:
                 for _ in stream:
                     pass
             except (OSError, ValueError):
                 pass
 
-        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-            if stream is not None:
-                threading.Thread(
-                    target=_drain,
-                    args=(stream,),
-                    name=f"nonoka-sidecar-drain-{name}",
-                    daemon=True,
-                ).start()
+        threading.Thread(target=_drain, name="nonoka-sidecar-drain-stdout", daemon=True).start()
 
-    def _read_handshake(self, proc: subprocess.Popen[str]) -> str:
+    def _read_handshake(self, proc: subprocess.Popen[str], stderr_tail: deque[str] | None = None) -> str:
         assert proc.stdout is not None
         result: list[str] = []
         error: list[BaseException] = []
+        deadline = time.monotonic() + max(1.0, float(self._startup_timeout_sec))
 
         def _reader() -> None:
             try:
-                line = proc.stdout.readline()  # type: ignore[union-attr]
-                result.append(line.strip())
+                last_nonempty = ""
+                while True:
+                    line = proc.stdout.readline()  # type: ignore[union-attr]
+                    if not line:
+                        if last_nonempty:
+                            result.append(last_nonempty)
+                        return
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    last_nonempty = stripped
+                    if stripped.startswith("{"):
+                        try:
+                            obj = json.loads(stripped)
+                            if isinstance(obj, dict) and {"host", "port", "token"} <= obj.keys():
+                                result.append(stripped)
+                                return
+                        except json.JSONDecodeError:
+                            pass
+                    if time.monotonic() >= deadline:
+                        result.append(last_nonempty)
+                        return
             except BaseException as exc:  # noqa: BLE001
                 error.append(exc)
 
@@ -396,13 +438,8 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
             raise NonokaSidecarError("startup_failed", str(error[0]))
         line = result[0] if result else ""
         if not line:
-            stderr_text = ""
-            if proc.stderr is not None:
-                try:
-                    stderr_text = proc.stderr.read(4096).strip()
-                except OSError:
-                    pass
             self._terminate_process(proc)
+            stderr_text = "\n".join(stderr_tail).strip()[-4096:] if stderr_tail else ""
             raise NonokaSidecarError(
                 "startup_failed",
                 f"Nonoka sidecar exited before handshake. stderr: {stderr_text or '(empty)'}",
@@ -411,16 +448,20 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[str]) -> None:
-        if proc.poll() is not None:
-            return
         try:
-            proc.terminate()
-            proc.wait(timeout=5.0)
-        except Exception:  # noqa: BLE001
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            terminate_process_tree(proc, timeout_sec=5.0)
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def stop_session(self) -> None:
         with self._lock:
@@ -442,15 +483,28 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
         params: dict[str, Any] | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        with self._lock:
-            if not self.is_running or self._client is None:
-                raise NonokaSidecarError("not_running", "Nonoka sidecar session is not active")
-            client = self._client
-        try:
-            resp = client.request(method, path, json=json_body, params=params, timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise NonokaSidecarError("http_error", f"Sidecar request failed: {exc}") from exc
+        is_idempotent = method.upper() == "GET"
+        attempts = 3 if is_idempotent else 1
+        resp: httpx.Response | None = None
+        for attempt in range(attempts):
+            with self._lock:
+                if not self.is_running or self._client is None:
+                    raise NonokaSidecarError("not_running", "Nonoka sidecar session is not active")
+                client = self._client
+            try:
+                resp = client.request(method, path, json=json_body, params=params, timeout=timeout)
+                break
+            except RuntimeError as exc:
+                raise NonokaSidecarError("not_running", f"Nonoka sidecar client closed: {exc}") from exc
+            except httpx.TransportError as exc:
+                if attempt + 1 < attempts and self.is_running:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                raise NonokaSidecarError("http_error", f"Sidecar request failed: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise NonokaSidecarError("http_error", f"Sidecar request failed: {exc}") from exc
 
+        assert resp is not None
         try:
             data = resp.json()
         except ValueError as exc:
@@ -461,10 +515,19 @@ class NonokaExternalAdapter(SubtitleEngineAdapter):
             ) from exc
 
         if resp.status_code >= 400:
-            err = data.get("error") if isinstance(data, dict) else {}
-            code = str((err or {}).get("code") or "sidecar_error")
-            msg = str((err or {}).get("message") or f"HTTP {resp.status_code}")
+            raw_err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(raw_err, dict):
+                code = str(raw_err.get("code") or "sidecar_error")
+                msg = str(raw_err.get("message") or f"HTTP {resp.status_code}")
+            elif raw_err:
+                code = "sidecar_error"
+                msg = str(raw_err)
+            else:
+                code = "sidecar_error"
+                msg = f"HTTP {resp.status_code}"
             raise NonokaSidecarError(code, msg, status_code=resp.status_code)
+        if not isinstance(data, dict):
+            return {"data": data}
         return data
 
     def get_capabilities(self) -> dict[str, Any]:
@@ -694,7 +757,9 @@ class ManagedNonokaAdapter(SubtitleEngineAdapter):
 
     def start_session(self) -> dict[str, Any]:
         if self._held and self._adapter is not None:
-            return self._adapter.get_capabilities()
+            if self._adapter.is_running:
+                return self._adapter.get_capabilities()
+            self.stop_session()
         adapter, caps = self._manager.acquire(
             self._detector,
             startup_timeout_sec=self._startup_timeout_sec,

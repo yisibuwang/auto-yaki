@@ -49,53 +49,85 @@ class BiliWebCredentials(BaseModel):
     mid: int = 0
 
 
+class _BiliApiError(RuntimeError):
+    """Structured Bilibili Creator API error carrying numeric `code`."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _clean_cookie_token(value: Any) -> str:
+    return str(value).replace("\r", "").replace("\n", "").strip()
+
+
+def _safe_int(value: Any, default: int = -1) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _collect_cookies_into(raw_cookies: Any, target: dict[str, str]) -> None:
+    if isinstance(raw_cookies, list):
+        for item in raw_cookies:
+            if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
+                k = _clean_cookie_token(item["name"])
+                v = _clean_cookie_token(item["value"])
+                if k:
+                    target[k] = v
+    elif isinstance(raw_cookies, dict):
+        for k, v in raw_cookies.items():
+            if k and v is not None:
+                ck = _clean_cookie_token(k)
+                cv = _clean_cookie_token(v)
+                if ck:
+                    target[ck] = cv
+
+
 def load_biliup_web_credentials(cookies_path: Path) -> BiliWebCredentials:
     """Extract Web Cookie header, `bili_jct` (CSRF), and `mid` from `biliup_cookies.json`."""
     if not cookies_path.is_file():
         raise FileNotFoundError("尚未登录 B 站账号（缺少 biliup_cookies.json）")
     try:
-        raw = json.loads(cookies_path.read_text(encoding="utf-8"))
+        raw = json.loads(cookies_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"无法解析 B 站登录凭据：{exc}") from exc
 
     cookie_pairs: dict[str, str] = {}
-    if isinstance(raw, dict):
+    token_info: dict[str, Any] = {}
+    if isinstance(raw, list):
+        _collect_cookies_into(raw, cookie_pairs)
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("token_info"), dict):
+            token_info = raw["token_info"]
+        elif isinstance(raw.get("data"), dict) and isinstance(raw["data"].get("token_info"), dict):
+            token_info = raw["data"]["token_info"]
+
         cookie_info = raw.get("cookie_info")
+        if not isinstance(cookie_info, dict) and isinstance(raw.get("data"), dict):
+            cookie_info = raw["data"].get("cookie_info")
         if isinstance(cookie_info, dict):
-            raw_cookies = cookie_info.get("cookies")
-            if isinstance(raw_cookies, list):
-                for item in raw_cookies:
-                    if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
-                        cookie_pairs[str(item["name"])] = str(item["value"])
-            elif isinstance(raw_cookies, dict):
-                for k, v in raw_cookies.items():
-                    if k and v is not None:
-                        cookie_pairs[str(k)] = str(v)
+            _collect_cookies_into(cookie_info.get("cookies"), cookie_pairs)
+        if "cookies" in raw:
+            _collect_cookies_into(raw.get("cookies"), cookie_pairs)
         # Also tolerate flat cookie dicts (e.g. {"SESSDATA": "...", "bili_jct": "..."})
         for fallback_key in ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"):
-            if fallback_key not in cookie_pairs and raw.get(fallback_key):
-                cookie_pairs[fallback_key] = str(raw[fallback_key])
+            if not cookie_pairs.get(fallback_key) and raw.get(fallback_key):
+                cookie_pairs[fallback_key] = _clean_cookie_token(raw[fallback_key])
 
     if not cookie_pairs.get("SESSDATA"):
         raise ValueError("B 站登录凭据缺少 SESSDATA，请前往「B 站投稿」重新扫码登录")
 
-    mid = 0
-    if isinstance(raw, dict) and isinstance(raw.get("token_info"), dict):
-        try:
-            mid = int(raw["token_info"].get("mid") or 0)
-        except (TypeError, ValueError):
-            mid = 0
-    if not mid and cookie_pairs.get("DedeUserID"):
-        try:
-            mid = int(cookie_pairs["DedeUserID"])
-        except ValueError:
-            mid = 0
+    mid = _safe_int(token_info.get("mid"), 0) if token_info else 0
+    if mid <= 0 and cookie_pairs.get("DedeUserID"):
+        mid = _safe_int(cookie_pairs["DedeUserID"], 0)
 
-    header = "; ".join(f"{k}={v}" for k, v in cookie_pairs.items())
+    header = "; ".join(f"{k}={v}" for k, v in cookie_pairs.items() if k)
     return BiliWebCredentials(
         cookie_header=header,
         csrf=cookie_pairs.get("bili_jct", ""),
-        mid=mid,
+        mid=max(0, mid),
     )
 
 
@@ -157,7 +189,14 @@ def _fetch_season_sections_with_client(client: httpx.Client, season_id: int) -> 
     resp = client.get(_SEASON_DETAIL_URL, params={"id": int(season_id)})
     resp.raise_for_status()
     payload = resp.json()
-    if int(payload.get("code", -1)) != 0:
+    if not isinstance(payload, dict):
+        return []
+    code = _safe_int(payload.get("code"), -1)
+    if code == -101:
+        raise _BiliApiError(-101, "B 站登录状态已过期，请前往「B 站投稿」重新扫码登录")
+    if code in (-412, -799):
+        raise _BiliApiError(code, f"B 站接口触发频控/风控（{code}），请稍后重试")
+    if code != 0:
         return []
     data = payload.get("data") or {}
     return _parse_sections(data.get("sections"))
@@ -175,6 +214,8 @@ def list_bilibili_seasons(
     creds = load_biliup_web_credentials(cookies_path)
     results: list[BilibiliSeasonInfo] = []
     seen_ids: set[int] = set()
+    detail_lookups_blocked = False
+    detail_lookup_count = 0
 
     with _build_creator_client(creds, proxy=proxy, timeout=timeout) as client:
         for pn in range(1, max(1, max_pages) + 1):
@@ -184,9 +225,13 @@ def list_bilibili_seasons(
             )
             resp.raise_for_status()
             payload = resp.json()
-            code = int(payload.get("code", -1))
+            if not isinstance(payload, dict):
+                raise RuntimeError("获取 B 站合集列表失败：响应格式异常")
+            code = _safe_int(payload.get("code"), -1)
             if code == -101:
                 raise RuntimeError("B 站登录状态已过期，请前往「B 站投稿」重新扫码登录")
+            if code in (-412, -799):
+                raise RuntimeError(f"获取 B 站合集列表触发频控/风控（{code}），请稍后重试")
             if code != 0:
                 raise RuntimeError(f"获取 B 站合集列表失败（{code}）：{payload.get('message') or '请稍后重试'}")
 
@@ -211,9 +256,17 @@ def list_bilibili_seasons(
                 seen_ids.add(sid)
 
                 sections = _parse_sections(entry.get("sections"))
-                if not sections and fetch_missing_sections:
+                if not sections and fetch_missing_sections and not detail_lookups_blocked:
+                    if detail_lookup_count > 0:
+                        time.sleep(0.06)
+                    detail_lookup_count += 1
                     try:
                         sections = _fetch_season_sections_with_client(client, sid)
+                    except _BiliApiError as api_exc:
+                        if api_exc.code == -101:
+                            raise RuntimeError(str(api_exc)) from api_exc
+                        detail_lookups_blocked = True
+                        sections = []
                     except Exception:  # noqa: BLE001 - section detail lookup is best-effort
                         sections = []
 
@@ -245,11 +298,72 @@ def list_bilibili_seasons(
                     )
                 )
 
-            total = int(data.get("total") or 0)
+            total = _safe_int(data.get("total"), 0)
             if (total > 0 and len(results) >= total) or len(seasons_raw) < 30:
                 break
 
     return results
+
+
+def _fetch_archive_view_with_client(
+    client: httpx.Client,
+    clean_bvid: str,
+    *,
+    retries: int = 5,
+    retry_delay_sec: float = 1.5,
+) -> dict[str, Any]:
+    last_err = ""
+    total_attempts = max(1, int(retries))
+    for attempt in range(total_attempts):
+        try:
+            resp = client.get(_ARCHIVE_VIEW_URL, params={"bvid": clean_bvid})
+            status_code = getattr(resp, "status_code", 200)
+            if status_code in (429, 500, 502, 503, 504):
+                last_err = f"查询稿件详情遇到临时状态码 HTTP {status_code}"
+            else:
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    last_err = "查询稿件详情返回非 JSON 对象"
+                else:
+                    code = _safe_int(payload.get("code"), -1)
+                    if code == 0 and isinstance(payload.get("data"), dict):
+                        data = payload["data"]
+                        archive = data.get("archive") if isinstance(data.get("archive"), dict) else data
+                        videos = data.get("videos") if isinstance(data.get("videos"), list) else []
+                        aid = _safe_int(archive.get("aid") or data.get("aid"), 0)
+                        cid = 0
+                        if videos and isinstance(videos[0], dict):
+                            cid = _safe_int(videos[0].get("cid"), 0)
+                        if not cid:
+                            cid = _safe_int(archive.get("cid") or data.get("cid"), 0)
+                        existing_season_id = _safe_int(archive.get("season_id") or data.get("season_id"), 0)
+                        title = str(archive.get("title") or data.get("title") or "").strip()
+                        if aid > 0 and cid > 0:
+                            return {
+                                "aid": aid,
+                                "cid": cid,
+                                "bvid": clean_bvid,
+                                "title": title,
+                                "season_id": existing_season_id,
+                            }
+                        last_err = "稿件响应暂未返回有效的 aid/cid"
+                    elif code == -101:
+                        raise RuntimeError("B 站登录状态已过期，请重新扫码登录")
+                    elif code == -412:
+                        raise RuntimeError("查询稿件详情触发 B 站风控（-412），请稍后在审片台手动补加合集")
+                    else:
+                        last_err = f"查询稿件详情失败（{code}）：{payload.get('message') or '未知错误'}"
+        except RuntimeError:
+            raise
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            last_err = f"查询稿件详情网络异常：{exc}"
+
+        if attempt + 1 < total_attempts and retry_delay_sec > 0:
+            backoff = min(6.0, retry_delay_sec * (1.6**attempt))
+            time.sleep(backoff)
+
+    raise RuntimeError(last_err or f"未能获取稿件 {clean_bvid} 的 aid/cid")
 
 
 def fetch_archive_view(
@@ -258,51 +372,29 @@ def fetch_archive_view(
     *,
     proxy: str = "",
     timeout: float = 15.0,
-    retries: int = 3,
+    retries: int = 5,
     retry_delay_sec: float = 1.5,
+    client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Fetch creator-center archive view (`aid`, `cid`, `title`, `season_id`) for a BVID."""
     clean_bvid = (bvid or "").strip()
     if not clean_bvid:
         raise ValueError("缺少 BVID，无法查询稿件信息")
+    if client is not None:
+        return _fetch_archive_view_with_client(
+            client,
+            clean_bvid,
+            retries=retries,
+            retry_delay_sec=retry_delay_sec,
+        )
     creds = load_biliup_web_credentials(cookies_path)
-
-    last_err = ""
-    with _build_creator_client(creds, proxy=proxy, timeout=timeout) as client:
-        for attempt in range(max(1, retries)):
-            resp = client.get(_ARCHIVE_VIEW_URL, params={"bvid": clean_bvid})
-            resp.raise_for_status()
-            payload = resp.json()
-            code = int(payload.get("code", -1))
-            if code == 0 and isinstance(payload.get("data"), dict):
-                data = payload["data"]
-                archive = data.get("archive") if isinstance(data.get("archive"), dict) else data
-                videos = data.get("videos") if isinstance(data.get("videos"), list) else []
-                aid = int(archive.get("aid") or data.get("aid") or 0)
-                cid = 0
-                if videos and isinstance(videos[0], dict):
-                    cid = int(videos[0].get("cid") or 0)
-                if not cid:
-                    cid = int(archive.get("cid") or data.get("cid") or 0)
-                existing_season_id = int(archive.get("season_id") or data.get("season_id") or 0)
-                title = str(archive.get("title") or data.get("title") or "").strip()
-                if aid > 0 and cid > 0:
-                    return {
-                        "aid": aid,
-                        "cid": cid,
-                        "bvid": clean_bvid,
-                        "title": title,
-                        "season_id": existing_season_id,
-                    }
-                last_err = "稿件响应暂未返回有效的 aid/cid"
-            elif code == -101:
-                raise RuntimeError("B 站登录状态已过期，请重新扫码登录")
-            else:
-                last_err = f"查询稿件详情失败（{code}）：{payload.get('message') or '未知错误'}"
-            if attempt + 1 < retries and retry_delay_sec > 0:
-                time.sleep(retry_delay_sec)
-
-    raise RuntimeError(last_err or f"未能获取稿件 {clean_bvid} 的 aid/cid")
+    with _build_creator_client(creds, proxy=proxy, timeout=timeout) as owned_client:
+        return _fetch_archive_view_with_client(
+            owned_client,
+            clean_bvid,
+            retries=retries,
+            retry_delay_sec=retry_delay_sec,
+        )
 
 
 def add_video_to_bilibili_season(
@@ -314,7 +406,7 @@ def add_video_to_bilibili_season(
     title: str = "",
     proxy: str = "",
     timeout: float = 15.0,
-    retries: int = 3,
+    retries: int = 5,
     retry_delay_sec: float = 1.5,
 ) -> dict[str, Any]:
     """Attach an uploaded Bilibili video (`bvid`) to a collection/section via Creator Center API."""
@@ -326,30 +418,31 @@ def add_video_to_bilibili_season(
     if not creds.csrf:
         raise RuntimeError("B 站登录凭据缺少 bili_jct（CSRF），请前往「B 站投稿」重新扫码登录")
 
-    view = fetch_archive_view(
-        bvid,
-        cookies_path,
-        proxy=proxy,
-        timeout=timeout,
-        retries=retries,
-        retry_delay_sec=retry_delay_sec,
-    )
-    existing_season_id = int(view.get("season_id") or 0)
-    explicit_section_id = int(section_id) if section_id and int(section_id) > 0 else 0
-
-    # If the submit API already placed this archive into the target season and no specific section override was chosen
-    if existing_season_id == target_season_id and explicit_section_id == 0:
-        return {
-            "ok": True,
-            "already_bound": True,
-            "season_id": target_season_id,
-            "section_id": None,
-            "aid": view["aid"],
-            "cid": view["cid"],
-            "message": f"稿件已自动归入合集（ID: {target_season_id}）",
-        }
-
     with _build_creator_client(creds, proxy=proxy, timeout=timeout) as client:
+        view = fetch_archive_view(
+            bvid,
+            cookies_path,
+            proxy=proxy,
+            timeout=timeout,
+            retries=retries,
+            retry_delay_sec=retry_delay_sec,
+            client=client,
+        )
+        existing_season_id = int(view.get("season_id") or 0)
+        explicit_section_id = int(section_id) if section_id and int(section_id) > 0 else 0
+
+        # If the submit API already placed this archive into the target season and no specific section override was chosen
+        if existing_season_id == target_season_id and explicit_section_id == 0:
+            return {
+                "ok": True,
+                "already_bound": True,
+                "season_id": target_season_id,
+                "section_id": None,
+                "aid": view["aid"],
+                "cid": view["cid"],
+                "message": f"稿件已自动归入合集（ID: {target_season_id}）",
+            }
+
         resolved_section_id = explicit_section_id
         if resolved_section_id <= 0:
             sections = _fetch_season_sections_with_client(client, target_season_id)
@@ -369,34 +462,61 @@ def add_video_to_bilibili_season(
                 }
             ],
         }
-        resp = client.post(
-            _SEASON_EPISODES_ADD_URL,
-            params={"csrf": creds.csrf},
-            json=body,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        code = int(payload.get("code", -1))
-        msg = str(payload.get("message") or "").strip()
-        if code == 0:
-            return {
-                "ok": True,
-                "already_bound": False,
-                "season_id": target_season_id,
-                "section_id": resolved_section_id,
-                "aid": view["aid"],
-                "cid": view["cid"],
-                "message": f"已将稿件加入合集（ID: {target_season_id}）",
-            }
-        # Treat idempotent duplicate-add responses as success
-        if any(k in msg for k in ("已存在", "已在合集", "重复")):
-            return {
-                "ok": True,
-                "already_bound": True,
-                "season_id": target_season_id,
-                "section_id": resolved_section_id,
-                "aid": view["aid"],
-                "cid": view["cid"],
-                "message": f"稿件已在目标合集（ID: {target_season_id}）中",
-            }
-        raise RuntimeError(f"加入合集失败（{code}）：{msg or 'B 站接口拒绝了本次请求'}")
+        post_attempts = max(1, min(3, int(retries)))
+        last_post_err = ""
+        for attempt in range(post_attempts):
+            try:
+                resp = client.post(
+                    _SEASON_EPISODES_ADD_URL,
+                    params={"csrf": creds.csrf},
+                    json=body,
+                )
+                status_code = getattr(resp, "status_code", 200)
+                if status_code in (429, 500, 502, 503, 504):
+                    last_post_err = f"加入合集遇到临时状态码 HTTP {status_code}"
+                else:
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    if not isinstance(payload, dict):
+                        last_post_err = "加入合集返回非 JSON 对象"
+                    else:
+                        code = _safe_int(payload.get("code"), -1)
+                        msg = str(payload.get("message") or "").strip()
+                        if code == 0:
+                            return {
+                                "ok": True,
+                                "already_bound": False,
+                                "season_id": target_season_id,
+                                "section_id": resolved_section_id,
+                                "aid": view["aid"],
+                                "cid": view["cid"],
+                                "message": f"已将稿件加入合集（ID: {target_season_id}）",
+                            }
+                        # Treat idempotent duplicate-add responses as success
+                        if any(k in msg for k in ("已存在", "已在合集", "已加入合集", "重复")):
+                            return {
+                                "ok": True,
+                                "already_bound": True,
+                                "season_id": target_season_id,
+                                "section_id": resolved_section_id,
+                                "aid": view["aid"],
+                                "cid": view["cid"],
+                                "message": f"稿件已在目标合集（ID: {target_season_id}）中",
+                            }
+                        if code == -101:
+                            raise RuntimeError("B 站登录状态已过期（-101），请前往「B 站投稿」重新扫码登录")
+                        if code == -111:
+                            raise RuntimeError("B 站 CSRF 校验失败（-111），请前往「B 站投稿」重新扫码刷新凭据")
+                        if code == -799:
+                            last_post_err = f"加入合集触发频控（-799）：{msg or '请求过于频繁'}"
+                        else:
+                            raise RuntimeError(f"加入合集失败（{code}）：{msg or 'B 站接口拒绝了本次请求'}")
+            except RuntimeError:
+                raise
+            except (httpx.HTTPError, ValueError, OSError) as exc:
+                last_post_err = f"加入合集网络异常：{exc}"
+
+            if attempt + 1 < post_attempts and retry_delay_sec > 0:
+                time.sleep(min(4.0, retry_delay_sec * (1.5**attempt)))
+
+        raise RuntimeError(last_post_err or "加入合集失败：B 站接口未响应")

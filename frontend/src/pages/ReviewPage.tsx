@@ -28,6 +28,28 @@ interface Props {
   onGoBilibili: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
+  onRegisterUnsavedGuard?: (guard: (() => Promise<boolean>) | null) => void;
+}
+
+function parseSubtitleTimestampSec(raw: string): number | null {
+  const s = (raw || "").trim().replace(",", ".");
+  if (!s) return null;
+  const parts = s.split(":");
+  if (parts.length === 3) {
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    const sec = Number(parts[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(sec)) {
+      return Math.max(0, h * 3600 + m * 60 + sec);
+    }
+  } else if (parts.length === 2) {
+    const m = Number(parts[0]);
+    const sec = Number(parts[1]);
+    if (Number.isFinite(m) && Number.isFinite(sec)) {
+      return Math.max(0, m * 60 + sec);
+    }
+  }
+  return null;
 }
 
 function escapeRegExp(text: string): string {
@@ -170,10 +192,18 @@ function renderTemplateMetadata(
     .replaceAll("{source_url}", video.source_url || "")
     .replace(/^\s*\n+/, "")
     .trim();
+  const sourceTail = video.source_url ? `\n原链接：${video.source_url}` : "";
   if (video.source_url && !renderedDesc.includes(video.source_url)) {
-    renderedDesc = renderedDesc
-      ? `${renderedDesc}\n原链接：${video.source_url}`
-      : `原链接：${video.source_url}`;
+    const budget = Math.max(0, 2000 - sourceTail.length);
+    const trimmed = renderedDesc.length > budget ? renderedDesc.slice(0, budget).trimEnd() : renderedDesc;
+    renderedDesc = trimmed ? `${trimmed}${sourceTail}` : `原链接：${video.source_url}`;
+  } else if (renderedDesc.length > 2000) {
+    if (video.source_url && !renderedDesc.slice(0, 2000).includes(video.source_url)) {
+      const budget = Math.max(0, 2000 - sourceTail.length);
+      renderedDesc = `${renderedDesc.slice(0, budget).trimEnd()}${sourceTail}`;
+    } else {
+      renderedDesc = renderedDesc.slice(0, 2000);
+    }
   }
   return {
     title: nextTitle.slice(0, 80),
@@ -190,6 +220,7 @@ export const ReviewPage: React.FC<Props> = ({
   onGoBilibili,
   onRefresh,
   onToast,
+  onRegisterUnsavedGuard,
 }) => {
   const PROCESSING_STATUSES = new Set([
     "WAITING_COOLDOWN",
@@ -212,6 +243,13 @@ export const ReviewPage: React.FC<Props> = ({
     candidates.find((v) => v.status === "PENDING_REVIEW") ?? candidates[0];
   const activeId = selectedExists ? selectedVideoId : (defaultCandidate?.id ?? null);
   const liveVideo = activeId != null ? candidates.find((v) => v.id === activeId) : undefined;
+
+  // Lock default selected video ID immediately so background queue refreshes never jump away from unsaved edits
+  useEffect(() => {
+    if (selectedVideoId == null && defaultCandidate != null) {
+      onSelectVideo(defaultCandidate.id);
+    }
+  }, [selectedVideoId, defaultCandidate?.id, onSelectVideo]);
 
   const dialog = useDialog();
   const [bundle, setBundle] = useState<ReviewBundle | null>(null);
@@ -238,6 +276,7 @@ export const ReviewPage: React.FC<Props> = ({
   const [publishMode, setPublishMode] = useState<PublishMode>("private");
   const [delayHoursInput, setDelayHoursInput] = useState("8");
   const [busy, setBusy] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [dryRunCmd, setDryRunCmd] = useState<string>("");
 
   // Custom cover editor state
@@ -248,6 +287,7 @@ export const ReviewPage: React.FC<Props> = ({
   const [coverHasCustomBase, setCoverHasCustomBase] = useState(false);
   const [coverFrameSource, setCoverFrameSource] = useState<"source" | "output">("source");
   const [coverCacheBust, setCoverCacheBust] = useState("");
+  const [videoMediaVersion, setVideoMediaVersion] = useState("");
   const [updatingCover, setUpdatingCover] = useState(false);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -390,6 +430,7 @@ export const ReviewPage: React.FC<Props> = ({
         userTouchedFormRef.current = false;
         userEditedTitleRef.current = false;
         userEditedDescRef.current = false;
+        setHasUnsavedChanges(false);
         setSelectedVtuberId(data.video.vtuber_id ?? null);
         setCollabVtuberIds(data.video.collab_vtuber_ids ?? null);
         setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
@@ -408,6 +449,7 @@ export const ReviewPage: React.FC<Props> = ({
         setCoverPosition(data.cover_settings?.position ?? "top-left");
         setCoverHasCustomBase(Boolean(data.cover_settings?.has_custom_base));
         setCoverCacheBust(data.video.updated_at || "");
+        setVideoMediaVersion(String(data.output_mtime || data.video.id));
         setDryRunCmd("");
       })
       .catch((err) => {
@@ -441,12 +483,32 @@ export const ReviewPage: React.FC<Props> = ({
         setNonokaSync(data.nonoka_sync ?? null);
         lastLoadedUpdatedAtRef.current = data.video.updated_at || "";
         setCoverCacheBust(data.video.updated_at || String(Date.now()));
+        setVideoMediaVersion(String(data.output_mtime || Date.now()));
+        if (!userTouchedFormRef.current) {
+          setTitleZh(data.video.title_zh || `【AI熟肉】${data.video.title_orig}`);
+          setDescZh(data.video.desc_zh || "");
+          setCoverBadgeText(data.cover_settings?.badge_text ?? data.vtuber?.badge_text ?? "");
+          setCoverAccentHex(data.cover_settings?.accent_hex ?? data.vtuber?.primary_color ?? "#FF7EB6");
+          setCoverPosition(data.cover_settings?.position ?? "top-left");
+          setCoverHasCustomBase(Boolean(data.cover_settings?.has_custom_base));
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [activeId, liveVideo?.status, liveVideo?.updated_at]);
+
+  // Warn before closing/reloading page when review form has unsaved edits
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      ev.preventDefault();
+      ev.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedChanges]);
 
   // Re-check Nonoka edits whenever user returns focus to Auto-Yaki
   useEffect(() => {
@@ -459,8 +521,9 @@ export const ReviewPage: React.FC<Props> = ({
   }, [activeId, refreshNonokaSync]);
 
   const buildReviewPatch = (overrideDelay?: number) => {
+    const rawDelay = delayHoursInput.trim();
     const parsedDelay =
-      overrideDelay !== undefined ? overrideDelay : Number(delayHoursInput.trim());
+      overrideDelay !== undefined ? overrideDelay : rawDelay === "" ? NaN : Number(rawDelay);
     const safeDelay = Number.isFinite(parsedDelay)
       ? Math.max(4, Math.min(48, Math.round(parsedDelay)))
       : 8;
@@ -542,6 +605,7 @@ export const ReviewPage: React.FC<Props> = ({
     setBiliSectionId(nextSectionId);
     setPublishMode(tpl.publish_mode);
     setDelayHoursInput(String(tpl.delay_hours));
+    setHasUnsavedChanges(true);
     onToast(
       syncedOwnerVtb
         ? `已套用发布模板「${tpl.name}」（同步切换关联 VTB：${syncedOwnerVtb.name}）`
@@ -624,6 +688,7 @@ export const ReviewPage: React.FC<Props> = ({
       setBiliSeasonId(nextVtb.bili_season_id && nextVtb.bili_season_id > 0 ? nextVtb.bili_season_id : null);
       setBiliSectionId(nextVtb.bili_season_id ? (nextVtb.bili_section_id ?? null) : null);
     }
+    setHasUnsavedChanges(true);
     onToast(
       nextVtb
         ? `已切换关联 VTB：${nextVtb.name}${nextTpl ? `（已套用模板：${nextTpl.name}）` : ""}`
@@ -631,8 +696,8 @@ export const ReviewPage: React.FC<Props> = ({
     );
   };
 
-  const handleSaveMeta = async () => {
-    if (!bundle) return;
+  const handleSaveMeta = async (): Promise<boolean> => {
+    if (!bundle) return true;
     setBusy(true);
     try {
       const patch = buildReviewPatch();
@@ -649,13 +714,68 @@ export const ReviewPage: React.FC<Props> = ({
           setCoverCacheBust(refreshed.video.updated_at || String(Date.now()));
         }
       }
+      userTouchedFormRef.current = false;
+      setHasUnsavedChanges(false);
       onToast("已保存标题、简介、发布模板与 VTB 绑定设置");
       await onRefresh();
+      return true;
     } catch (err) {
       onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      return false;
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveMetaRef = useRef(handleSaveMeta);
+  handleSaveMetaRef.current = handleSaveMeta;
+
+  const confirmLeaveUnsaved = useCallback(async (): Promise<boolean> => {
+    if (!hasUnsavedChanges || !bundle) return true;
+    const choice = await dialog.choose({
+      title: "当前稿件有未保存的修改",
+      message: "你在审片台修改了标题、简介、合集或发布设置，尚未保存。",
+      tone: "warning",
+      icon: "warning",
+      actions: [
+        { id: "cancel", label: "留在此页", variant: "text" },
+        { id: "discard", label: "放弃修改", variant: "outlined" },
+        { id: "save", label: "保存并继续", variant: "filled" },
+      ],
+    });
+    if (!choice || choice === "cancel") return false;
+    if (choice === "discard") {
+      userTouchedFormRef.current = false;
+      setHasUnsavedChanges(false);
+      return true;
+    }
+    return await handleSaveMetaRef.current();
+  }, [hasUnsavedChanges, bundle, dialog]);
+
+  const confirmLeaveRef = useRef(confirmLeaveUnsaved);
+  confirmLeaveRef.current = confirmLeaveUnsaved;
+
+  useEffect(() => {
+    if (!onRegisterUnsavedGuard) return;
+    onRegisterUnsavedGuard(() => confirmLeaveRef.current());
+    return () => onRegisterUnsavedGuard(null);
+  }, [onRegisterUnsavedGuard]);
+
+  const handleRequestSelectVideo = async (nextId: number) => {
+    if (nextId === activeId) return;
+    const ok = await confirmLeaveUnsaved();
+    if (ok) {
+      onSelectVideo(nextId);
+    }
+  };
+
+  const handleSeekToSubtitle = (rawTime: string) => {
+    const sec = parseSubtitleTimestampSec(rawTime);
+    const el = videoElRef.current;
+    if (sec == null || !el) return;
+    el.currentTime = sec;
+    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.play().catch(() => {});
   };
 
   const applyCoverResult = (targetId: number, res: { cover_settings: CoverSettings; updated_at: string }) => {
@@ -677,8 +797,21 @@ export const ReviewPage: React.FC<Props> = ({
     );
   };
 
+  const normalizeCoverAccent = (): string | null => {
+    const trimmed = coverAccentHex.trim();
+    if (!trimmed) return "";
+    const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+    if (!/^#[0-9A-Fa-f]{6}$/.test(withHash)) {
+      onToast("封面角标配色格式无效，请填写 6 位十六进制色值（例如 #FF7EB6）");
+      return null;
+    }
+    return withHash.toUpperCase();
+  };
+
   const handleCaptureCoverFrame = async () => {
     if (!bundle) return;
+    const safeAccent = normalizeCoverAccent();
+    if (safeAccent === null) return;
     const targetId = bundle.video.id;
     const currentSec = videoElRef.current?.currentTime ?? 0;
     setUpdatingCover(true);
@@ -688,7 +821,7 @@ export const ReviewPage: React.FC<Props> = ({
         timestamp_sec: currentSec,
         frame_source: coverFrameSource,
         badge_text: coverBadgeText,
-        accent_hex: coverAccentHex,
+        accent_hex: safeAccent,
         position: coverPosition,
       });
       applyCoverResult(targetId, res);
@@ -704,6 +837,8 @@ export const ReviewPage: React.FC<Props> = ({
 
   const handleUploadCoverImage = async (file: File) => {
     if (!bundle) return;
+    const safeAccent = normalizeCoverAccent();
+    if (safeAccent === null) return;
     const targetId = bundle.video.id;
     setUpdatingCover(true);
     try {
@@ -717,7 +852,7 @@ export const ReviewPage: React.FC<Props> = ({
         mode: "upload",
         image_base64: dataUrl,
         badge_text: coverBadgeText,
-        accent_hex: coverAccentHex,
+        accent_hex: safeAccent,
         position: coverPosition,
       });
       applyCoverResult(targetId, res);
@@ -731,13 +866,15 @@ export const ReviewPage: React.FC<Props> = ({
 
   const handleApplyCoverBadge = async () => {
     if (!bundle) return;
+    const safeAccent = normalizeCoverAccent();
+    if (safeAccent === null) return;
     const targetId = bundle.video.id;
     setUpdatingCover(true);
     try {
       const res = await api.updateVideoCover(targetId, {
         mode: "badge",
         badge_text: coverBadgeText,
-        accent_hex: coverAccentHex,
+        accent_hex: safeAccent,
         position: coverPosition,
       });
       applyCoverResult(targetId, res);
@@ -791,6 +928,7 @@ export const ReviewPage: React.FC<Props> = ({
 
   const toggleCollabVtuber = (vtuberId: number) => {
     userTouchedFormRef.current = true;
+    setHasUnsavedChanges(true);
     setCollabVtuberIds((prev) => {
       const base = prev !== null ? prev : selectedVtuberId != null ? [selectedVtuberId] : [];
       if (base.includes(vtuberId)) {
@@ -852,6 +990,8 @@ export const ReviewPage: React.FC<Props> = ({
     try {
       // Persist any template/VTB/metadata changes before re-rendering so Stage 5 & auto-upload honor them
       await api.patchVideo(bundle.video.id, buildReviewPatch());
+      userTouchedFormRef.current = false;
+      setHasUnsavedChanges(false);
       await api.recolorVideo(bundle.video.id, mode);
       onToast(
         mode === "sync_nonoka"
@@ -929,6 +1069,8 @@ export const ReviewPage: React.FC<Props> = ({
       };
       if (!dryRun) {
         await api.patchVideo(targetId, reviewPatch);
+        userTouchedFormRef.current = false;
+        setHasUnsavedChanges(false);
       }
       const res = await api.uploadVideo(targetId, {
         publish_mode: effectiveMode,
@@ -1058,7 +1200,7 @@ export const ReviewPage: React.FC<Props> = ({
           videos={selectOptions}
           vtubers={vtubers}
           activeId={activeId}
-          onSelectVideo={onSelectVideo}
+          onSelectVideo={handleRequestSelectVideo}
         />
       )}
 
@@ -1315,14 +1457,35 @@ export const ReviewPage: React.FC<Props> = ({
                 )}
               </div>
 
-              {bundle.files["output.mp4"] && (
+              {bundle.files["output.mp4"] ? (
                 <video
                   ref={videoElRef}
-                  key={bundle.video.updated_at}
+                  key={`${bundle.video.id}-${videoMediaVersion}`}
                   controls
-                  src={`/api/videos/${bundle.video.id}/media/output.mp4?t=${encodeURIComponent(bundle.video.updated_at || "")}`}
+                  src={`/api/videos/${bundle.video.id}/media/output.mp4?t=${encodeURIComponent(videoMediaVersion || String(bundle.video.id))}`}
                   style={{ width: "100%", borderRadius: 12, background: "#000" }}
                 />
+              ) : (
+                <div
+                  className="md-banner"
+                  style={{
+                    marginTop: 4,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    background: "var(--md-sys-color-surface-container-low)",
+                    color: "var(--md-sys-color-on-surface)",
+                    border: "1px solid var(--md-sys-color-outline-variant)",
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div className="md-row" style={{ gap: 8, alignItems: "flex-start" }}>
+                    <Icon name="info" size={16} />
+                    <span>
+                      当前未压制带硬字幕的成品 MP4（如归档字幕模式）。您可直接点击右侧投稿按钮上传原片生肉，也可点击「精修后重配色压制」先压制硬字幕。
+                    </span>
+                  </div>
+                </div>
               )}
             </div>
 
@@ -1332,7 +1495,7 @@ export const ReviewPage: React.FC<Props> = ({
                 <div className="md-row" style={{ gap: 6 }}>
                   {bundle.files["final.ass"] && (
                     <a
-                      href={`/api/videos/${bundle.video.id}/media/final.ass`}
+                      href={`/api/videos/${bundle.video.id}/media/final.ass?t=${encodeURIComponent(coverCacheBust || bundle.video.updated_at || "")}`}
                       download
                       className="md-btn text sm"
                       style={{ textDecoration: "none" }}
@@ -1342,7 +1505,7 @@ export const ReviewPage: React.FC<Props> = ({
                   )}
                   {bundle.files["final.srt"] && (
                     <a
-                      href={`/api/videos/${bundle.video.id}/media/final.srt`}
+                      href={`/api/videos/${bundle.video.id}/media/final.srt?t=${encodeURIComponent(coverCacheBust || bundle.video.updated_at || "")}`}
                       download
                       className="md-btn text sm"
                       style={{ textDecoration: "none" }}
@@ -1356,21 +1519,57 @@ export const ReviewPage: React.FC<Props> = ({
                 <p className="md-card-subtitle">暂无抽样字幕记录。</p>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {bundle.samples.map((s, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: 10,
-                        background: "var(--md-sys-color-surface-container-lowest)",
-                        border: "1px solid var(--md-sys-color-outline-variant)",
-                      }}
-                    >
-                      <div className="md-card-subtitle tabular-nums">{s.time}</div>
-                      <div style={{ fontWeight: 600, marginTop: 2 }}>{s.zh || "(无中文)"}</div>
-                      <div className="md-card-subtitle">{s.ja}</div>
-                    </div>
-                  ))}
+                  {bundle.samples.map((s, idx) => {
+                    const canSeek = bundle.files["output.mp4"] && parseSubtitleTimestampSec(s.time) != null;
+                    return canSeek ? (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => handleSeekToSubtitle(s.time)}
+                        style={{
+                          width: "100%",
+                          textAlign: "left",
+                          fontFamily: "inherit",
+                          color: "inherit",
+                          cursor: "pointer",
+                          padding: "10px 12px",
+                          borderRadius: 10,
+                          background: "var(--md-sys-color-surface-container-lowest)",
+                          border: "1px solid var(--md-sys-color-outline-variant)",
+                        }}
+                        title={`点击跳转到视频 ${s.time} 处播放核对`}
+                      >
+                        <div className="md-row-between">
+                          <span className="md-card-subtitle tabular-nums">{s.time}</span>
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--md-sys-color-primary)",
+                              fontWeight: 600,
+                            }}
+                          >
+                            ▶ 跳转播放
+                          </span>
+                        </div>
+                        <div style={{ fontWeight: 600, marginTop: 2 }}>{s.zh || "(无中文)"}</div>
+                        <div className="md-card-subtitle">{s.ja}</div>
+                      </button>
+                    ) : (
+                      <div
+                        key={idx}
+                        style={{
+                          padding: "10px 12px",
+                          borderRadius: 10,
+                          background: "var(--md-sys-color-surface-container-lowest)",
+                          border: "1px solid var(--md-sys-color-outline-variant)",
+                        }}
+                      >
+                        <div className="md-card-subtitle tabular-nums">{s.time}</div>
+                        <div style={{ fontWeight: 600, marginTop: 2 }}>{s.zh || "(无中文)"}</div>
+                        <div className="md-card-subtitle">{s.ja}</div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1563,6 +1762,7 @@ export const ReviewPage: React.FC<Props> = ({
                         className="md-btn text sm"
                         onClick={() => {
                           userTouchedFormRef.current = true;
+                          setHasUnsavedChanges(true);
                           setCollabVtuberIds(null);
                         }}
                       >
@@ -1623,6 +1823,7 @@ export const ReviewPage: React.FC<Props> = ({
                 onChange={(e) => {
                   userTouchedFormRef.current = true;
                   userEditedTitleRef.current = true;
+                  setHasUnsavedChanges(true);
                   setTitleZh(e.target.value);
                 }}
               />
@@ -1636,6 +1837,7 @@ export const ReviewPage: React.FC<Props> = ({
                   value={biliTid}
                   onChange={(e) => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setBiliTid(Number(e.target.value));
                   }}
                 >
@@ -1653,6 +1855,7 @@ export const ReviewPage: React.FC<Props> = ({
                   value={biliTagsText}
                   onChange={(e) => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setBiliTagsText(e.target.value);
                   }}
                 />
@@ -1670,6 +1873,7 @@ export const ReviewPage: React.FC<Props> = ({
               sectionId={biliSectionId}
               onChange={(sid, secId) => {
                 userTouchedFormRef.current = true;
+                setHasUnsavedChanges(true);
                 setBiliSeasonId(sid);
                 setBiliSectionId(secId);
               }}
@@ -1703,6 +1907,7 @@ export const ReviewPage: React.FC<Props> = ({
                 onChange={(e) => {
                   userTouchedFormRef.current = true;
                   userEditedDescRef.current = true;
+                  setHasUnsavedChanges(true);
                   setDescZh(e.target.value);
                 }}
               />
@@ -1717,6 +1922,7 @@ export const ReviewPage: React.FC<Props> = ({
                   className={`md-btn-group-item ${publishMode === "private" ? "active" : ""}`}
                   onClick={() => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setPublishMode("private");
                   }}
                 >
@@ -1729,6 +1935,7 @@ export const ReviewPage: React.FC<Props> = ({
                   className={`md-btn-group-item ${publishMode === "scheduled" ? "active" : ""}`}
                   onClick={() => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setPublishMode("scheduled");
                   }}
                 >
@@ -1741,6 +1948,7 @@ export const ReviewPage: React.FC<Props> = ({
                   className={`md-btn-group-item ${publishMode === "public" ? "active" : ""}`}
                   onClick={() => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setPublishMode("public");
                   }}
                 >
@@ -1762,10 +1970,12 @@ export const ReviewPage: React.FC<Props> = ({
                   value={delayHoursInput}
                   onChange={(e) => {
                     userTouchedFormRef.current = true;
+                    setHasUnsavedChanges(true);
                     setDelayHoursInput(e.target.value);
                   }}
                   onBlur={() => {
-                    const n = Number(delayHoursInput.trim());
+                    const raw = delayHoursInput.trim();
+                    const n = raw === "" ? NaN : Number(raw);
                     const clamped = Number.isFinite(n) ? Math.max(4, Math.min(48, Math.round(n))) : 8;
                     setDelayHoursInput(String(clamped));
                   }}
@@ -1783,6 +1993,7 @@ export const ReviewPage: React.FC<Props> = ({
                 label="锁定永久保留原片与成品"
                 onChange={() => {
                   userTouchedFormRef.current = true;
+                  setHasUnsavedChanges(true);
                   setKeepForever(!keepForever);
                 }}
               />
@@ -1812,6 +2023,11 @@ export const ReviewPage: React.FC<Props> = ({
               >
                 {nonokaSync?.has_changes ? "同步改动并重压" : "精修后重配色压制"}
               </button>
+              {hasUnsavedChanges && (
+                <span className="md-status-pill warning" style={{ marginRight: "auto" }}>
+                  有未保存修改
+                </span>
+              )}
               <button className="md-btn outlined" disabled={busy || isUploading || isProcessing} onClick={handleSaveMeta}>
                 保存修改
               </button>

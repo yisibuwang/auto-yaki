@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import io
 import json
 import math
+import re
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from PIL import Image
@@ -53,36 +57,50 @@ from ..db.models import (
 )
 from ..db.repository import Repository
 from ..pipeline.ai_chunker import ENGINE_LIMIT_PROFILES
+from ..pipeline.ass_colorizer import StyleProfile
 from ..pipeline.avatar import (
     avatar_path_for,
     cache_vtuber_avatar,
     download_image_bytes,
 )
-from ..pipeline.bilibili_auth import poll_tv_qrcode, request_tv_qrcode
+from ..pipeline.bilibili_auth import inspect_biliup_cookies, poll_tv_qrcode, request_tv_qrcode
 from ..pipeline.bilibili_season import add_video_to_bilibili_season, list_bilibili_seasons
-from ..pipeline.cleaner import ACTIVE_CLEANUP_BLOCKED_STATUSES, DiskCleaner
+from ..pipeline.cleaner import ACTIVE_CLEANUP_BLOCKED_STATUSES, CLEANUP_PROTECTED_STATUSES, DiskCleaner
 from ..pipeline.downloader import normalize_rate_limit, sanitize_ytdlp_extra_args
 from ..pipeline.metadata import load_info_json, render_cover_badge
 from ..pipeline.monitor import (
     compute_live_recheck_until,
+    expand_playlist_video_urls,
     friendly_live_wait_message,
     infer_live_status_from_error,
     is_live_or_upcoming_error,
     parse_youtube_video_id,
     probe_single_video_url,
+    probe_youtube_watch_html,
     resolve_youtube_channel,
 )
 from ..pipeline.nonoka_sync import (
     inspect_nonoka_sync_status,
+    load_render_plan,
+    out_to_src,
     read_nonoka_disk_document,
     write_recolor_request,
 )
 from ..pipeline.notifier import NotificationConfig, Notifier
-from ..pipeline.renderer import estimate_output_size
-from ..pipeline.tool_installer import TOOL_CATALOG, install_tool, resolve_tool_executable
+from ..pipeline.renderer import RenderConfig, estimate_output_size
+from ..pipeline.tool_installer import (
+    TOOL_CATALOG,
+    check_tool_latest_version,
+    detect_tool_version,
+    install_tool,
+    is_tool_version_newer,
+    resolve_tool_executable,
+)
 from ..pipeline.upload_orchestrator import (
     UploadPreconditionError,
     compute_smart_retry_status,
+    normalize_retry_config,
+    normalize_timeout_config,
     resolve_retry_config,
     resolve_timeout_config,
     start_bilibili_upload,
@@ -95,11 +113,19 @@ from ..pipeline.voiceprint import (
     pack_embedding,
 )
 from ..system.autostart import AutostartManager
-from ..system.diagnostics import build_diagnostics_zip
+from ..system.diagnostics import build_diagnostics_zip, redact_text
 from ..system.file_dialog import pick_local_file
 from ..system.fonts import list_system_fonts
 from ..system.process import hidden_subprocess_kwargs
-from ..system.proxy import resolve_effective_proxy, resolve_proxy_info
+from ..system.proxy import (
+    DIRECT_PROXY_SENTINEL,
+    apply_httpx_proxy_kwargs,
+    detect_system_proxy,
+    is_valid_proxy_url,
+    normalize_proxy_url,
+    resolve_effective_proxy,
+    resolve_proxy_info,
+)
 from ..system.updater import (
     APP_VERSION,
     AppUpdateManager,
@@ -121,11 +147,40 @@ _ALLOWED_MEDIA_FILES = {
 }
 
 
+_RETRY_TARGET_ALLOWLIST = {
+    VideoStatus.QUEUED_DOWNLOAD,
+    VideoStatus.QUEUED_AI,
+    VideoStatus.COLORING_ASS,
+    VideoStatus.RENDERING,
+    VideoStatus.POST_PROCESSING,
+}
+_INFLIGHT_EXEC_STATUSES = {
+    VideoStatus.DOWNLOADING,
+    VideoStatus.PROCESSING_AI,
+    VideoStatus.UPLOADING,
+}
+_MAX_VOICEPRINT_BYTES = 30 * 1024 * 1024
+_MAX_VOICEPRINT_B64_LEN = int(_MAX_VOICEPRINT_BYTES * 4 / 3) + 1024
+_MAX_COVER_BYTES = 20 * 1024 * 1024
+_MAX_COVER_B64_LEN = int(_MAX_COVER_BYTES * 4 / 3) + 1024
+_VALID_RENDER_PRESETS = {
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+}
+
+
 class VideoReviewUpdate(BaseModel):
     vtuber_id: int | None = None
     collab_vtuber_ids: list[int] | None = None
-    title_zh: str | None = None
-    desc_zh: str | None = None
+    title_zh: str | None = Field(default=None, max_length=200)
+    desc_zh: str | None = Field(default=None, max_length=4000)
     keep_forever: bool | None = None
     publish_template_id: int | None = None
     bili_tid: int | None = None
@@ -139,7 +194,7 @@ class VideoReviewUpdate(BaseModel):
 class VideoCoverUpdatePayload(BaseModel):
     mode: str = Field(default="badge", pattern="^(badge|frame|upload|reset)$")
     badge_text: str | None = None
-    accent_hex: str | None = None
+    accent_hex: str | None = Field(default=None, pattern=r"^(?:|#[0-9A-Fa-f]{6})$")
     position: str | None = Field(default=None, pattern="^(top-left|top-right|bottom-left|bottom-right)$")
     timestamp_sec: float | None = Field(default=None, ge=0.0)
     frame_source: str = Field(default="source", pattern="^(source|output)$")
@@ -266,27 +321,121 @@ class EnqueueVideoUrlPayload(BaseModel):
     collab_vtuber_ids: list[int] | None = None
 
 
+class EnqueueBatchUrlsPayload(BaseModel):
+    urls: list[str] = Field(default_factory=list)
+    vtuber_id: int | None = None
+    force_requeue: bool = False
+    allow_live_wait: bool = False
+    collab_vtuber_ids: list[int] | None = None
+
+
+class VideoPriorityPayload(BaseModel):
+    pinned: bool = True
+
+
+class TestProxyPayload(BaseModel):
+    proxy_mode: str | None = None
+    proxy: str | None = None
+
+
 class OpenNonokaPayload(BaseModel):
     restart_if_running: bool = False
 
 
+_YT_AUTH_COOKIE_NAMES = {
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "LOGIN_INFO",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+}
+
+
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
+    empty: dict[str, Any] = {
+        "configured": False,
+        "line_count": 0,
+        "path": str(path),
+        "updated_at": "",
+        "mid": 0,
+        "expires_at": "",
+        "expired": False,
+        "expiring_soon": False,
+        "warning": "",
+    }
     if not path.is_file():
-        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": "", "mid": 0}
+        return empty
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
         mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         mid = 0
+        expires_at = ""
+        expired = False
+        expiring_soon = False
+        warning = ""
         if is_json:
-            parsed = json.loads(text)
-            count = len(parsed) if isinstance(parsed, (dict, list)) else 1
-            if isinstance(parsed, dict) and isinstance(parsed.get("token_info"), dict):
-                mid = int(parsed["token_info"].get("mid") or 0)
+            info = inspect_biliup_cookies(path)
+            return {
+                "configured": bool(info["configured"]),
+                "line_count": int(info["line_count"]),
+                "path": str(path),
+                "updated_at": mtime,
+                "mid": int(info["mid"]),
+                "expires_at": str(info["expires_at"]),
+                "expired": bool(info["expired"]),
+                "expiring_soon": bool(info["expiring_soon"]),
+                "warning": str(info["warning"]),
+            }
         else:
-            count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
-        return {"configured": count > 0, "line_count": count, "path": str(path), "updated_at": mtime, "mid": mid}
+            now_ts = time.time()
+            count = 0
+            auth_expiries: list[int] = []
+            all_expiries: list[int] = []
+            for ln in text.splitlines():
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                count += 1
+                parts = ln.split("\t")
+                if len(parts) >= 6:
+                    try:
+                        exp_ts = int(float(parts[4].strip()))
+                    except (ValueError, TypeError):
+                        exp_ts = 0
+                    name = parts[5].strip()
+                    if exp_ts > 0:
+                        all_expiries.append(exp_ts)
+                        if name in _YT_AUTH_COOKIE_NAMES:
+                            auth_expiries.append(exp_ts)
+            chosen = auth_expiries or all_expiries
+            if chosen:
+                earliest = min(chosen)
+                expires_at = datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                if earliest <= now_ts:
+                    expired = True
+                    warning = "部分关键 YouTube 登录 Cookie 已过期，建议重新导出并保存"
+                elif earliest - now_ts <= 7 * 86400:
+                    expiring_soon = True
+                    days_left = max(1, int((earliest - now_ts) // 86400))
+                    warning = f"部分关键 YouTube Cookie 将在约 {days_left} 天内过期"
+        return {
+            "configured": count > 0,
+            "line_count": count,
+            "path": str(path),
+            "updated_at": mtime,
+            "mid": mid,
+            "expires_at": expires_at,
+            "expired": expired,
+            "expiring_soon": expiring_soon,
+            "warning": warning,
+        }
     except Exception:  # noqa: BLE001
-        return {"configured": False, "line_count": 0, "path": str(path), "updated_at": "", "mid": 0}
+        return empty
 
 
 def create_router(
@@ -312,6 +461,7 @@ def create_router(
         ),
     )
     tool_install_state: dict[str, dict[str, Any]] = {}
+    tool_latest_versions: dict[str, str] = {}
     tool_install_lock = threading.Lock()
 
     def _build_detector() -> NonokaDetector:
@@ -419,7 +569,7 @@ def create_router(
         is_blocked_status = (
             video.status in ACTIVE_CLEANUP_BLOCKED_STATUSES
             if strict_status
-            else video.status == VideoStatus.UPLOADING
+            else video.status in _INFLIGHT_EXEC_STATUSES
         )
         if is_running_here or is_blocked_status:
             raise HTTPException(
@@ -537,12 +687,21 @@ def create_router(
     @router.post("/api/subtitle-presets", status_code=201)
     def create_subtitle_preset(payload: SubtitlePresetCreate) -> dict[str, Any]:
         try:
+            StyleProfile.model_validate(payload.style)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"字幕样式参数无效：{exc}") from exc
+        try:
             return repo.create_subtitle_preset(payload).model_dump()
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="字幕样式模板名称已存在") from exc
 
     @router.patch("/api/subtitle-presets/{preset_id}")
     def update_subtitle_preset(preset_id: int, payload: SubtitlePresetUpdate) -> dict[str, Any]:
+        if payload.style is not None:
+            try:
+                StyleProfile.model_validate(payload.style)
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"字幕样式参数无效：{exc}") from exc
         try:
             updated = repo.update_subtitle_preset(preset_id, payload)
         except sqlite3.IntegrityError as exc:
@@ -704,6 +863,64 @@ def create_router(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @router.post("/api/system/test-proxy")
+    def test_proxy_connectivity(payload: TestProxyPayload | None = None) -> dict[str, Any]:
+        """Test reachability and latency to YouTube & Bilibili using saved or draft proxy settings."""
+        if payload is not None and payload.proxy_mode in {"system", "custom", "none"}:
+            mode = payload.proxy_mode
+            if mode == "none":
+                eff_proxy = DIRECT_PROXY_SENTINEL
+                display_proxy = ""
+            elif mode == "custom":
+                display_proxy = normalize_proxy_url(payload.proxy or "")
+                eff_proxy = display_proxy
+            else:
+                display_proxy = detect_system_proxy()
+                eff_proxy = display_proxy
+        else:
+            eff_proxy = resolve_effective_proxy(repo)
+            display_proxy = "" if eff_proxy == DIRECT_PROXY_SENTINEL else eff_proxy
+
+        def _probe(target_url: str) -> dict[str, Any]:
+            t0 = time.perf_counter()
+            kwargs: dict[str, Any] = {
+                "timeout": 8.0,
+                "follow_redirects": True,
+                "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Auto-Yaki/1.3"},
+            }
+            apply_httpx_proxy_kwargs(kwargs, eff_proxy)
+            try:
+                with httpx.Client(**kwargs) as client:
+                    resp = client.get(target_url)
+                ms = int(round((time.perf_counter() - t0) * 1000))
+                ok = 200 <= resp.status_code < 400
+                return {
+                    "ok": ok,
+                    "status_code": resp.status_code,
+                    "latency_ms": ms,
+                    "error": "" if ok else f"HTTP {resp.status_code}",
+                }
+            except Exception as exc:  # noqa: BLE001
+                ms = int(round((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "status_code": 0,
+                    "latency_ms": ms,
+                    "error": str(exc).splitlines()[0][:180],
+                }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_yt = pool.submit(_probe, "https://www.youtube.com/generate_204")
+            f_bili = pool.submit(_probe, "https://api.bilibili.com/x/web-interface/nav")
+            yt_res = f_yt.result()
+            bili_res = f_bili.result()
+
+        return {
+            "effective_proxy": display_proxy,
+            "youtube": yt_res,
+            "bilibili": bili_res,
+        }
+
     # ------------------------------------------------------------------
     # Tool Catalog & One-Click Downloader
     # ------------------------------------------------------------------
@@ -721,18 +938,44 @@ def create_router(
         items: list[dict[str, Any]] = []
         with tool_install_lock:
             states = {k: dict(v) for k, v in tool_install_state.items()}
+            latest_map = dict(tool_latest_versions)
         for entry in TOOL_CATALOG:
             tid = entry["id"]
             resolved = resolve_tool_executable(tid, config.tools_dir, configured_map.get(tid, ""))
+            installed_ver = detect_tool_version(tid, resolved) if resolved else ""
+            latest_ver = latest_map.get(tid, "")
+            has_update = is_tool_version_newer(latest_ver, installed_ver)
             items.append(
                 {
                     **entry,
                     "installed": bool(resolved),
                     "resolved_path": resolved,
+                    "version": installed_ver,
+                    "latest_version": latest_ver,
+                    "has_update": has_update,
                     "install_state": states.get(tid, {"running": False, "progress": 0.0, "message": "", "error": ""}),
                 }
             )
         return items
+
+    @router.post("/api/tools/check-updates")
+    def check_tools_updates() -> dict[str, Any]:
+        """Check upstream latest versions for yt-dlp / biliup / node and return updated catalog."""
+        proxy = resolve_effective_proxy(repo)
+        check_ids = ["yt-dlp", "biliup", "node"]
+        found: dict[str, str] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {pool.submit(check_tool_latest_version, tid, proxy=proxy): tid for tid in check_ids}
+            for fut, tid in futs.items():
+                try:
+                    ver = fut.result()
+                except Exception:  # noqa: BLE001
+                    ver = ""
+                if ver:
+                    found[tid] = ver
+        with tool_install_lock:
+            tool_latest_versions.update(found)
+        return {"latest": found, "catalog": get_tools_catalog()}
 
     @router.post("/api/tools/install", status_code=202)
     def trigger_tool_install(payload: ToolInstallPayload) -> dict[str, Any]:
@@ -801,7 +1044,7 @@ def create_router(
 
     @router.put("/api/settings/cookies/youtube")
     def save_youtube_cookies(payload: CookieTextPayload) -> dict[str, Any]:
-        content = payload.content.strip()
+        content = payload.content.lstrip("\ufeff").strip()
         if not content:
             raise HTTPException(status_code=400, detail="Cookies 内容不能为空")
         valid_lines = [
@@ -834,7 +1077,7 @@ def create_router(
 
     @router.put("/api/settings/cookies/bilibili")
     def save_bilibili_cookies(payload: CookieTextPayload) -> dict[str, Any]:
-        content = payload.content.strip()
+        content = payload.content.lstrip("\ufeff").strip()
         if not content:
             raise HTTPException(status_code=400, detail="B 站 cookies.json 内容不能为空")
         try:
@@ -845,7 +1088,13 @@ def create_router(
             raise HTTPException(status_code=400, detail=f"B 站 Cookies JSON 格式无效：{exc}") from exc
         config.cookies_dir.mkdir(parents=True, exist_ok=True)
         dest = config.cookies_dir / "biliup_cookies.json"
-        dest.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(dest)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         return _cookie_file_status(dest, is_json=True)
 
     @router.delete("/api/settings/cookies/bilibili")
@@ -878,7 +1127,10 @@ def create_router(
     def resolve_channel(payload: ResolveChannelPayload) -> dict[str, str]:
         proxy = resolve_effective_proxy(repo)
         dl_cfg = repo.get_setting("download", {}) or {}
-        yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")) or "yt-dlp"
+        yt_dlp_bin = (
+            resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
+            or "yt-dlp"
+        )
         try:
             return resolve_youtube_channel(payload.input, proxy=proxy, yt_dlp_bin=yt_dlp_bin)
         except Exception as exc:  # noqa: BLE001
@@ -958,10 +1210,22 @@ def create_router(
         if not det.data_dir:
             raise HTTPException(status_code=400, detail="未检测到 Nonoka Sub X 数据目录")
 
+        snap = worker.snapshot()
+        active_stage = str(snap.get("active_stage") or "")
+        if session_mgr.active_leases > 0 or active_stage.startswith("ai"):
+            raise HTTPException(
+                status_code=409,
+                detail="后台正在执行 AI 听译或占用 Nonoka 引擎，请等待当前 AI 任务完成或先暂停/取消后再打开 Nonoka 桌面端。",
+            )
+
         work_dir = _video_work_dir(video)
         source_mp4 = work_dir / "source.mp4"
         if not source_mp4.is_file():
-            cands = [p for p in work_dir.glob("source.*") if p.suffix.lower() in _VIDEO_EXTENSIONS]
+            cands = [
+                p
+                for p in work_dir.glob("source.*")
+                if p.stem == "source" and p.suffix.lower() in _VIDEO_EXTENSIONS and p.is_file() and p.stat().st_size > 0
+            ]
             source_mp4 = cands[0] if cands else source_mp4
         if not source_mp4.is_file():
             raise HTTPException(status_code=404, detail="原视频文件不存在（可能已被清理）")
@@ -1142,7 +1406,25 @@ def create_router(
         before = repo.get_vtuber(vtuber_id)
         if before is None:
             raise HTTPException(status_code=404, detail="VTuber not found")
-        updated = repo.update_vtuber(vtuber_id, payload)
+        eff_min = (
+            payload.min_auto_duration_sec
+            if payload.min_auto_duration_sec is not None
+            else before.min_auto_duration_sec
+        )
+        eff_max = (
+            payload.max_auto_duration_sec
+            if payload.max_auto_duration_sec is not None
+            else before.max_auto_duration_sec
+        )
+        if eff_min > 0 and eff_min > eff_max:
+            raise HTTPException(
+                status_code=400,
+                detail="最短自动收录时长（秒）不能大于自动压制时长上限（秒）",
+            )
+        try:
+            updated = repo.update_vtuber(vtuber_id, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="VTuber not found")
         url_changed = (payload.channel_url is not None and payload.channel_url != before.channel_url) or (
@@ -1160,6 +1442,14 @@ def create_router(
         if not repo.delete_vtuber(vtuber_id):
             raise HTTPException(status_code=404, detail="VTuber not found")
         avatar_path_for(config.avatars_dir, vtuber_id).unlink(missing_ok=True)
+        vp_dir = config.voiceprints_dir / f"vtb_{int(vtuber_id)}"
+        try:
+            vp_root = config.voiceprints_dir.resolve()
+            resolved_vp_dir = vp_dir.resolve()
+            if vp_root in resolved_vp_dir.parents and resolved_vp_dir.is_dir():
+                shutil.rmtree(resolved_vp_dir, ignore_errors=True)
+        except OSError:
+            pass
         return {"deleted": True}
 
     @router.get("/api/vtubers/{vtuber_id}/avatar")
@@ -1231,17 +1521,36 @@ def create_router(
 
         wrote_upload_file = False
         if payload.content_base64:
-            safe_name = Path(payload.filename).name or "sample.wav"
-            dest = vtb_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+            raw_b64 = payload.content_base64.strip()
+            if len(raw_b64) > _MAX_VOICEPRINT_B64_LEN:
+                raise HTTPException(status_code=400, detail="声纹音频样本过大（请控制在 30 MB 以内）")
+            raw_stem = Path(payload.filename or "sample.wav").name
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._") or "sample.wav"
+            dest = vtb_dir / f"{uuid.uuid4().hex[:8]}_{safe_name[:80]}"
             try:
-                dest.write_bytes(base64.b64decode(payload.content_base64))
+                decoded = base64.b64decode(raw_b64)
+                if len(decoded) > _MAX_VOICEPRINT_BYTES:
+                    raise HTTPException(status_code=400, detail="声纹音频样本过大（请控制在 30 MB 以内）")
+                dest.write_bytes(decoded)
+            except HTTPException:
+                dest.unlink(missing_ok=True)
+                raise
             except Exception as exc:  # noqa: BLE001
                 dest.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail=f"Invalid base64 audio payload: {exc}") from exc
             source_audio = dest
             wrote_upload_file = True
         elif payload.sample_path:
-            source_audio = Path(payload.sample_path).expanduser().resolve()
+            raw_sample = Path(payload.sample_path).expanduser()
+            try:
+                data_root = config.data_dir.resolve()
+                source_audio = raw_sample.resolve()
+                if data_root not in source_audio.parents or raw_sample.is_symlink():
+                    raise HTTPException(status_code=403, detail="禁止从应用数据目录以外读取声纹样本路径")
+            except HTTPException:
+                raise
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"无效的样本路径：{exc}") from exc
             if not source_audio.is_file():
                 raise HTTPException(status_code=404, detail="Audio sample file not found")
         else:
@@ -1295,8 +1604,17 @@ def create_router(
 
     @router.delete("/api/voiceprints/{voiceprint_id}")
     def delete_voiceprint(voiceprint_id: int) -> dict[str, bool]:
+        existing_vp = repo.get_voiceprint(voiceprint_id)
         if not repo.delete_voiceprint(voiceprint_id):
             raise HTTPException(status_code=404, detail="Voiceprint not found")
+        if existing_vp and existing_vp.sample_path:
+            try:
+                vp_root = config.voiceprints_dir.resolve()
+                sp = Path(existing_vp.sample_path).resolve()
+                if vp_root in sp.parents and sp.is_file():
+                    sp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return {"deleted": True}
 
     @router.get("/api/system/autostart")
@@ -1305,7 +1623,10 @@ def create_router(
 
     @router.put("/api/system/autostart")
     def set_autostart(payload: AutostartPayload) -> dict[str, bool]:
-        enabled = autostart_mgr.set_enabled(payload.enabled)
+        try:
+            enabled = autostart_mgr.set_enabled(payload.enabled)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {"supported": autostart_mgr.supported, "enabled": enabled}
 
     # ------------------------------------------------------------------
@@ -1361,15 +1682,53 @@ def create_router(
             "skipped_active_ids": skipped_active_ids,
         }
 
+    def _read_safe_log_tail(log_path_raw: str, max_lines: int = 40, max_bytes: int = 4096) -> str:
+        if not (log_path_raw or "").strip():
+            return ""
+        try:
+            p = Path(log_path_raw).resolve()
+            data_root = config.data_dir.resolve()
+            if p != data_root and data_root not in p.parents:
+                return ""
+            if not p.is_file():
+                return ""
+            raw_text = p.read_text(encoding="utf-8", errors="replace")
+            tail = "\n".join(raw_text.splitlines()[-max_lines:])
+            if len(tail) > max_bytes:
+                tail = tail[-max_bytes:]
+            return tail.strip()
+        except OSError:
+            return ""
+
     @router.get("/api/videos/{video_row_id}")
     def get_video(video_row_id: int) -> dict[str, Any]:
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        runs_payload: list[dict[str, Any]] = []
+        for r in repo.list_task_runs(video_row_id):
+            item = r.model_dump()
+            item["log_tail"] = _read_safe_log_tail(r.log_path)
+            runs_payload.append(item)
         return {
             "video": _serialize_video(video),
-            "runs": [r.model_dump() for r in repo.list_task_runs(video_row_id)],
+            "runs": runs_payload,
         }
+
+    @router.post("/api/videos/{video_row_id}/priority")
+    def set_video_priority(video_row_id: int, payload: VideoPriorityPayload) -> dict[str, Any]:
+        """Promote a queued video ahead of other waiting tasks or clear its priority boost."""
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        updated = repo.set_video_priority(video_row_id, pinned=payload.pinned)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        events.publish(
+            "worker.state",
+            {"video_id": updated.id, "priority": updated.priority, "action": "priority"},
+        )
+        return _serialize_video(updated)
 
     @router.get("/api/videos/{video_row_id}/review")
     def get_video_review(video_row_id: int) -> dict[str, Any]:
@@ -1390,6 +1749,13 @@ def create_router(
             name: (work_dir / name).is_file()
             for name in ("cover_marked.jpg", "source.jpg", "output.mp4", "final.ass", "final.srt")
         }
+        output_mtime = 0.0
+        out_p = work_dir / "output.mp4"
+        if out_p.is_file():
+            try:
+                output_mtime = round(out_p.stat().st_mtime, 3)
+            except OSError:
+                output_mtime = 0.0
         engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
         det = _build_detector().detect() if (engine_backend == "nonoka" and video.nonoka_video_id) else None
         nonoka_sync = inspect_nonoka_sync_status(
@@ -1399,10 +1765,11 @@ def create_router(
             source_duration_sec=float(video.duration_sec or 0.0),
         )
         return {
-            "video": video.model_dump(),
-            "vtuber": vtuber.model_dump() if vtuber else None,
+            "video": _serialize_video(video),
+            "vtuber": _serialize_vtuber(vtuber) if vtuber else None,
             "samples": samples,
             "files": files,
+            "output_mtime": output_mtime,
             "nonoka_sync": nonoka_sync,
             "cover_settings": _read_cover_settings(work_dir, vtuber),
         }
@@ -1414,16 +1781,27 @@ def create_router(
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
-        target = _video_work_dir(video) / filename
-        if not target.is_file():
+        work_dir = _video_work_dir(video)
+        target = work_dir / filename
+        try:
+            resolved_root = config.videos_dir.resolve()
+            resolved_target = target.resolve()
+            if resolved_root not in resolved_target.parents or target.is_symlink():
+                raise HTTPException(status_code=403, detail="禁止访问工作目录以外的路径")
+        except HTTPException:
+            raise
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Media artifact not found") from exc
+        if not resolved_target.is_file():
             raise HTTPException(status_code=404, detail="Media artifact not found")
-        return FileResponse(target)
+        return FileResponse(resolved_target, headers={"Cache-Control": "no-cache"})
 
     @router.patch("/api/videos/{video_row_id}")
     def patch_video(video_row_id: int, payload: VideoReviewUpdate) -> dict[str, Any]:
         existing = repo.get_video(video_row_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        _ensure_video_not_active(existing, "修改审片信息", strict_status=False)
         raw_fields = payload.model_dump(exclude_unset=True)
         nullable_fields = {
             "vtuber_id",
@@ -1498,6 +1876,7 @@ def create_router(
         video = repo.get_video(video_row_id)
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
+        _ensure_video_not_active(video, "修改封面", strict_status=False)
         vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
         work_dir = _video_work_dir(video)
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -1510,11 +1889,13 @@ def create_router(
                 raise HTTPException(status_code=400, detail="请提供封面图片数据")
             if "," in raw_b64 and raw_b64[:40].lower().startswith("data:image/"):
                 raw_b64 = raw_b64.split(",", 1)[1]
+            if len(raw_b64) > _MAX_COVER_B64_LEN:
+                raise HTTPException(status_code=400, detail="封面图片过大（请控制在 20 MB 以内）")
             try:
                 raw_bytes = base64.b64decode(raw_b64, validate=False)
             except Exception as exc:  # noqa: BLE001
                 raise HTTPException(status_code=400, detail=f"封面图片 Base64 解码失败：{exc}") from exc
-            if len(raw_bytes) > 20 * 1024 * 1024:
+            if len(raw_bytes) > _MAX_COVER_BYTES:
                 raise HTTPException(status_code=400, detail="封面图片过大（请控制在 20 MB 以内）")
             try:
                 with Image.open(io.BytesIO(raw_bytes)) as im:
@@ -1533,25 +1914,39 @@ def create_router(
             output_mp4 = work_dir / "output.mp4"
             source_mp4 = work_dir / "source.mp4"
             extra_sources = [
-                p for p in work_dir.glob("source.*") if p.suffix.lower() in _VIDEO_EXTENSIONS and p != source_mp4
+                p
+                for p in work_dir.glob("source.*")
+                if p.stem == "source" and p.suffix.lower() in _VIDEO_EXTENSIONS and p != source_mp4
             ]
             if payload.frame_source == "output":
                 source_candidates = [output_mp4, source_mp4, *extra_sources]
             else:
                 source_candidates = [source_mp4, *extra_sources, output_mp4]
-            media_file = next((p for p in source_candidates if p.is_file()), None)
+            media_file = next((p for p in source_candidates if p.is_file() and p.stat().st_size > 0), None)
             if media_file is None:
                 raise HTTPException(status_code=404, detail="本地未找到可用视频文件，无法截取封面帧")
             ts = max(0.0, float(payload.timestamp_sec or 0.0))
+            # If capturing clean frame from source.mp4 on a Nonoka-trimmed video, map preview output time -> source time
+            if payload.frame_source == "source" and media_file != output_mp4:
+                plan = load_render_plan(work_dir) or {}
+                raw_pieces = plan.get("video_edit_pieces") or []
+                pieces = [
+                    (float(p["t0"]), float(p["t1"]))
+                    for p in raw_pieces
+                    if isinstance(p, dict) and float(p.get("t1", 0)) > float(p.get("t0", 0))
+                ]
+                if pieces:
+                    ts = out_to_src(pieces, ts)
             if video.duration_sec and video.duration_sec > 1:
                 ts = min(ts, max(0.0, float(video.duration_sec) - 0.1))
-            tmp_custom = work_dir / "cover_custom.tmp.jpg"
+            tmp_custom = work_dir / f".cover_custom.{uuid.uuid4().hex[:8]}.tmp.jpg"
             tmp_custom.unlink(missing_ok=True)
             try:
                 completed = subprocess.run(
                     [
                         ffmpeg_bin,
                         "-y",
+                        "-nostdin",
                         "-ss",
                         f"{ts:.3f}",
                         "-i",
@@ -1581,7 +1976,6 @@ def create_router(
             base_image = custom_path
 
         elif payload.mode == "reset":
-            custom_path.unlink(missing_ok=True)
             base_image = _find_original_thumbnail(work_dir)
             if base_image is None:
                 raise HTTPException(status_code=404, detail="未找到原始视频封面，无法恢复")
@@ -1626,6 +2020,9 @@ def create_router(
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"生成封面失败：{exc}") from exc
+
+        if payload.mode == "reset":
+            custom_path.unlink(missing_ok=True)
 
         _write_cover_settings(work_dir, badge_text=badge_text, accent_hex=accent_hex, position=position)
         updated = repo.update_video(video.id, work_dir=str(work_dir)) or video
@@ -1697,6 +2094,8 @@ def create_router(
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
         _ensure_video_not_active(video, "重试", strict_status=False)
+        if target_status is not None and target_status not in _RETRY_TARGET_ALLOWLIST:
+            raise HTTPException(status_code=400, detail=f"不支持重试跳转至目标状态：{target_status.value}")
         next_status = target_status
         if next_status is None:
             next_status = compute_smart_retry_status(repo, video, _video_work_dir(video), fresh=fresh)
@@ -1727,7 +2126,20 @@ def create_router(
         if video is None:
             raise HTTPException(status_code=404, detail="Video not found")
         _ensure_video_not_active(video, "重配色压制", strict_status=False)
-        write_recolor_request(_video_work_dir(video), mode)
+        work_dir = _video_work_dir(video)
+        has_local_subs = work_dir.is_dir() and any(
+            (work_dir / fname).is_file()
+            for fname in ("nonoka_document.json", "final.ass", "final.srt")
+        )
+        has_chunk_manifest = (work_dir / "ai_chunks" / "manifest.json").is_file()
+        has_nonoka_doc = False
+        if not has_local_subs and not has_chunk_manifest and video.nonoka_video_id:
+            det = _build_detector().detect()
+            if det.data_dir and read_nonoka_disk_document(det.data_dir, video.nonoka_video_id) is not None:
+                has_nonoka_doc = True
+        if not (has_local_subs or has_chunk_manifest or has_nonoka_doc):
+            raise HTTPException(status_code=400, detail="当前视频尚未生成字幕文档，请先执行 AI 听译后再重配色压制。")
+        write_recolor_request(work_dir, mode)
         updated = repo.update_video(
             video_row_id,
             status=VideoStatus.COLORING_ASS,
@@ -1875,8 +2287,144 @@ def create_router(
     def trigger_poll() -> dict[str, Any]:
         return {"discovered": scheduler.trigger_poll_now()}
 
-    @router.post("/api/videos/enqueue-url", status_code=201)
-    def enqueue_video_url(payload: EnqueueVideoUrlPayload) -> dict[str, Any]:
+    @router.post("/api/videos/enqueue-batch", status_code=201)
+    def enqueue_video_batch(payload: EnqueueBatchUrlsPayload) -> dict[str, Any]:
+        """Batch-enqueue multiple video URLs (also expanding YouTube playlist URLs cleanly)."""
+        raw_lines: list[str] = []
+        for entry in payload.urls:
+            for part in str(entry or "").splitlines():
+                cleaned = part.strip()
+                if cleaned:
+                    raw_lines.append(cleaned)
+        if not raw_lines:
+            raise HTTPException(status_code=400, detail="请粘贴至少一条视频链接")
+
+        dl_cfg = repo.get_setting("download", {}) or {}
+        proxy = resolve_effective_proxy(repo)
+        in_app_cookies = config.cookies_dir / "youtube_cookies.txt"
+        cookies_file = str(dl_cfg.get("cookies_file") or "")
+        if not cookies_file and in_app_cookies.is_file():
+            cookies_file = str(in_app_cookies)
+        yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
+        node_bin = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
+
+        expanded_urls: list[str] = []
+        seen_urls: set[str] = set()
+        expanded_from_playlists = 0
+        failed: list[dict[str, str]] = []
+
+        for item in raw_lines:
+            low = item.lower()
+            is_playlist = ("youtube.com/" in low or "youtu.be/" in low) and "/playlist?" in low and not parse_youtube_video_id(item)
+            if is_playlist:
+                if not yt_dlp_bin:
+                    failed.append({"url": item, "error": "未检测到 yt-dlp，无法展开播放列表"})
+                    continue
+                pl_urls, pl_err = expand_playlist_video_urls(
+                    item,
+                    yt_dlp_bin=yt_dlp_bin,
+                    proxy=proxy,
+                    cookies_file=cookies_file,
+                    limit=30,
+                )
+                if not pl_urls:
+                    failed.append({"url": item, "error": pl_err or "未能从播放列表解析出视频链接"})
+                    continue
+                expanded_from_playlists += len(pl_urls)
+                for u in pl_urls:
+                    if u not in seen_urls:
+                        seen_urls.add(u)
+                        expanded_urls.append(u)
+            else:
+                if item not in seen_urls:
+                    seen_urls.add(item)
+                    expanded_urls.append(item)
+
+        added: list[dict[str, Any]] = []
+        requeued: list[dict[str, Any]] = []
+        waiting_live: list[dict[str, Any]] = []
+
+        max_batch = 50
+        truncated_count = max(0, len(expanded_urls) - max_batch)
+        batch_urls = expanded_urls[:max_batch]
+        if truncated_count > 0:
+            failed.append(
+                {
+                    "url": f"（其余 {truncated_count} 条链接）",
+                    "error": f"单次批量导入最多处理 {max_batch} 条链接，超出的 {truncated_count} 条未提交，请分批粘贴。",
+                }
+            )
+
+        # Parallel pre-probe yt-dlp metadata so batches of 10-50 URLs don't stall serially
+        prefetched_probes: dict[str, tuple[dict[str, Any], str]] = {}
+        if yt_dlp_bin and len(batch_urls) > 1:
+            probe_targets: list[tuple[str, str]] = []
+            for u in batch_urls:
+                if not u.startswith(("http://", "https://")):
+                    continue
+                low_u = u.lower()
+                yv = parse_youtube_video_id(u)
+                if ("youtube.com/" in low_u or "youtu.be/" in low_u) and not yv:
+                    continue
+                canonical = f"https://www.youtube.com/watch?v={yv}" if yv else u
+                probe_targets.append((u, canonical))
+
+            def _do_probe(pair: tuple[str, str]) -> tuple[str, dict[str, Any], str]:
+                orig_u, canon_u = pair
+                try:
+                    m, err = probe_single_video_url(
+                        canon_u,
+                        yt_dlp_bin=yt_dlp_bin,
+                        proxy=proxy,
+                        cookies_file=cookies_file,
+                        node_bin=node_bin,
+                    )
+                    return orig_u, m, err
+                except Exception as exc:  # noqa: BLE001
+                    return orig_u, {}, str(exc)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(probe_targets)))) as pool:
+                for orig_u, m, err in pool.map(_do_probe, probe_targets):
+                    prefetched_probes[orig_u] = (m, err)
+
+        for single_url in batch_urls:
+            try:
+                res = _enqueue_single_video_url(
+                    EnqueueVideoUrlPayload(
+                        url=single_url,
+                        vtuber_id=payload.vtuber_id,
+                        force_requeue=payload.force_requeue,
+                        allow_live_wait=payload.allow_live_wait,
+                        collab_vtuber_ids=payload.collab_vtuber_ids,
+                    ),
+                    prefetched_probe=prefetched_probes.get(single_url),
+                )
+                if res.get("waiting_live"):
+                    waiting_live.append(res["video"])
+                elif res.get("requeued"):
+                    requeued.append(res["video"])
+                else:
+                    added.append(res["video"])
+            except HTTPException as exc:
+                failed.append({"url": single_url, "error": str(exc.detail)})
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"url": single_url, "error": str(exc)})
+
+        return {
+            "added": added,
+            "requeued": requeued,
+            "waiting_live": waiting_live,
+            "failed": failed,
+            "expanded_from_playlists": expanded_from_playlists,
+            "truncated_count": truncated_count,
+            "total_submitted": len(batch_urls),
+        }
+
+    def _enqueue_single_video_url(
+        payload: EnqueueVideoUrlPayload,
+        *,
+        prefetched_probe: tuple[dict[str, Any], str] | None = None,
+    ) -> dict[str, Any]:
         """Validate, probe, deduplicate, and enqueue a single video URL into the full automated pipeline."""
         raw_url = payload.url.strip()
         if not raw_url or not raw_url.startswith(("http://", "https://")):
@@ -1905,22 +2453,28 @@ def create_router(
         if not cookies_file and in_app_cookies.is_file():
             cookies_file = str(in_app_cookies)
         yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
+        node_bin = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
 
         meta: dict[str, Any] = {}
         probe_err = ""
         canonical_url = f"https://www.youtube.com/watch?v={yt_vid}" if yt_vid else raw_url
 
-        if yt_dlp_bin:
+        if prefetched_probe is not None:
+            meta, probe_err = prefetched_probe
+        elif yt_dlp_bin:
             try:
                 meta, probe_err = probe_single_video_url(
                     canonical_url,
                     yt_dlp_bin=yt_dlp_bin,
                     proxy=proxy,
                     cookies_file=cookies_file,
+                    node_bin=node_bin,
                 )
             except Exception as exc:  # noqa: BLE001
                 probe_err = str(exc)
-        elif not yt_vid:
+        elif yt_vid:
+            meta = probe_youtube_watch_html(yt_vid, proxy=proxy)
+        else:
             raise HTTPException(
                 status_code=400,
                 detail="未检测到 yt-dlp，无法解析非 YouTube 链接；请先前往「环境配置」一键下载 yt-dlp。",
@@ -2042,6 +2596,9 @@ def create_router(
                 "next_retry_at": "",
                 "error_msg": wait_msg,
             }
+            if payload.force_requeue:
+                update_kwargs["nonoka_task_id"] = ""
+                update_kwargs["nonoka_task_sig"] = ""
             if resolved_collab_ids is not None:
                 update_kwargs["collab_vtuber_ids"] = resolved_collab_ids
             updated = repo.update_video(existing.id, **update_kwargs) or existing
@@ -2090,6 +2647,10 @@ def create_router(
             "collab_vtuber_ids": rec.collab_vtuber_ids,
         }
 
+    @router.post("/api/videos/enqueue-url", status_code=201)
+    def enqueue_video_url(payload: EnqueueVideoUrlPayload) -> dict[str, Any]:
+        return _enqueue_single_video_url(payload)
+
     # ------------------------------------------------------------------
     # Developer Mode: Local Video Workflow Test Import
     # ------------------------------------------------------------------
@@ -2123,85 +2684,90 @@ def create_router(
 
         ext_id = f"dev_{uuid.uuid4().hex[:10]}"
         work_dir = config.videos_dir / f"local_{ext_id}"
-        work_dir.mkdir(parents=True, exist_ok=True)
-        dest_video = work_dir / f"source{ext}"
-        shutil.copy2(src_path, dest_video)
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            dest_video = work_dir / f"source{ext}"
+            shutil.copy2(src_path, dest_video)
 
-        ffmpeg_bin = resolve_tool_executable(
-            "ffmpeg", config.tools_dir, str((repo.get_setting("render", {}) or {}).get("ffmpeg_bin") or "")
-        )
-        ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
-        ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
-        duration_sec, _, _ = probe_media_info(dest_video, ffprobe_bin=ffprobe_exec)
+            ffmpeg_bin = resolve_tool_executable(
+                "ffmpeg", config.tools_dir, str((repo.get_setting("render", {}) or {}).get("ffmpeg_bin") or "")
+            )
+            ffprobe_cand = Path(ffmpeg_bin).with_name("ffprobe.exe") if ffmpeg_bin else None
+            ffprobe_exec = str(ffprobe_cand) if (ffprobe_cand and ffprobe_cand.is_file()) else "ffprobe"
+            duration_sec, _, _ = probe_media_info(dest_video, ffprobe_bin=ffprobe_exec)
 
-        # Cover image: use supplied thumbnail or auto-extract a frame via ffmpeg
-        thumb_dest = work_dir / "source.jpg"
-        thumb_input = payload.thumbnail_path.strip().strip('"')
-        if thumb_input:
-            tpath = Path(thumb_input).expanduser()
-            if tpath.is_file():
+            # Cover image: use supplied thumbnail or auto-extract a frame via ffmpeg
+            thumb_dest = work_dir / "source.jpg"
+            thumb_input = payload.thumbnail_path.strip().strip('"')
+            if thumb_input:
+                tpath = Path(thumb_input).expanduser()
+                if tpath.is_file():
+                    try:
+                        with Image.open(tpath) as im:
+                            im.convert("RGB").save(thumb_dest, format="JPEG", quality=92)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not thumb_dest.is_file() and ffmpeg_bin:
+                seek = "1" if duration_sec >= 2.0 else "0"
                 try:
-                    with Image.open(tpath) as im:
-                        im.convert("RGB").save(thumb_dest, format="JPEG", quality=92)
+                    subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-nostdin",
+                            "-ss",
+                            seek,
+                            "-i",
+                            str(dest_video),
+                            "-vframes",
+                            "1",
+                            "-q:v",
+                            "2",
+                            str(thumb_dest),
+                        ],
+                        capture_output=True,
+                        timeout=20,
+                        check=False,
+                        **hidden_subprocess_kwargs(),
+                    )
                 except Exception:  # noqa: BLE001
                     pass
-        if not thumb_dest.is_file() and ffmpeg_bin:
-            seek = "1" if duration_sec >= 2.0 else "0"
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg_bin,
-                        "-y",
-                        "-ss",
-                        seek,
-                        "-i",
-                        str(dest_video),
-                        "-vframes",
-                        "1",
-                        "-q:v",
-                        "2",
-                        str(thumb_dest),
-                    ],
-                    capture_output=True,
-                    timeout=20,
-                    check=False,
-                    **hidden_subprocess_kwargs(),
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
-        title = payload.title.strip() or src_path.stem
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        source_url = payload.source_url.strip() or f"local://{src_path.name}"
-        info_payload = {
-            "id": ext_id,
-            "title": title,
-            "uploader": vtuber.name if vtuber else "本地测试视频",
-            "channel": vtuber.name if vtuber else "本地测试视频",
-            "upload_date": now_iso[:10].replace("-", ""),
-            "duration": round(duration_sec, 2),
-            "description": f"由开发者模式从本地导入测试：{src_path.name}",
-            "webpage_url": source_url,
-        }
-        (work_dir / "source.info.json").write_text(
-            json.dumps(info_payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+            title = payload.title.strip() or src_path.stem
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            source_url = payload.source_url.strip() or f"local://{src_path.name}"
+            info_payload = {
+                "id": ext_id,
+                "title": title,
+                "uploader": vtuber.name if vtuber else "本地测试视频",
+                "channel": vtuber.name if vtuber else "本地测试视频",
+                "upload_date": now_iso[:10].replace("-", ""),
+                "duration": round(duration_sec, 2),
+                "description": f"由开发者模式从本地导入测试：{src_path.name}",
+                "webpage_url": source_url,
+            }
+            (work_dir / "source.info.json").write_text(
+                json.dumps(info_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
-        rec, _ = repo.upsert_discovered_video(
-            platform="local",
-            video_id=ext_id,
-            source_url=source_url,
-            vtuber_id=vtuber.id if vtuber else None,
-            title_orig=title,
-            desc_orig=info_payload["description"],
-            published_at=now_iso,
-            duration_sec=int(round(duration_sec)),
-            live_status="not_live",
-            status=VideoStatus.QUEUED_AI,
-            keep_forever=vtuber.keep_forever if vtuber else False,
-        )
-        updated = repo.update_video(rec.id, work_dir=str(work_dir)) or rec
+            rec, _ = repo.upsert_discovered_video(
+                platform="local",
+                video_id=ext_id,
+                source_url=source_url,
+                vtuber_id=vtuber.id if vtuber else None,
+                title_orig=title,
+                desc_orig=info_payload["description"],
+                published_at=now_iso,
+                duration_sec=int(round(duration_sec)),
+                live_status="not_live",
+                status=VideoStatus.QUEUED_AI,
+                keep_forever=vtuber.keep_forever if vtuber else False,
+            )
+            updated = repo.update_video(rec.id, work_dir=str(work_dir)) or rec
+        except Exception:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
         events.publish(
             "monitor.polled",
             {"source": "developer_import", "video_id": updated.video_id, "row_id": updated.id},
@@ -2225,10 +2791,10 @@ def create_router(
                 rec = repo.get_video(vid)
                 if rec is None:
                     continue
-                if rec.status in ACTIVE_CLEANUP_BLOCKED_STATUSES or active_vid == vid or worker.is_uploading(vid):
+                if rec.status in CLEANUP_PROTECTED_STATUSES or active_vid == vid or worker.is_uploading(vid):
                     raise HTTPException(
                         status_code=409,
-                        detail=f"视频「{rec.title_zh or rec.title_orig or rec.video_id}」正在处理或投稿上传中，请等待完成或先取消任务后再清理缓存。",
+                        detail=f"视频「{rec.title_zh or rec.title_orig or rec.video_id}」正在排队、处理或投稿上传中，请等待完成或先取消任务后再清理缓存。",
                     )
             report = cleaner.clean_video_ids(
                 payload.video_row_ids,
@@ -2334,20 +2900,67 @@ def create_router(
                 except (TypeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail=f"下载参数无效：{exc}") from exc
                 staged.append(("download", dl))
+            elif key == "render":
+                r = dict(value)
+                try:
+                    raw_crf = r.get("crf", 21)
+                    r["crf"] = max(12, min(36, 21 if raw_crf in (None, "") else int(raw_crf)))
+                    raw_sh = r.get("scale_height", 0)
+                    sh = 0 if raw_sh in (None, "") else int(raw_sh)
+                    r["scale_height"] = 0 if sh <= 0 else max(144, min(4320, sh))
+                    raw_mbps = r.get("max_bitrate_kbps", 0)
+                    mbps = 0 if raw_mbps in (None, "") else int(raw_mbps)
+                    r["max_bitrate_kbps"] = max(0, min(200000, mbps))
+                    preset = str(r.get("preset") or "medium").strip().lower()
+                    if preset not in _VALID_RENDER_PRESETS:
+                        raise ValueError(f"不支持的编码速度预设：{preset}")
+                    r["preset"] = preset
+                    RenderConfig(**{k: v for k, v in r.items() if k in RenderConfig.model_fields})
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"压制参数无效：{exc}") from exc
+                staged.append(("render", r))
+            elif key == "subtitle_style":
+                try:
+                    StyleProfile.model_validate(value)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"字幕样式参数无效：{exc}") from exc
+                staged.append(("subtitle_style", value))
+            elif key == "proxy_mode":
+                pm = str(value or "").strip().lower()
+                if pm not in {"", "system", "custom", "none"}:
+                    raise HTTPException(status_code=400, detail=f"无效的代理模式：{pm}")
+                staged.append(("proxy_mode", pm))
+            elif key == "proxy":
+                if isinstance(value, dict):
+                    pm = str(value.get("mode") or "").strip().lower()
+                    if pm and pm not in {"system", "custom", "none"}:
+                        raise HTTPException(status_code=400, detail=f"无效的代理模式：{pm}")
+                    cp = str(value.get("custom_proxy") or "").strip()
+                    if cp and not is_valid_proxy_url(cp):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="代理地址格式无效，请填写如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890",
+                        )
+                    staged.append(("proxy", value))
+                else:
+                    p_str = str(value or "").strip()
+                    if p_str and not is_valid_proxy_url(p_str):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="代理地址格式无效，请填写如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890",
+                        )
+                    staged.append(("proxy", p_str))
+            elif key == "timeouts":
+                staged.append(("timeouts", normalize_timeout_config(value)))
+            elif key == "retry":
+                staged.append(("retry", normalize_retry_config(value)))
+            elif key == "auto_update":
+                staged.append(("auto_update", resolve_auto_update_config(value)))
             else:
                 staged.append((key, value))
 
         for key, value in staged:
-            if key == "timeouts" and isinstance(value, dict):
-                repo.set_setting("timeouts", value)
-                repo.set_setting("timeouts", resolve_timeout_config(repo))
-            elif key == "retry" and isinstance(value, dict):
-                repo.set_setting("retry", value)
-                repo.set_setting("retry", resolve_retry_config(repo))
-            elif key == "auto_update" and isinstance(value, dict):
-                repo.set_setting("auto_update", resolve_auto_update_config(value))
-            else:
-                repo.set_setting(key, value)
+            repo.set_setting(key, value)
         if reschedule_poll is not None:
             scheduler.reschedule(reschedule_poll)
         return repo.get_all_settings()
@@ -2355,11 +2968,12 @@ def create_router(
     @router.post("/api/settings/test-notify")
     def test_notify(payload: TestNotifyPayload | None = None) -> dict[str, Any]:
         notify_raw = dict(repo.get_setting("notify", {}) or {})
+        overrides: dict[str, str] = {}
         if payload is not None:
-            overrides = payload.model_dump(exclude_none=True)
-            if overrides:
-                notify_raw.update({k: str(v).strip() for k, v in overrides.items()})
-                repo.set_setting("notify", notify_raw)
+            raw_over = payload.model_dump(exclude_none=True)
+            if raw_over:
+                overrides = {k: str(v).strip() for k, v in raw_over.items()}
+                notify_raw.update(overrides)
         notifier = Notifier(
             NotificationConfig(
                 telegram_bot_token=str(notify_raw.get("telegram_bot_token") or ""),
@@ -2372,8 +2986,15 @@ def create_router(
         try:
             delivered = notifier.send("Auto-Yaki 测试通知", "推送配置连通正常！当熟肉进入审片台时会自动向此群发送提醒。")
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"delivered": delivered}
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        if not delivered:
+            raise HTTPException(
+                status_code=400,
+                detail="请先填写至少一个通知渠道（Telegram / Discord / 飞书 / 钉钉 / 企业微信 Webhook）后再发送测试。",
+            )
+        if overrides:
+            repo.set_setting("notify", notify_raw)
+        return {"delivered": delivered, "warnings": list(getattr(notifier, "last_errors", []) or [])}
 
     # ------------------------------------------------------------------
     # Real-time WebSocket Event Stream
@@ -2387,9 +3008,15 @@ def create_router(
             for item in events.recent_events()[-50:]:
                 await websocket.send_json(item)
             while True:
-                event = await queue.get()
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    await websocket.send_json({"type": "ping", "timestamp": "", "payload": {}})
+                    continue
+                if event is None:
+                    break
                 await websocket.send_json(event)
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
             pass
         finally:
             events.unsubscribe(queue)

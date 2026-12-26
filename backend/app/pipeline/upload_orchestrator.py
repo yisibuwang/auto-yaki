@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import threading
 from pathlib import Path
@@ -10,16 +11,32 @@ from typing import Any
 from ..config import AppConfig
 from ..db.models import PublishMode, VideoRecord, VideoStatus
 from ..db.repository import Repository
+from ..system.diagnostics import redact_text
 from ..system.proxy import resolve_effective_proxy
 from .bilibili_season import add_video_to_bilibili_season
-from .cleaner import DiskCleaner
+from .cleaner import CLEANUP_PROTECTED_STATUSES, DiskCleaner
 from .notifier import NotificationConfig, Notifier
 from .tool_installer import resolve_tool_executable
 from .uploader import BiliupUploader, UploadCancelledError, UploadRequest
 
+# Serialize actual biliup subprocess execution (concurrency=1) so simultaneous manual/auto
+# uploads do not contend for bandwidth, confuse NIC progress estimators, or trigger Bilibili rate limits.
+_UPLOAD_EXEC_LOCK = threading.Lock()
+_SOURCE_VIDEO_SUFFIXES = (".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts")
+_COVER_IMAGE_CANDIDATES = (
+    "cover_marked.jpg",
+    "cover_custom.jpg",
+    "source.jpg",
+    "source.jpeg",
+    "source.png",
+    "source.webp",
+)
+
 DEFAULT_TIMEOUTS: dict[str, int] = {
     "download_stall_minutes": 15,  # 0 = disable stall check
     "download_max_minutes": 240,   # 0 = unlimited total duration (4h)
+    "ai_stall_minutes": 30,        # 0 = disable AI stall check
+    "ai_max_minutes": 360,         # 0 = unlimited AI total duration (6h)
     "render_stall_minutes": 15,    # 0 = disable stall check
     "render_max_minutes": 360,     # 0 = unlimited total duration (6h)
     "upload_max_minutes": 360,     # 0 = unlimited total duration (6h; biliup pipe may be quiet)
@@ -112,35 +129,43 @@ def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:
         return default
 
 
-def resolve_timeout_config(repo: Repository) -> dict[str, int]:
-    """Read and clamp user-configurable timeout settings (minutes; 0 = unlimited/disabled)."""
-    raw = repo.get_setting("timeouts", {}) or {}
-    if not isinstance(raw, dict):
-        raw = {}
+def normalize_timeout_config(raw: Any) -> dict[str, int]:
+    """Normalize and clamp user-configurable timeout settings (minutes; 0 = unlimited/disabled)."""
+    data = raw if isinstance(raw, dict) else {}
     return {
-        "download_stall_minutes": _clamp_int(raw.get("download_stall_minutes"), DEFAULT_TIMEOUTS["download_stall_minutes"], 0, 720),
-        "download_max_minutes": _clamp_int(raw.get("download_max_minutes"), DEFAULT_TIMEOUTS["download_max_minutes"], 0, 2880),
-        "render_stall_minutes": _clamp_int(raw.get("render_stall_minutes"), DEFAULT_TIMEOUTS["render_stall_minutes"], 0, 720),
-        "render_max_minutes": _clamp_int(raw.get("render_max_minutes"), DEFAULT_TIMEOUTS["render_max_minutes"], 0, 2880),
-        "upload_max_minutes": _clamp_int(raw.get("upload_max_minutes"), DEFAULT_TIMEOUTS["upload_max_minutes"], 0, 2880),
+        "download_stall_minutes": _clamp_int(data.get("download_stall_minutes"), DEFAULT_TIMEOUTS["download_stall_minutes"], 0, 720),
+        "download_max_minutes": _clamp_int(data.get("download_max_minutes"), DEFAULT_TIMEOUTS["download_max_minutes"], 0, 2880),
+        "ai_stall_minutes": _clamp_int(data.get("ai_stall_minutes"), DEFAULT_TIMEOUTS["ai_stall_minutes"], 0, 720),
+        "ai_max_minutes": _clamp_int(data.get("ai_max_minutes"), DEFAULT_TIMEOUTS["ai_max_minutes"], 0, 2880),
+        "render_stall_minutes": _clamp_int(data.get("render_stall_minutes"), DEFAULT_TIMEOUTS["render_stall_minutes"], 0, 720),
+        "render_max_minutes": _clamp_int(data.get("render_max_minutes"), DEFAULT_TIMEOUTS["render_max_minutes"], 0, 2880),
+        "upload_max_minutes": _clamp_int(data.get("upload_max_minutes"), DEFAULT_TIMEOUTS["upload_max_minutes"], 0, 2880),
     }
 
 
-def resolve_retry_config(repo: Repository) -> dict[str, Any]:
-    """Read and clamp automatic exponential-backoff retry settings."""
-    raw = repo.get_setting("retry", {}) or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    enabled = bool(raw.get("enabled", DEFAULT_RETRY_CONFIG["enabled"]))
-    max_attempts = _clamp_int(raw.get("max_attempts"), DEFAULT_RETRY_CONFIG["max_attempts"], 0, 5)
-    base_delay_sec = _clamp_int(raw.get("base_delay_sec"), DEFAULT_RETRY_CONFIG["base_delay_sec"], 10, 3600)
-    max_delay_sec = _clamp_int(raw.get("max_delay_sec"), DEFAULT_RETRY_CONFIG["max_delay_sec"], base_delay_sec, 86400)
+def resolve_timeout_config(repo: Repository) -> dict[str, int]:
+    """Read and clamp user-configurable timeout settings (minutes; 0 = unlimited/disabled)."""
+    return normalize_timeout_config(repo.get_setting("timeouts", {}) or {})
+
+
+def normalize_retry_config(raw: Any) -> dict[str, Any]:
+    """Normalize and clamp automatic exponential-backoff retry settings."""
+    data = raw if isinstance(raw, dict) else {}
+    enabled = bool(data.get("enabled", DEFAULT_RETRY_CONFIG["enabled"]))
+    max_attempts = _clamp_int(data.get("max_attempts"), DEFAULT_RETRY_CONFIG["max_attempts"], 0, 5)
+    base_delay_sec = _clamp_int(data.get("base_delay_sec"), DEFAULT_RETRY_CONFIG["base_delay_sec"], 10, 3600)
+    max_delay_sec = _clamp_int(data.get("max_delay_sec"), DEFAULT_RETRY_CONFIG["max_delay_sec"], base_delay_sec, 86400)
     return {
         "enabled": enabled and max_attempts > 0,
         "max_attempts": max_attempts,
         "base_delay_sec": base_delay_sec,
         "max_delay_sec": max_delay_sec,
     }
+
+
+def resolve_retry_config(repo: Repository) -> dict[str, Any]:
+    """Read and clamp automatic exponential-backoff retry settings."""
+    return normalize_retry_config(repo.get_setting("retry", {}) or {})
 
 
 def is_retryable_error(stage: str, error_msg: str) -> bool:
@@ -164,26 +189,139 @@ def compute_backoff_delay_sec(attempt_number: int, *, base_delay_sec: int, max_d
     return min(int(max_delay_sec), int(base_delay_sec) * (2**exp))
 
 
+def _find_source_video(work_dir: Path) -> Path | None:
+    """Find a non-empty downloaded raw source video (preferring .mp4) in `work_dir`."""
+    if not work_dir.is_dir():
+        return None
+    for ext in _SOURCE_VIDEO_SUFFIXES:
+        cand = work_dir / f"source{ext}"
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    for p in sorted(work_dir.glob("source.*")):
+        if p.stem == "source" and p.suffix.lower() in _SOURCE_VIDEO_SUFFIXES:
+            try:
+                if p.is_file() and p.stat().st_size > 0:
+                    return p
+            except OSError:
+                continue
+    return None
+
+
+def _find_cover_image(work_dir: Path) -> Path | None:
+    """Find the highest-priority non-empty cover image in `work_dir`."""
+    if not work_dir.is_dir():
+        return None
+    for name in _COVER_IMAGE_CANDIDATES:
+        cand = work_dir / name
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def sanitize_bili_tags(tags: Any) -> list[str]:
+    """Normalize Bilibili tags: strip commas/whitespace, max 20 chars each, dedup, max 10 tags."""
+    raw_items: list[str] = []
+    if isinstance(tags, str):
+        raw_items = re.split(r"[,，\r\n]+", tags)
+    elif isinstance(tags, (list, tuple, set)):
+        for item in tags:
+            if item is None:
+                continue
+            raw_items.extend(re.split(r"[,，\r\n]+", str(item)))
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        tag = re.sub(r"\s+", " ", item).strip()
+        if not tag:
+            continue
+        if len(tag) > 20:
+            tag = tag[:20].strip()
+        if not tag:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(tag)
+        if len(cleaned) >= 10:
+            break
+    return cleaned or ["VTuber", "AI熟肉"]
+
+
+def _classify_upload_error(raw_msg: str) -> tuple[str, str]:
+    """Classify a biliup failure into `(error_kind, user_friendly_message)` while preserving detail."""
+    raw = (raw_msg or "").strip()
+    low = raw.lower()
+    if any(k in low for k in ("-101", "not login", "cookie", "token", "unauthorized", "401", "未登录", "登录状态", "登录已过期")):
+        hint = "B 站登录状态已失效或凭据过期，请前往「B 站投稿」重新扫码登录后重试。"
+        return "auth_expired", (raw if hint[:8] in raw else f"{hint}\n原始详情：{raw}")
+    if any(k in low for k in ("-799", "-412", "429", "rate limit", "too many", "频繁", "风控", "captcha", "验证码")):
+        hint = "触发 B 站接口频控或风控校验，请稍等数分钟后再重试。"
+        return "rate_limited", (raw if "频控" in raw else f"{hint}\n原始详情：{raw}")
+    if any(k in low for k in ("21070", "21015", "duplicate", "重复稿件", "已存在相同", "请勿重复投稿")):
+        hint = "B 站提示可能存在重复稿件，请先到创作中心确认是否已投稿成功，避免重复发布。"
+        return "duplicate_archive", (raw if "重复稿件" in raw else f"{hint}\n原始详情：{raw}")
+    if any(k in low for k in ("dtime", "21017", "21019", "定时发布", "发布时间")):
+        hint = "定时发布时间不符合 B 站要求（需距当前 4～48 小时内），请调整发布模式或延迟小时数后重试。"
+        return "invalid_dtime", (raw if "4～48" in raw else f"{hint}\n原始详情：{raw}")
+    if any(k in low for k in ("timeout", "超时", "connection", "reset", "broken pipe", "eof", "dns", "proxy", "network")):
+        hint = "B 站上传网络连接中断或超时，建议检查网络或切换上传线路（如 bda2 / ws）后重试。"
+        return "network_error", (raw if "上传网络连接" in raw else f"{hint}\n原始详情：{raw}")
+    return "upload_failed", raw
+
+
+def _finish_upload_tracking_safe(worker: Any, video_id: int, token: threading.Event | None) -> None:
+    """Release upload tracking with token ownership check while staying compatible with 1-arg test doubles."""
+    fn = getattr(worker, "finish_upload_tracking", None)
+    if not callable(fn):
+        return
+    try:
+        sig = inspect.signature(fn)
+        if "token" in sig.parameters:
+            fn(video_id, token=token)
+            return
+    except (TypeError, ValueError):
+        pass
+    fn(video_id)
+
+
 def compute_smart_retry_status(repo: Repository, video: VideoRecord, work_dir: Path, *, fresh: bool = False) -> VideoStatus:
-    """Pick the furthest safe breakpoint stage so retries keep downloaded media and Nonoka caches."""
-    has_source = (
-        any(
-            p.is_file() and p.stat().st_size > 0
-            for p in work_dir.glob("source.*")
-            if p.stem == "source" and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4v", ".ts"}
-        )
-        if work_dir.is_dir()
-        else False
+    """Pick the furthest safe breakpoint stage based on the latest run and actual on-disk artifacts."""
+    has_source = _find_source_video(work_dir) is not None
+    has_subtitles = work_dir.is_dir() and any(
+        (work_dir / fname).is_file() and (work_dir / fname).stat().st_size > 0
+        for fname in ("nonoka_document.json", "final.srt", "final.ass")
     )
+    has_ass = work_dir.is_dir() and (work_dir / "final.ass").is_file() and (work_dir / "final.ass").stat().st_size > 0
+
     runs = repo.list_task_runs(video.id)
-    last_failed_stage = next((r.stage for r in runs if r.status in {"failed", "cancelled", "interrupted"}), "")
-    if has_source and (fresh or last_failed_stage == "ai"):
+    latest_run = runs[0] if runs else None
+    latest_failed_stage = (
+        latest_run.stage
+        if latest_run is not None and latest_run.status in {"failed", "cancelled", "interrupted"}
+        else ""
+    )
+
+    if latest_failed_stage == "download":
+        return VideoStatus.QUEUED_DOWNLOAD
+    if has_source and fresh:
         return VideoStatus.QUEUED_AI
-    if has_source and last_failed_stage == "colorize":
-        return VideoStatus.COLORING_ASS
-    if has_source and last_failed_stage == "render" and (work_dir / "final.ass").is_file():
-        return VideoStatus.RENDERING
-    if has_source and last_failed_stage == "post_process":
+    if has_source and latest_failed_stage == "ai":
+        return VideoStatus.QUEUED_AI
+    if has_source and latest_failed_stage == "colorize":
+        return VideoStatus.COLORING_ASS if has_subtitles else VideoStatus.QUEUED_AI
+    if has_source and latest_failed_stage == "render":
+        if has_ass:
+            return VideoStatus.RENDERING
+        return VideoStatus.COLORING_ASS if has_subtitles else VideoStatus.QUEUED_AI
+    if has_source and latest_failed_stage == "post_process":
         return VideoStatus.POST_PROCESSING
     if has_source and bool(video.nonoka_task_id):
         return VideoStatus.QUEUED_AI
@@ -199,6 +337,7 @@ def send_configured_notification(
     title: str,
     body: str,
     extra: dict[str, Any] | None = None,
+    async_dispatch: bool = True,
 ) -> list[str]:
     """Send a notification across configured channels if the matching event toggle is enabled."""
     notify_raw = repo.get_setting("notify", {}) or {}
@@ -223,14 +362,36 @@ def send_configured_notification(
             proxy=resolve_effective_proxy(repo),
         )
     )
-    try:
-        delivered = notifier.send(title, body, extra={"video_row_id": video_id, "kind": kind, **(extra or {})})
-        if delivered:
-            events.publish("notify.sent", {"video_id": video_id, "kind": kind, "channels": delivered})
-        return delivered
-    except Exception as exc:  # noqa: BLE001 - notification errors never abort the pipeline
-        events.publish("notify.failed", {"video_id": video_id, "kind": kind, "error": str(exc)})
+    payload_extra = {"video_row_id": video_id, "kind": kind, **(extra or {})}
+
+    def _deliver() -> list[str]:
+        try:
+            delivered = notifier.send(title, body, extra=payload_extra)
+            if delivered:
+                events.publish("notify.sent", {"video_id": video_id, "kind": kind, "channels": delivered})
+            if getattr(notifier, "last_errors", None):
+                events.publish(
+                    "notify.failed",
+                    {
+                        "video_id": video_id,
+                        "kind": kind,
+                        "partial": True,
+                        "error": redact_text("；".join(notifier.last_errors)),
+                    },
+                )
+            return delivered
+        except Exception as exc:  # noqa: BLE001 - notification errors never abort the pipeline
+            events.publish("notify.failed", {"video_id": video_id, "kind": kind, "error": redact_text(str(exc))})
+            return []
+
+    if async_dispatch:
+        threading.Thread(
+            target=_deliver,
+            name=f"notify-{kind}-{video_id}",
+            daemon=True,
+        ).start()
         return []
+    return _deliver()
 
 
 class UploadPreconditionError(ValueError):
@@ -271,6 +432,17 @@ def start_bilibili_upload(
     if not dry_run:
         if video.status == VideoStatus.UPLOADING or worker.is_uploading(video_row_id):
             raise UploadPreconditionError("该视频正在投稿上传中，请勿重复提交。", status_code=409)
+        if not auto_triggered:
+            snap = worker.snapshot() if hasattr(worker, "snapshot") else {}
+            is_worker_active = (
+                snap.get("active_video_id") == video_row_id
+                and str(snap.get("active_stage") or "") != "upload"
+            )
+            if is_worker_active or video.status in CLEANUP_PROTECTED_STATUSES:
+                raise UploadPreconditionError(
+                    "该视频正在队列等待或下载、听译、压制处理中，请等待处理完成进入待审片后再投稿。",
+                    status_code=409,
+                )
         if (video.status == VideoStatus.UPLOADED or bool(video.bvid)) and not force_reupload:
             bvid_hint = f"（{video.bvid}）" if video.bvid else ""
             raise UploadPreconditionError(f"该视频已投稿成功{bvid_hint}，无需重复投稿。", status_code=409)
@@ -279,16 +451,26 @@ def start_bilibili_upload(
     work_dir = Path(video.work_dir) if video.work_dir else (config.videos_dir / f"{video.platform}_{video.video_id}")
 
     candidate_mp4 = work_dir / "output.mp4"
-    if not candidate_mp4.is_file():
+    has_rendered_output = False
+    try:
+        has_rendered_output = candidate_mp4.is_file() and candidate_mp4.stat().st_size > 0
+    except OSError:
+        has_rendered_output = False
+    if not has_rendered_output:
         if require_rendered_output:
             raise UploadPreconditionError("当前视频未生成带硬字幕的成品 MP4（可能为仅归档字幕模式），已跳过自动投稿。", status_code=400)
-        candidate_mp4 = work_dir / "source.mp4"
+        # Allow raw-video manual upload (including subtitle_only archived videos) across any valid container.
+        raw_source = _find_source_video(work_dir)
+        candidate_mp4 = raw_source if raw_source is not None else (work_dir / "source.mp4")
 
-    cover_path = work_dir / "cover_marked.jpg"
-    if not cover_path.is_file():
-        cover_path = work_dir / "source.jpg"
+    cover_path = _find_cover_image(work_dir)
 
-    title = (title_zh if title_zh is not None else video.title_zh) or f"【AI熟肉】{video.title_orig or video.video_id}"
+    raw_title = title_zh if title_zh is not None else video.title_zh
+    clean_title = re.sub(r"[\r\n]+", " ", str(raw_title or "")).strip()
+    if not clean_title:
+        fallback_orig = re.sub(r"[\r\n]+", " ", str(video.title_orig or video.video_id or "")).strip()
+        clean_title = f"【AI熟肉】{fallback_orig}"
+    title = clean_title
     desc = (desc_zh if desc_zh is not None else video.desc_zh) or (
         f"原视频：{video.source_url}\n"
         f"发布时间：{video.published_at}\n"
@@ -347,6 +529,8 @@ def start_bilibili_upload(
         effective_tags = tpl.bili_tags
     else:
         effective_tags = ["VTuber", "AI熟肉"]
+
+    effective_tags = sanitize_bili_tags(effective_tags)
 
     # Collection / Season resolution: explicit arg > video override (0 = explicitly none) >
     # video publish template > VTuber profile > VTuber/default template.
@@ -417,10 +601,10 @@ def start_bilibili_upload(
     try:
         req = UploadRequest(
             video_path=candidate_mp4,
-            cover_path=cover_path if cover_path.is_file() else None,
+            cover_path=cover_path,
             title=title[:80],
             desc=desc[:2000],
-            source_url=video.source_url,
+            source_url=str(video.source_url or "").strip(),
             tid=effective_tid,
             tags=effective_tags,
             season_id=effective_season_id,
@@ -449,11 +633,12 @@ def start_bilibili_upload(
             "尚未登录 B 站账号（缺少 biliup_cookies.json），请先前往「B 站投稿」扫码登录。",
             status_code=400,
         )
-    if not candidate_mp4.is_file():
-        raise UploadPreconditionError(f"待投稿视频文件不存在：{candidate_mp4}", status_code=400)
+    if not candidate_mp4.is_file() or candidate_mp4.stat().st_size <= 0:
+        raise UploadPreconditionError(f"待投稿视频文件不存在或为空：{candidate_mp4}", status_code=400)
 
     timeouts = resolve_timeout_config(repo)
     upload_timeout_sec = int(timeouts["upload_max_minutes"]) * 60
+    upload_proxy = resolve_effective_proxy(repo) if bool(upload_cfg.get("use_proxy", False)) else "direct"
     file_size = candidate_mp4.stat().st_size
     cmd_preview = uploader.build_command(req)
     prev_status = video.status if video.status != VideoStatus.UPLOADING else VideoStatus.PENDING_REVIEW
@@ -468,14 +653,17 @@ def start_bilibili_upload(
         upload_patch: dict[str, Any] = {
             "status": VideoStatus.UPLOADING,
             "error_msg": "",
+            "bili_tid": effective_tid,
+            "bili_tags": list(effective_tags),
+            "bili_section_id": effective_section_id,
+            "publish_mode": effective_mode,
+            "delay_hours": safe_delay_hours,
         }
+        if effective_season_id is not None:
+            upload_patch["bili_season_id"] = effective_season_id
+        elif season_id == 0 or video.bili_season_id == 0:
+            upload_patch["bili_season_id"] = 0
         if not auto_triggered:
-            upload_patch["bili_tid"] = effective_tid
-            upload_patch["bili_tags"] = list(effective_tags)
-            upload_patch["bili_season_id"] = effective_season_id if effective_season_id is not None else 0
-            upload_patch["bili_section_id"] = effective_section_id
-            upload_patch["publish_mode"] = effective_mode
-            upload_patch["delay_hours"] = safe_delay_hours
             if publish_template_id is not None:
                 upload_patch["publish_template_id"] = publish_template_id
             if title_zh is not None:
@@ -484,7 +672,7 @@ def start_bilibili_upload(
                 upload_patch["desc_zh"] = desc_zh
         repo.update_video(video.id, **upload_patch)
     except Exception:
-        worker.finish_upload_tracking(video.id)
+        _finish_upload_tracking_safe(worker, video.id, cancel_event)
         raise
     events.publish(
         "task.started",
@@ -527,22 +715,49 @@ def start_bilibili_upload(
                 },
             )
 
+        tracking_released = False
+
+        def _release_tracking() -> None:
+            nonlocal tracking_released
+            if not tracking_released:
+                tracking_released = True
+                _finish_upload_tracking_safe(worker, video.id, cancel_event)
+
         try:
-            result = uploader.upload(
-                req,
-                dry_run=False,
-                timeout_sec=upload_timeout_sec,
-                on_progress=_on_progress,
-                on_log=_on_log,
-                cancel_event=cancel_event,
+            if _UPLOAD_EXEC_LOCK.locked():
+                wait_msg = "另一条 B 站投稿正在上传中，当前任务排队等待上传槽位..."
+                _on_log(wait_msg)
+                _on_progress(1.0, wait_msg)
+            with _UPLOAD_EXEC_LOCK:
+                if cancel_event.is_set():
+                    raise UploadCancelledError("投稿上传已由用户取消")
+                result = uploader.upload(
+                    req,
+                    dry_run=False,
+                    timeout_sec=upload_timeout_sec,
+                    on_progress=_on_progress,
+                    on_log=_on_log,
+                    cancel_event=cancel_event,
+                    proxy=upload_proxy,
+                )
+
+            # Immediately persist UPLOADED + BVID BEFORE post-upload season attachment so
+            # a crash or season API error can never roll back or lose an already-submitted BVID.
+            resolved_bvid = (result.bvid or video.bvid or "").strip()
+            repo.update_video(
+                video.id,
+                status=VideoStatus.UPLOADED,
+                bvid=resolved_bvid,
+                error_msg="",
             )
+
             season_note = ""
             season_added = False
-            if effective_season_id and result.bvid:
+            if effective_season_id and resolved_bvid:
                 _on_log(f"正在校验并加入 B 站合集（ID: {effective_season_id}）...")
                 try:
                     s_res = add_video_to_bilibili_season(
-                        bvid=result.bvid,
+                        bvid=resolved_bvid,
                         season_id=effective_season_id,
                         section_id=effective_section_id,
                         title=req.title,
@@ -555,27 +770,29 @@ def start_bilibili_upload(
                 except Exception as s_exc:  # noqa: BLE001 - never roll back an already-succeeded upload
                     season_note = f"视频已投稿成功，但自动加入合集失败（可在审片台手动补加）：{s_exc}"
                     _on_log(season_note)
-            repo.update_video(
-                video.id,
-                status=VideoStatus.UPLOADED,
-                bvid=result.bvid,
-                error_msg="" if (not season_note or season_added) else season_note,
-            )
+            elif effective_season_id and not resolved_bvid:
+                season_note = "视频已投稿成功，但未从 biliup 输出中解析到 BVID，无法自动加入合集（请前往 B 站创作中心手动归入）。"
+                _on_log(season_note)
+
+            if season_note and not season_added:
+                repo.update_video(video.id, error_msg=season_note)
             repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
-            worker.finish_upload_tracking(video.id)
+            # Release upload tracking BEFORE publishing completion event / notifications / disk cleanup
+            # so immediate follow-up UI actions never hit a spurious 409 Conflict.
+            _release_tracking()
             events.publish(
                 "task.completed",
                 {
                     "video_id": video.id,
                     "stage": "upload",
-                    "bvid": result.bvid,
+                    "bvid": resolved_bvid,
                     "season_id": effective_season_id,
                     "season_added": season_added,
                     "season_note": season_note,
                     "auto_triggered": auto_triggered,
                 },
             )
-            bili_url = f"https://www.bilibili.com/video/{result.bvid}" if result.bvid else "(B 站创作中心查看)"
+            bili_url = f"https://www.bilibili.com/video/{resolved_bvid}" if resolved_bvid else "(B 站创作中心查看)"
             season_line = f"\n合集归属：{season_note}" if season_note else ""
             send_configured_notification(
                 repo,
@@ -586,11 +803,11 @@ def start_bilibili_upload(
                 body=(
                     f"触发方式：{'全自动投稿' if auto_triggered else '审片台手动投稿'}\n"
                     f"发布模式：{mode_desc}\n"
-                    f"BVID：{result.bvid or '(暂未返回)'}\n"
+                    f"BVID：{resolved_bvid or '(暂未返回)'}\n"
                     f"稿件链接：{bili_url}{season_line}\n"
                     f"原视频：{video.source_url}"
                 ),
-                extra={"bvid": result.bvid, "season_id": effective_season_id, "auto_triggered": auto_triggered},
+                extra={"bvid": resolved_bvid, "season_id": effective_season_id, "auto_triggered": auto_triggered},
             )
             try:
                 DiskCleaner(repo, config.videos_dir).run_policy()
@@ -599,11 +816,22 @@ def start_bilibili_upload(
         except UploadCancelledError as exc:
             repo.update_video(video.id, status=prev_status, error_msg=str(exc))
             repo.finish_task_run(run.id, status="cancelled", progress_pct=0.0, error_detail=str(exc))
+            _release_tracking()
             events.publish("task.cancelled", {"video_id": video.id, "stage": "upload", "message": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            repo.update_video(video.id, status=prev_status, error_msg=str(exc))
-            repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=str(exc))
-            events.publish("task.failed", {"video_id": video.id, "stage": "upload", "error": str(exc)})
+            error_kind, friendly_msg = _classify_upload_error(str(exc))
+            repo.update_video(video.id, status=prev_status, error_msg=friendly_msg)
+            repo.finish_task_run(run.id, status="failed", progress_pct=0.0, error_detail=friendly_msg)
+            _release_tracking()
+            events.publish(
+                "task.failed",
+                {
+                    "video_id": video.id,
+                    "stage": "upload",
+                    "error": friendly_msg,
+                    "error_kind": error_kind,
+                },
+            )
             send_configured_notification(
                 repo,
                 events,
@@ -612,15 +840,18 @@ def start_bilibili_upload(
                 title=f"B 站投稿失败：{req.title}",
                 body=(
                     f"触发方式：{'全自动投稿' if auto_triggered else '审片台手动投稿'}\n"
-                    f"失败原因：{str(exc)[:500]}\n"
+                    f"失败原因：{friendly_msg[:500]}\n"
                     f"状态已安全退回待审片，请检查网络或 B 站登录状态后重试。"
                 ),
-                extra={"auto_triggered": auto_triggered},
+                extra={"auto_triggered": auto_triggered, "error_kind": error_kind},
             )
         finally:
-            worker.finish_upload_tracking(video.id)
+            _release_tracking()
 
-    threading.Thread(target=_bg_upload, name=f"upload-video-{video.id}", daemon=True).start()
+    upload_thread = threading.Thread(target=_bg_upload, name=f"upload-video-{video.id}", daemon=True)
+    if hasattr(worker, "register_upload_thread"):
+        worker.register_upload_thread(video.id, upload_thread)
+    upload_thread.start()
     return {
         "bvid": "",
         "stdout_tail": "后台投稿上传已启动，请查看仪表盘或审片台实时进度",

@@ -212,6 +212,23 @@ export interface CookieStatusItem {
   path: string;
   updated_at: string;
   mid?: number;
+  expires_at?: string;
+  expired?: boolean;
+  expiring_soon?: boolean;
+  warning?: string;
+}
+
+export interface ProxyProbeItem {
+  ok: boolean;
+  status_code: number;
+  latency_ms: number;
+  error: string;
+}
+
+export interface ProxyTestResult {
+  effective_proxy: string;
+  youtube: ProxyProbeItem;
+  bilibili: ProxyProbeItem;
 }
 
 export interface BiliQrStartResult {
@@ -237,6 +254,9 @@ export interface ToolCatalogItem {
   auto_install: boolean;
   installed: boolean;
   resolved_path: string;
+  version?: string;
+  latest_version?: string;
+  has_update?: boolean;
   install_state: {
     running: boolean;
     progress: number;
@@ -369,6 +389,8 @@ export interface AiEngineProfile {
 export interface TimeoutSettings {
   download_stall_minutes: number;
   download_max_minutes: number;
+  ai_stall_minutes?: number;
+  ai_max_minutes?: number;
   render_stall_minutes: number;
   render_max_minutes: number;
   upload_max_minutes: number;
@@ -397,6 +419,10 @@ export interface Vtuber {
   bili_season_id?: number | null;
   bili_section_id?: number | null;
   max_auto_duration_sec: number;
+  min_auto_duration_sec?: number;
+  skip_shorts?: boolean;
+  title_include_keywords?: string;
+  title_exclude_keywords?: string;
   long_video_policy: "subtitle_only" | "skip" | "full";
   allow_repost_confirmed: boolean;
   keep_forever: boolean;
@@ -443,6 +469,7 @@ export interface VideoRecord {
   nonoka_task_sig?: string;
   bvid: string;
   keep_forever: boolean;
+  priority?: number;
   cooldown_until: string;
   retry_count?: number;
   next_retry_at?: string;
@@ -485,6 +512,7 @@ export interface ReviewBundle {
     "final.ass": boolean;
     "final.srt": boolean;
   };
+  output_mtime?: number;
   nonoka_sync?: NonokaSyncStatus;
   cover_settings?: CoverSettings;
 }
@@ -514,6 +542,25 @@ export interface LiveEvent {
   type: string;
   timestamp: string;
   payload: Record<string, unknown>;
+}
+
+export interface TaskRunRecord {
+  id: number;
+  video_row_id: number;
+  stage: string;
+  status: string;
+  progress_pct: number;
+  nonoka_task_id: string;
+  started_at: string;
+  finished_at: string;
+  log_path: string;
+  error_detail: string;
+  log_tail?: string;
+}
+
+export interface VideoDetailResponse {
+  video: VideoRecord;
+  runs: TaskRunRecord[];
 }
 
 export interface VoiceprintRecord {

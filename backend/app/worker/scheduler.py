@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -98,8 +99,13 @@ class PollScheduler:
             yt_dlp_bin = resolve_tool_executable(
                 "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
             ) or "yt-dlp"
+            node_bin = resolve_tool_executable(
+                "node", self.config.tools_dir, str(dl_cfg.get("node_bin") or "")
+            )
             in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-            cookies_file = str(dl_cfg.get("cookies_file") or "")
+            cookies_file = str(dl_cfg.get("cookies_file") or "").strip()
+            if cookies_file and not Path(cookies_file).is_file():
+                cookies_file = ""
             if not cookies_file and in_app_cookies.is_file():
                 cookies_file = str(in_app_cookies)
             monitor = YouTubeMonitor(
@@ -107,6 +113,7 @@ class PollScheduler:
                 yt_dlp_bin=yt_dlp_bin,
                 proxy=proxy,
                 cookies_file=cookies_file,
+                node_bin=node_bin,
                 cooldown_minutes=mon["post_stream_cooldown_minutes"],
                 live_recheck_minutes=min(15, max(5, mon["poll_interval_minutes"])),
             )
@@ -128,8 +135,13 @@ class PollScheduler:
             yt_dlp_bin = resolve_tool_executable(
                 "yt-dlp", self.config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or "")
             ) or "yt-dlp"
+            node_bin = resolve_tool_executable(
+                "node", self.config.tools_dir, str(dl_cfg.get("node_bin") or "")
+            )
             in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-            cookies_file = str(dl_cfg.get("cookies_file") or "")
+            cookies_file = str(dl_cfg.get("cookies_file") or "").strip()
+            if cookies_file and not Path(cookies_file).is_file():
+                cookies_file = ""
             if not cookies_file and in_app_cookies.is_file():
                 cookies_file = str(in_app_cookies)
             monitor = YouTubeMonitor(
@@ -137,6 +149,7 @@ class PollScheduler:
                 yt_dlp_bin=yt_dlp_bin,
                 proxy=proxy,
                 cookies_file=cookies_file,
+                node_bin=node_bin,
                 cooldown_minutes=mon["post_stream_cooldown_minutes"],
                 live_recheck_minutes=min(15, max(5, mon["poll_interval_minutes"])),
             )
@@ -174,6 +187,9 @@ class PollScheduler:
                 has_recoverable_live = any(
                     v.live_status in {"is_live", "is_upcoming", "post_live"} or is_live_or_upcoming_error(v.error_msg)
                     for v in self.repo.list_videos(status=VideoStatus.FAILED, limit=500)
+                ) or any(
+                    v.live_status in {"is_live", "is_upcoming", "post_live"}
+                    for v in self.repo.list_videos(status=VideoStatus.WAITING_COOLDOWN, limit=500)
                 )
                 if not has_enabled_vtb and not has_recoverable_live:
                     return

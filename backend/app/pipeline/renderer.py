@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -87,18 +89,22 @@ def build_pieces_filter_graph(
     ends: list[str] = []
     total = 0.0
     for t0, t1 in pieces:
-        start = max(0.0, float(t0))
-        end = max(start, float(t1))
+        start = round(max(0.0, float(t0)), 3)
+        end = round(max(start, float(t1)), 3)
         s_str = _fmt_num(start)
         e_str = _fmt_num(end)
         keep.append(f"gte(t,{s_str})*lt(t,{e_str})")
-        shift.append(f"T-{_fmt_num(start - total)}")
+        shift.append(f"T-{_fmt_num(round(start - total, 3))}")
         ends.append(e_str)
-        total += end - start
+        total = round(total + (end - start), 3)
 
-    v_parts = [f"[0:v]select='{_piece_expr('t', ends, keep)}',setpts='({_piece_expr('T', ends, shift)})/TB'"]
+    v_parts = [
+        f"[0:v]setpts=PTS-STARTPTS,select='{_piece_expr('t', ends, keep)}',setpts='({_piece_expr('T', ends, shift)})/TB'"
+    ]
     if scale_height > 0:
         v_parts.append(f"scale=-2:{scale_height}")
+    else:
+        v_parts.append("scale='trunc(iw/2)*2':'trunc(ih/2)*2'")
     v_parts.append(ass_filter)
     graph = ",".join(v_parts) + "[vo]"
 
@@ -108,9 +114,9 @@ def build_pieces_filter_graph(
     a_chains: list[str] = []
     a_labels: list[str] = []
     for idx, (t0, t1) in enumerate(pieces):
-        start = max(0.0, float(t0))
-        end = max(start, float(t1))
-        length = max(0.05, end - start)
+        start = round(max(0.0, float(t0)), 3)
+        end = round(max(start, float(t1)), 3)
+        length = round(max(0.05, end - start), 3)
         fade = min(JOIN_FADE_SEC, length / 4.0)
         out_label = "[ac]" if len(pieces) == 1 else f"[a{idx}]"
         a_chains.append(
@@ -282,11 +288,12 @@ class VideoRenderer:
         pieces: Sequence[tuple[float, float]] | None = None,
         has_audio: bool = True,
     ) -> list[str]:
-        ass_filter = f"ass='{escape_ffmpeg_filter_path(ass_path)}'"
+        ass_filter = f"ass=filename='{escape_ffmpeg_filter_path(ass_path)}'"
         active_pieces = [(float(a), float(b)) for a, b in (pieces or ()) if float(b) > float(a) + 0.01]
         cmd = [
             self.config.ffmpeg_bin,
             "-y",
+            "-nostdin",
             "-hide_banner",
             "-i",
             str(input_video),
@@ -301,13 +308,14 @@ class VideoRenderer:
             cmd.extend(["-filter_complex", graph, "-map", "[vo]"])
             if has_audio:
                 cmd.extend(["-map", "[ac]"])
+            cmd.append("-sn")
         else:
             vf = (
                 f"scale=-2:{self.config.scale_height},{ass_filter}"
                 if self.config.scale_height > 0
-                else ass_filter
+                else f"scale='trunc(iw/2)*2':'trunc(ih/2)*2',{ass_filter}"
             )
-            cmd.extend(["-vf", vf])
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-vf", vf])
         if use_nvenc:
             cmd.extend(
                 [
@@ -362,6 +370,7 @@ class VideoRenderer:
     ) -> tuple[int, list[str]]:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -375,11 +384,17 @@ class VideoRenderer:
         deadline = (started_mono + max(60, max_sec)) if max_sec > 0 else None
         watch_lock = threading.Lock()
         watch_state: dict[str, Any] = {"last_activity": started_mono, "timeout_reason": ""}
+        stop_watch = threading.Event()
+        term_lock = threading.Lock()
+
+        def _stop_proc(timeout_sec: float = 3.0) -> None:
+            with term_lock:
+                terminate_process_tree(proc, timeout_sec=timeout_sec)
 
         def _watch() -> None:
-            while proc.poll() is None:
+            while proc.poll() is None and not stop_watch.is_set():
                 if cancel_event is not None and cancel_event.is_set():
-                    terminate_process_tree(proc)
+                    _stop_proc()
                     return
                 now_m = time.monotonic()
                 with watch_lock:
@@ -387,18 +402,20 @@ class VideoRenderer:
                 if stall_sec > 0 and idle > stall_sec:
                     with watch_lock:
                         watch_state["timeout_reason"] = "stall"
-                    terminate_process_tree(proc)
+                    _stop_proc()
                     return
                 if deadline is not None and now_m > deadline:
                     with watch_lock:
                         watch_state["timeout_reason"] = "total"
-                    terminate_process_tree(proc)
+                    _stop_proc()
                     return
-                time.sleep(0.25)
+                stop_watch.wait(0.25)
 
-        threading.Thread(target=_watch, name="ffmpeg-watch", daemon=True).start()
+        watcher = threading.Thread(target=_watch, name="ffmpeg-watch", daemon=True)
+        watcher.start()
 
         tail: list[str] = []
+        rc = -1
         assert proc.stderr is not None
         try:
             for raw_line in proc.stderr:
@@ -417,6 +434,7 @@ class VideoRenderer:
                         pct = min(99.9, max(0.0, (elapsed / duration_sec) * 100.0))
                         on_progress(pct, line)
         finally:
+            stop_watch.set()
             try:
                 proc.stderr.close()
             except OSError:
@@ -424,8 +442,12 @@ class VideoRenderer:
             try:
                 rc = proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                terminate_process_tree(proc, timeout_sec=1.0)
-                rc = proc.wait(timeout=5)
+                _stop_proc(timeout_sec=1.0)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    rc = -1
+            watcher.join(timeout=2.0)
         if cancel_event is not None and cancel_event.is_set():
             raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
         reason = str(watch_state["timeout_reason"])
@@ -434,6 +456,26 @@ class VideoRenderer:
         if reason == "total" and rc != 0:
             raise TimeoutError(f"FFmpeg 压制总耗时超过上限（{max(1, max_sec // 60)} 分钟）")
         return rc, tail
+
+    @staticmethod
+    def _safe_replace(tmp_out: Path, output_video: Path) -> None:
+        last_exc: OSError | None = None
+        for attempt in range(6):
+            try:
+                tmp_out.replace(output_video)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.08 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+
+    @staticmethod
+    def _safe_unlink(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def render(
         self,
@@ -458,37 +500,62 @@ class VideoRenderer:
 
         attempts = [True, False] if self.config.prefer_nvenc else [False]
         last_err = ""
-        for use_nvenc in attempts:
+        cur_has_audio = bool(has_audio)
+        for idx, use_nvenc in enumerate(attempts):
             if cancel_event is not None and cancel_event.is_set():
                 raise RenderCancelledError("FFmpeg 硬字幕压制已由用户取消")
             encoder_label = "h264_nvenc" if use_nvenc else "libx264"
-            tmp_out = output_video.with_suffix(".tmp.mp4")
-            tmp_out.unlink(missing_ok=True)
-            cmd = self.build_command(
-                input_video,
-                ass_path,
-                tmp_out,
-                use_nvenc=use_nvenc,
-                pieces=active_pieces or None,
-                has_audio=has_audio,
-            )
-            try:
-                rc, tail = self._run_once(
-                    cmd,
-                    duration_sec=effective_dur,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
+            has_software_fallback = use_nvenc and (idx + 1 < len(attempts))
+
+            # Retry once with has_audio=False if cut filter graph fails because input has no audio stream
+            for audio_try in range(2):
+                tmp_out = output_video.with_name(
+                    f".{output_video.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
                 )
-            except BaseException:
-                tmp_out.unlink(missing_ok=True)
-                raise
-            if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                tmp_out.replace(output_video)
-                return RenderResult(
-                    output_path=output_video,
-                    encoder_used=encoder_label,
-                    size_bytes=output_video.stat().st_size,
+                self._safe_unlink(tmp_out)
+                cmd = self.build_command(
+                    input_video,
+                    ass_path,
+                    tmp_out,
+                    use_nvenc=use_nvenc,
+                    pieces=active_pieces or None,
+                    has_audio=cur_has_audio,
                 )
-            tmp_out.unlink(missing_ok=True)
-            last_err = f"{encoder_label} failed (exit {rc}): " + "\n".join(tail[-10:])
+                try:
+                    rc, tail = self._run_once(
+                        cmd,
+                        duration_sec=effective_dur,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except TimeoutError as exc:
+                    self._safe_unlink(tmp_out)
+                    if has_software_fallback:
+                        last_err = f"{encoder_label} timed out ({exc}); falling back to libx264"
+                        break
+                    raise
+                except BaseException:
+                    self._safe_unlink(tmp_out)
+                    raise
+
+                if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                    self._safe_replace(tmp_out, output_video)
+                    return RenderResult(
+                        output_path=output_video,
+                        encoder_used=encoder_label,
+                        size_bytes=output_video.stat().st_size,
+                    )
+                self._safe_unlink(tmp_out)
+                tail_text = "\n".join(tail[-10:])
+                last_err = f"{encoder_label} failed (exit {rc}): {tail_text}"
+                tail_low = tail_text.lower()
+                if (
+                    audio_try == 0
+                    and active_pieces
+                    and cur_has_audio
+                    and ("matches no streams" in tail_low or "does not contain any stream" in tail_low)
+                ):
+                    cur_has_audio = False
+                    continue
+                break
         raise RuntimeError(f"FFmpeg hard-subtitle render failed. {last_err}")
