@@ -648,6 +648,8 @@ class BiliupUploader:
 
         child_env = dict(os.environ)
         child_env.setdefault("RUST_LOG", "info")
+        child_env.setdefault("PYTHONUTF8", "1")
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
         proxy_clean = (proxy or "").strip()
         if proxy_clean.lower() == "direct":
             for key in _PROXY_ENV_KEYS:

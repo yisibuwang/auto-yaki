@@ -251,6 +251,7 @@ def test_biliup_uploader_real_subprocess_psutil_progress_and_stdout_precedence(
     quiet_script = tmp_path / "fake_biliup_quiet.py"
     quiet_script.write_text(
         "import sys, time\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
         "path = sys.argv[-1]\n"
         "time.sleep(0.4)\n"
         "with open(path, 'rb') as f:\n"
@@ -294,7 +295,8 @@ def test_biliup_uploader_real_subprocess_psutil_progress_and_stdout_precedence(
     # Verify explicit stdout progress still takes precedence when biliup prints percentages
     chatty_script = tmp_path / "fake_biliup_stdout.py"
     chatty_script.write_text(
-        "import time\n"
+        "import sys, time\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
         "time.sleep(0.9)\n"
         "print('Uploading chunk 55.5% 12.0 MB/s', flush=True)\n"
         "time.sleep(1.3)\n"
@@ -333,7 +335,8 @@ def test_biliup_uploader_real_subprocess_psutil_progress_and_stdout_precedence(
 
     stalled_script = tmp_path / "fake_biliup_stalled.py"
     stalled_script.write_text(
-        "import time\n"
+        "import sys, time\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
         "time.sleep(2.4)\n"
         "print('投稿成功 BV1StallW123', flush=True)\n",
         encoding="utf-8",
