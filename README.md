@@ -44,8 +44,7 @@
 backend\.venv\Scripts\python.exe -m pip install -e "backend[dev,desktop]"
 
 # 2. 构建前端界面
-npm --prefix frontend install
-npm --prefix frontend run build
+Push-Location frontend; npm install; npm run build; Pop-Location
 
 # 3. 源码直接启动桌面端（默认监听 http://127.0.0.1:18920）
 backend\.venv\Scripts\python.exe desktop\launcher.py

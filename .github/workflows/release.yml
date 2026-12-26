@@ -40,15 +40,17 @@ jobs:
 
       - name: Install frontend dependencies
         shell: pwsh
-        run: npm --prefix frontend install
+        working-directory: frontend
+        run: npm install
 
       - name: Build frontend
         shell: pwsh
-        run: npm --prefix frontend run build
+        working-directory: frontend
+        run: npm run build
 
       - name: Run backend test suite
         shell: pwsh
-        run: backend\.venv\Scripts\pytest.exe backend/tests -q
+        run: backend\.venv\Scripts\python.exe -m pytest backend/tests -q
 
       - name: Resolve version label
         id: ver
