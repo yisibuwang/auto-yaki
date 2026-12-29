@@ -8,6 +8,8 @@ import type {
   PublishMode,
   PublishTemplate,
   SystemStatus,
+  TimelineMode,
+  TimelineOverride,
   VideoRecord,
 } from "../api/types";
 import { BilibiliSeasonField } from "../components/BilibiliSeasonField";
@@ -15,6 +17,7 @@ import { useDialog } from "../components/ConfirmDialog";
 import { Icon } from "../components/Icon";
 import { MdSwitch } from "../components/MdSwitch";
 import { VideoStatusPill } from "../components/StatusPill";
+import { TimelineSettingsCard } from "../components/TimelineSettingsCard";
 
 interface Props {
   system: SystemStatus | null;
@@ -40,6 +43,7 @@ const TITLE_PLACEHOLDERS = [
 
 const TEMPLATE_PLACEHOLDERS = [
   { token: "{summary}", label: "AI简介摘要" },
+  { token: "{timeline}", label: "AI时间轴大纲" },
   { token: "{orig_title}", label: "原标题" },
   { token: "{author}", label: "原作者" },
   { token: "{published_at}", label: "发布时间" },
@@ -88,6 +92,10 @@ export const BilibiliPage: React.FC<Props> = ({
   const [tplDelayInput, setTplDelayInput] = useState("8");
   const [tplDefault, setTplDefault] = useState(false);
   const [tplDesc, setTplDesc] = useState(DEFAULT_TEMPLATE_DESC);
+  const [tplTlEnabled, setTplTlEnabled] = useState<"inherit" | "on" | "off">("inherit");
+  const [tplTlMode, setTplTlMode] = useState<"inherit" | TimelineMode>("inherit");
+  const [tplTlComment, setTplTlComment] = useState<"inherit" | "on" | "off">("inherit");
+  const [tplTlChapters, setTplTlChapters] = useState<"inherit" | "on" | "off">("inherit");
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [autoUploadAll, setAutoUploadAll] = useState(Boolean(system?.auto_upload_all));
   const [savingAutoUpload, setSavingAutoUpload] = useState(false);
@@ -288,6 +296,10 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplDelayInput("8");
     setTplDefault(false);
     setTplDesc(DEFAULT_TEMPLATE_DESC);
+    setTplTlEnabled("inherit");
+    setTplTlMode("inherit");
+    setTplTlComment("inherit");
+    setTplTlChapters("inherit");
   };
 
   const startEditTemplate = (t: PublishTemplate) => {
@@ -303,6 +315,24 @@ export const BilibiliPage: React.FC<Props> = ({
     setTplDelayInput(String(t.delay_hours));
     setTplDefault(t.is_default);
     setTplDesc(t.desc_template);
+    const ov = t.timeline_override || null;
+    setTplTlEnabled(ov?.enabled === true ? "on" : ov?.enabled === false ? "off" : "inherit");
+    setTplTlMode(ov?.default_mode ? ov.default_mode : "inherit");
+    setTplTlComment(
+      ov?.auto_post_comment === true ? "on" : ov?.auto_post_comment === false ? "off" : "inherit"
+    );
+    setTplTlChapters(
+      ov?.enable_chapters === true ? "on" : ov?.enable_chapters === false ? "off" : "inherit"
+    );
+  };
+
+  const buildTemplateTimelineOverride = (): TimelineOverride | null => {
+    const out: TimelineOverride = {};
+    if (tplTlEnabled !== "inherit") out.enabled = tplTlEnabled === "on";
+    if (tplTlMode !== "inherit") out.default_mode = tplTlMode;
+    if (tplTlComment !== "inherit") out.auto_post_comment = tplTlComment === "on";
+    if (tplTlChapters !== "inherit") out.enable_chapters = tplTlChapters === "on";
+    return Object.keys(out).length > 0 ? out : null;
   };
 
   const handleSaveTemplate = async () => {
@@ -320,6 +350,7 @@ export const BilibiliPage: React.FC<Props> = ({
     const safeDelay = Number.isFinite(parsedDelay) ? Math.max(4, Math.min(48, Math.round(parsedDelay))) : 8;
     setSavingTemplate(true);
     try {
+      const tlOverride = buildTemplateTimelineOverride();
       if (editingTplId == null) {
         await api.createPublishTemplate({
           name: tplName.trim(),
@@ -333,6 +364,7 @@ export const BilibiliPage: React.FC<Props> = ({
           publish_mode: tplMode,
           delay_hours: safeDelay,
           is_default: tplDefault,
+          timeline_override: tlOverride,
         });
         onToast(`已创建发布模板：${tplName}`);
       } else {
@@ -348,6 +380,7 @@ export const BilibiliPage: React.FC<Props> = ({
           publish_mode: tplMode,
           delay_hours: safeDelay,
           is_default: tplDefault,
+          timeline_override: tlOverride,
         });
         onToast(`已更新发布模板：${tplName}`);
       }
@@ -409,25 +442,6 @@ export const BilibiliPage: React.FC<Props> = ({
             </button>
           )}
         </div>
-      </div>
-
-      {/* 0. Global Auto-Upload Toggle */}
-      <div
-        className="md-card outlined md-row-between"
-        style={{ padding: "14px 18px", flexWrap: "wrap", gap: 14 }}
-      >
-        <div style={{ flex: 1, minWidth: 240 }}>
-          <div style={{ fontWeight: 600, fontSize: 15 }}>全局自动投稿开关（免人工点「确认投稿」）</div>
-          <div className="md-card-subtitle">
-            开启后，所有已核验合规且压制出 MP4 的视频在文案生成后自动按模板发布模式（仅自己可见 / 定时延迟 / 立刻公开）投稿至 B 站并推送结果；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
-          </div>
-        </div>
-        <MdSwitch
-          checked={autoUploadAll}
-          disabled={savingAutoUpload}
-          label="全局自动投稿开关"
-          onChange={handleToggleAutoUploadAll}
-        />
       </div>
 
       {/* 1. Bilibili Publish Templates Manager */}
@@ -684,6 +698,70 @@ export const BilibiliPage: React.FC<Props> = ({
                 onChange={(e) => setTplDesc(e.target.value)}
               />
             </div>
+
+            <details
+              style={{
+                padding: "8px 10px",
+                borderRadius: 10,
+                background: "var(--md-sys-color-surface-container-lowest)",
+                border: "1px solid var(--md-sys-color-outline-variant)",
+              }}
+            >
+              <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 500 }}>
+                高级：按模板单独设置 AI 时间轴（默认跟随全局）
+              </summary>
+              <div className="md-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                <label className="md-field" style={{ flex: 1, minWidth: 120 }}>
+                  <span className="md-field-label">启用状态</span>
+                  <select
+                    className="md-select"
+                    value={tplTlEnabled}
+                    onChange={(e) => setTplTlEnabled(e.target.value as "inherit" | "on" | "off")}
+                  >
+                    <option value="inherit">继承全局</option>
+                    <option value="on">强制启用</option>
+                    <option value="off">强制关闭</option>
+                  </select>
+                </label>
+                <label className="md-field" style={{ flex: 1, minWidth: 130 }}>
+                  <span className="md-field-label">提取模式</span>
+                  <select
+                    className="md-select"
+                    value={tplTlMode}
+                    onChange={(e) => setTplTlMode(e.target.value as "inherit" | TimelineMode)}
+                  >
+                    <option value="inherit">继承全局</option>
+                    <option value="auto">自动识别</option>
+                    <option value="qa_list">问答/30问逐项</option>
+                    <option value="highlights">联动/杂谈高光</option>
+                  </select>
+                </label>
+                <label className="md-field" style={{ flex: 1, minWidth: 120 }}>
+                  <span className="md-field-label">自动发评</span>
+                  <select
+                    className="md-select"
+                    value={tplTlComment}
+                    onChange={(e) => setTplTlComment(e.target.value as "inherit" | "on" | "off")}
+                  >
+                    <option value="inherit">继承全局</option>
+                    <option value="on">开启</option>
+                    <option value="off">关闭</option>
+                  </select>
+                </label>
+                <label className="md-field" style={{ flex: 1, minWidth: 120 }}>
+                  <span className="md-field-label">分段看点</span>
+                  <select
+                    className="md-select"
+                    value={tplTlChapters}
+                    onChange={(e) => setTplTlChapters(e.target.value as "inherit" | "on" | "off")}
+                  >
+                    <option value="inherit">继承全局</option>
+                    <option value="on">开启</option>
+                    <option value="off">关闭</option>
+                  </select>
+                </label>
+              </div>
+            </details>
 
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <button type="button" className="md-btn filled sm" disabled={savingTemplate} onClick={handleSaveTemplate}>
@@ -967,6 +1045,32 @@ export const BilibiliPage: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* 4. Global Auto-Upload Toggle */}
+      <div
+        className="md-card outlined md-row-between"
+        style={{ padding: "14px 18px", flexWrap: "wrap", gap: 14 }}
+      >
+        <div style={{ flex: 1, minWidth: 240 }}>
+          <div style={{ fontWeight: 600, fontSize: 15 }}>全局自动投稿开关</div>
+          <div className="md-card-subtitle">
+            开启后，已核验合规且压制完成的视频在生成文案后会自动按模板模式（仅自己可见 / 定时延迟 / 立刻公开）投稿至 B 站；也可保持关闭，仅在「VTB 档案」中按单个频道开启。
+          </div>
+        </div>
+        <MdSwitch
+          checked={autoUploadAll}
+          disabled={savingAutoUpload}
+          label="全局自动投稿开关"
+          onChange={handleToggleAutoUploadAll}
+        />
+      </div>
+
+      {/* 5. AI Timeline & Progress-Bar Chapters Settings */}
+      <TimelineSettingsCard
+        system={system}
+        onRefreshSystem={onRefreshSystem}
+        onToast={onToast}
+      />
     </div>
   );
 };

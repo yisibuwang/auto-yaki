@@ -322,7 +322,7 @@ def install_tool(
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(60.0, read=600.0),
         "follow_redirects": True,
-        "headers": {"User-Agent": "Auto-Yaki/1.3.0"},
+        "headers": {"User-Agent": "Auto-Yaki/1.4.0"},
     }
     apply_httpx_proxy_kwargs(client_kwargs, proxy)
 

@@ -28,6 +28,7 @@ from .avatar import (
     pick_avatar_from_ytdlp_meta,
 )
 from .voiceprint import detect_collab_vtubers
+from .yt_cookies import isolated_youtube_cookies_copy
 
 _CHANNEL_ID_RE = re.compile(r"\b(UC[0-9A-Za-z_-]{22})\b")
 _YOUTUBE_VIDEO_PATTERNS = (
@@ -282,20 +283,22 @@ def probe_single_video_url(
         "--no-warnings",
     ]
     cmd.extend(ytdlp_proxy_args(proxy))
-    if cookies_file and Path(cookies_file).is_file():
-        cmd.extend(["--cookies", cookies_file])
-    cmd.extend(_ytdlp_runtime_args(node_bin))
-    cmd.append(url)
     stderr_text = ""
     stdout_text = ""
     returncode = -1
-    try:
-        completed = _run_cmd(cmd, timeout=timeout)
-        returncode = completed.returncode
-        stdout_text = completed.stdout or ""
-        stderr_text = (completed.stderr or "").strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        stderr_text = str(exc)
+    with isolated_youtube_cookies_copy(cookies_file) as isolated_cookies:
+        run_cmd = list(cmd)
+        if isolated_cookies:
+            run_cmd.extend(["--cookies", isolated_cookies])
+        run_cmd.extend(_ytdlp_runtime_args(node_bin))
+        run_cmd.append(url)
+        try:
+            completed = _run_cmd(run_cmd, timeout=timeout)
+            returncode = completed.returncode
+            stdout_text = completed.stdout or ""
+            stderr_text = (completed.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            stderr_text = str(exc)
 
     parsed = _extract_json_from_ytdlp_stdout(stdout_text)
     if parsed:
@@ -335,13 +338,15 @@ def expand_playlist_video_urls(
         "--no-warnings",
     ]
     cmd.extend(ytdlp_proxy_args(proxy))
-    if cookies_file and Path(cookies_file).is_file():
-        cmd.extend(["--cookies", cookies_file])
-    cmd.append(playlist_url)
-    try:
-        completed = _run_cmd(cmd, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], str(exc)
+    with isolated_youtube_cookies_copy(cookies_file) as isolated_cookies:
+        run_cmd = list(cmd)
+        if isolated_cookies:
+            run_cmd.extend(["--cookies", isolated_cookies])
+        run_cmd.append(playlist_url)
+        try:
+            completed = _run_cmd(run_cmd, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], str(exc)
     if completed.returncode != 0:
         return [], (completed.stderr or f"yt-dlp exit {completed.returncode}").strip()
     urls: list[str] = []
@@ -857,14 +862,16 @@ class YouTubeMonitor:
                 "--no-warnings",
             ]
             cmd.extend(ytdlp_proxy_args(self.proxy))
-            if self.cookies_file and Path(self.cookies_file).is_file():
-                cmd.extend(["--cookies", self.cookies_file])
-            cmd.append(target_url)
-            try:
-                completed = _run_cmd(cmd, timeout=timeout)
-            except (OSError, subprocess.SubprocessError) as exc:
-                last_err = str(exc)
-                continue
+            with isolated_youtube_cookies_copy(self.cookies_file) as isolated_cookies:
+                run_cmd = list(cmd)
+                if isolated_cookies:
+                    run_cmd.extend(["--cookies", isolated_cookies])
+                run_cmd.append(target_url)
+                try:
+                    completed = _run_cmd(run_cmd, timeout=timeout)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    last_err = str(exc)
+                    continue
 
             if completed.returncode != 0:
                 last_err = (completed.stderr or "").strip() or f"yt-dlp exit {completed.returncode}"
@@ -965,17 +972,19 @@ class YouTubeMonitor:
             "--no-warnings",
         ]
         cmd.extend(ytdlp_proxy_args(self.proxy))
-        if self.cookies_file and Path(self.cookies_file).is_file():
-            cmd.extend(["--cookies", self.cookies_file])
-        cmd.extend(_ytdlp_runtime_args(self.node_bin))
-        cmd.append(video_url)
-        try:
-            completed = _run_cmd(cmd, timeout=timeout)
-            stdout = completed.stdout or ""
-            stderr = (completed.stderr or "").strip()
-        except (OSError, subprocess.SubprocessError) as exc:
-            stdout = ""
-            stderr = str(exc)
+        with isolated_youtube_cookies_copy(self.cookies_file) as isolated_cookies:
+            run_cmd = list(cmd)
+            if isolated_cookies:
+                run_cmd.extend(["--cookies", isolated_cookies])
+            run_cmd.extend(_ytdlp_runtime_args(self.node_bin))
+            run_cmd.append(video_url)
+            try:
+                completed = _run_cmd(run_cmd, timeout=timeout)
+                stdout = completed.stdout or ""
+                stderr = (completed.stderr or "").strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                stdout = ""
+                stderr = str(exc)
         parsed = _extract_json_from_ytdlp_stdout(stdout)
         if parsed:
             return parsed

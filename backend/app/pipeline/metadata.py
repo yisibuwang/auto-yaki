@@ -270,17 +270,20 @@ def build_compliant_description(
     orig_title: str,
     vtuber_name: str = "",
     desc_template: str = "",
+    timeline_outline: str = "",
 ) -> str:
     max_len = 2000
     clean_summary = summary_zh.strip()
+    clean_timeline = (timeline_outline or "").strip()
     source_tail = f"\n原链接：{source_url}" if source_url else ""
 
     if desc_template.strip():
         norm_date = _normalize_date(published_at)
 
-        def _render_tpl(sum_text: str) -> str:
+        def _render_tpl(sum_text: str, tl_text: str) -> str:
             mapping = {
                 "summary": sum_text,
+                "timeline": tl_text,
                 "orig_title": orig_title,
                 "author": author or vtuber_name,
                 "published_at": published_at,
@@ -288,14 +291,24 @@ def build_compliant_description(
                 "source_url": source_url,
                 "vtuber_name": vtuber_name or author,
             }
-            return _render_safe_template(desc_template, mapping).strip()
+            rendered_raw = _render_safe_template(desc_template, mapping)
+            # Collapse triple+ blank lines only when an optional `{timeline}` placeholder is empty
+            if not tl_text and "{timeline}" in desc_template:
+                rendered_raw = re.sub(r"\n{3,}", "\n\n", rendered_raw)
+            return rendered_raw.strip()
 
-        rendered = _render_tpl(clean_summary)
+        rendered = _render_tpl(clean_summary, clean_timeline)
+        if len(rendered) > max_len and "{timeline}" in desc_template and clean_timeline:
+            overhead = len(_render_tpl(clean_summary, ""))
+            budget = max(0, max_len - overhead - (len(source_tail) if source_url and source_url not in rendered else 0))
+            trimmed_tl = (clean_timeline[: max(0, budget - 1)].rstrip() + "…") if budget > 1 else ""
+            rendered = _render_tpl(clean_summary, trimmed_tl)
         if len(rendered) > max_len and "{summary}" in desc_template and clean_summary:
-            overhead = len(_render_tpl(""))
+            tl_cur = "" if len(_render_tpl("", clean_timeline)) > max_len else clean_timeline
+            overhead = len(_render_tpl("", tl_cur))
             budget = max(0, max_len - overhead - (len(source_tail) if source_url and source_url not in rendered else 0))
             trimmed = (clean_summary[: max(0, budget - 1)] + "…") if budget > 1 else ""
-            rendered = _render_tpl(trimmed)
+            rendered = _render_tpl(trimmed, tl_cur)
         if source_url and source_url not in rendered:
             if len(rendered) + len(source_tail) > max_len:
                 keep = max(0, max_len - len(source_tail))
@@ -319,14 +332,16 @@ def build_compliant_description(
         "※ 声明：本视频为转载搬运，字幕由 AI 辅助听译与自动分色生成，非人工精翻；如有错漏欢迎在评论区或弹幕指正。",
     ]
     footer = "\n".join(line for line in footer_lines if line is not None)
-    if clean_summary:
+    body_blocks = [b for b in (clean_summary, clean_timeline) if b]
+    combined_body = "\n\n".join(body_blocks)
+    if combined_body:
         budget = max_len - len(footer) - 2
         if budget > 0:
-            if len(clean_summary) > budget:
-                sum_part = clean_summary[: max(0, budget - 1)].rstrip() + "…" if budget > 1 else clean_summary[:budget]
+            if len(combined_body) > budget:
+                body_part = combined_body[: max(0, budget - 1)].rstrip() + "…" if budget > 1 else combined_body[:budget]
             else:
-                sum_part = clean_summary
-            return f"{sum_part}\n\n{footer}"[:max_len]
+                body_part = combined_body
+            return f"{body_part}\n\n{footer}"[:max_len]
     if len(footer) > max_len and source_url and source_url not in footer[:max_len]:
         keep = max(0, max_len - len(source_tail))
         return (footer[:keep].rstrip() + source_tail)[:max_len]

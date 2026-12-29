@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -10,9 +11,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from ..config import AppConfig
 from ..db.models import VideoStatus
 from ..db.repository import Repository
+from ..pipeline.bilibili_timeline import dispatch_pending_timeline_for_video
 from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.monitor import YouTubeMonitor, format_poll_error, is_live_or_upcoming_error
 from ..pipeline.tool_installer import resolve_tool_executable
+from ..pipeline.yt_cookies import resolve_youtube_cookies_file
 from ..system.proxy import resolve_effective_proxy
 from .runner import EventHub
 
@@ -25,6 +28,7 @@ class PollScheduler:
         self._scheduler = BackgroundScheduler(daemon=True)
         self._started = False
         self._poll_lock = threading.Lock()
+        self._timeline_lock = threading.Lock()
 
     def get_monitor_config(self) -> dict[str, int]:
         raw = self.repo.get_setting("monitor", {}) or {}
@@ -56,6 +60,14 @@ class PollScheduler:
             trigger="interval",
             hours=1,
             id="disk_cleanup",
+            replace_existing=True,
+            max_instances=1,
+        )
+        self._scheduler.add_job(
+            self.trigger_timeline_dispatch_now,
+            trigger="interval",
+            minutes=3,
+            id="timeline_publish_dispatch",
             replace_existing=True,
             max_instances=1,
         )
@@ -102,12 +114,7 @@ class PollScheduler:
             node_bin = resolve_tool_executable(
                 "node", self.config.tools_dir, str(dl_cfg.get("node_bin") or "")
             )
-            in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-            cookies_file = str(dl_cfg.get("cookies_file") or "").strip()
-            if cookies_file and not Path(cookies_file).is_file():
-                cookies_file = ""
-            if not cookies_file and in_app_cookies.is_file():
-                cookies_file = str(in_app_cookies)
+            cookies_file = resolve_youtube_cookies_file(self.config.cookies_dir, dl_cfg)
             monitor = YouTubeMonitor(
                 self.repo,
                 yt_dlp_bin=yt_dlp_bin,
@@ -138,12 +145,7 @@ class PollScheduler:
             node_bin = resolve_tool_executable(
                 "node", self.config.tools_dir, str(dl_cfg.get("node_bin") or "")
             )
-            in_app_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-            cookies_file = str(dl_cfg.get("cookies_file") or "").strip()
-            if cookies_file and not Path(cookies_file).is_file():
-                cookies_file = ""
-            if not cookies_file and in_app_cookies.is_file():
-                cookies_file = str(in_app_cookies)
+            cookies_file = resolve_youtube_cookies_file(self.config.cookies_dir, dl_cfg)
             monitor = YouTubeMonitor(
                 self.repo,
                 yt_dlp_bin=yt_dlp_bin,
@@ -208,3 +210,54 @@ class PollScheduler:
         if report.freed_bytes > 0:
             self.events.publish("storage.cleaned", report.model_dump())
         return report.model_dump()
+
+    def trigger_timeline_dispatch_now(
+        self,
+        *,
+        skip_if_busy: bool = True,
+        max_items: int = 2,
+    ) -> list[dict[str, object]]:
+        """Process uploaded videos waiting for delayed Bilibili jump-comment or chapter publishing.
+
+        Zero-cost O(1) no-op when no uploaded videos have pending timeline actions.
+        """
+        pending = self.repo.list_pending_timeline_videos(limit=max(1, int(max_items)))
+        if not pending:
+            return []
+        if skip_if_busy:
+            if not self._timeline_lock.acquire(blocking=False):
+                return []
+        else:
+            self._timeline_lock.acquire()
+        results: list[dict[str, object]] = []
+        try:
+            cookies_path = self.config.cookies_dir / "biliup_cookies.json"
+            if not cookies_path.is_file():
+                return []
+            proxy = resolve_effective_proxy(self.repo)
+            for idx, video in enumerate(pending):
+                if idx > 0:
+                    time.sleep(2.0)
+                work_dir = (
+                    Path(video.work_dir)
+                    if video.work_dir
+                    else (self.config.videos_dir / f"{video.platform}_{video.video_id}")
+                )
+                try:
+                    res = dispatch_pending_timeline_for_video(
+                        repo=self.repo,
+                        video=video,
+                        work_dir=work_dir,
+                        cookies_path=cookies_path,
+                        proxy=proxy,
+                        events=self.events,
+                    )
+                    results.append(res)
+                except Exception as exc:  # noqa: BLE001 - never crash scheduler loop
+                    self.events.publish(
+                        "timeline.dispatch_error",
+                        {"video_id": video.id, "error": str(exc)},
+                    )
+            return results
+        finally:
+            self._timeline_lock.release()

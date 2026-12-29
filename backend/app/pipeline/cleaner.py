@@ -34,7 +34,14 @@ LARGE_MEDIA_EXTENSIONS = {
     ".part",
     ".ytdl",
 }
-PROTECTED_ARCHIVE_NAMES = {"final.ass", "final.srt", "source.info.json", "cover_marked.jpg", "source.jpg"}
+PROTECTED_ARCHIVE_NAMES = {
+    "final.ass",
+    "final.srt",
+    "source.info.json",
+    "cover_marked.jpg",
+    "source.jpg",
+    "timeline_summary.json",
+}
 ACTIVE_CLEANUP_BLOCKED_STATUSES = {
     VideoStatus.DOWNLOADING,
     VideoStatus.PROCESSING_AI,

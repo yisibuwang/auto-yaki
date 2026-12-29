@@ -52,6 +52,143 @@ export interface BilibiliSeasonsResponse {
   error: string;
 }
 
+export type TimelineMode = "auto" | "qa_list" | "highlights";
+export type TimelineLlmProviderMode = "nonoka_first" | "custom_openai" | "nonoka_only";
+export type TimelineOverflowPolicy = "split_reply" | "compact";
+
+export interface TimelineConfig {
+  enabled: boolean;
+  auto_generate_on_post_process: boolean;
+  default_mode: TimelineMode;
+  min_duration_sec: number;
+  lead_in_sec: number;
+  use_youtube_chapters: boolean;
+  llm_role: "general_capable" | "lightweight";
+  llm_provider_mode: TimelineLlmProviderMode;
+  custom_llm_base_url: string;
+  custom_llm_api_key: string;
+  custom_llm_model: string;
+  custom_llm_timeout_sec: number;
+  auto_post_comment: boolean;
+  auto_pin_comment: boolean;
+  comment_overflow_policy: TimelineOverflowPolicy;
+  comment_header: string;
+  comment_max_wait_hours: number;
+  enable_chapters: boolean;
+  auto_submit_chapters: boolean;
+  chapters_max_count: number;
+  chapters_min_gap_sec: number;
+  chapters_max_title_len: number;
+  chapters_merge_qa: boolean;
+  include_in_desc: boolean;
+}
+
+export interface TimelineOverride {
+  enabled?: boolean;
+  auto_generate_on_post_process?: boolean;
+  default_mode?: TimelineMode;
+  min_duration_sec?: number;
+  auto_post_comment?: boolean;
+  auto_pin_comment?: boolean;
+  enable_chapters?: boolean;
+  auto_submit_chapters?: boolean;
+  include_in_desc?: boolean;
+}
+
+export interface TimelineSystemSummary {
+  enabled: boolean;
+  enable_chapters: boolean;
+  auto_post_comment: boolean;
+  auto_submit_chapters: boolean;
+  llm_provider_mode: TimelineLlmProviderMode;
+  custom_llm_configured: boolean;
+}
+
+export interface TimelineItem {
+  id: string;
+  seg_id?: number | null;
+  start_sec: number;
+  end_sec?: number | null;
+  label: string;
+  detail: string;
+  importance: number;
+  selected: boolean;
+}
+
+export interface TimelineChapter {
+  id: string;
+  from_sec: number;
+  to_sec: number;
+  title: string;
+  selected: boolean;
+}
+
+export interface TimelinePublishOptions {
+  auto_post_comment: boolean;
+  auto_pin_comment: boolean;
+  enable_chapters: boolean;
+  auto_submit_chapters: boolean;
+  comment_header: string;
+  comment_overflow_policy: TimelineOverflowPolicy;
+}
+
+export interface TimelineSummaryDocument {
+  schema_version: number;
+  mode: TimelineMode;
+  resolved_mode: "qa_list" | "highlights";
+  detected_type: string;
+  custom_prompt: string;
+  model_used: string;
+  provider_used: string;
+  doc_hash: string;
+  video_edit_hash: string;
+  effective_duration_sec: number;
+  used_youtube_chapters: boolean;
+  warnings: string[];
+  items: TimelineItem[];
+  chapters: TimelineChapter[];
+  publish_options: TimelinePublishOptions;
+  generated_at: string;
+  updated_at: string;
+}
+
+export interface TimelinePublishState {
+  comment_status: string;
+  comment_rpid: string;
+  comment_reply_rpid: string;
+  comment_error: string;
+  chapters_status: string;
+  chapters_error: string;
+  queued_at: string;
+}
+
+export interface TimelineResponse {
+  exists: boolean;
+  has_subtitles: boolean;
+  stale: boolean;
+  stale_reason: string;
+  summary: TimelineSummaryDocument | null;
+  comment_parts: string[];
+  comment_total_chars: number;
+  chapters_copy_text: string;
+  desc_outline: string;
+  config_effective: {
+    enabled: boolean;
+    default_mode: TimelineMode;
+    auto_post_comment: boolean;
+    auto_pin_comment: boolean;
+    enable_chapters: boolean;
+    auto_submit_chapters: boolean;
+    chapters_max_count: number;
+    chapters_min_gap_sec: number;
+    chapters_max_title_len: number;
+    include_in_desc: boolean;
+    llm_provider_mode: TimelineLlmProviderMode;
+    custom_llm_configured: boolean;
+  };
+  publish_state: TimelinePublishState;
+}
+
 export interface PublishTemplate {
   id: number;
   name: string;
@@ -65,6 +202,7 @@ export interface PublishTemplate {
   publish_mode: PublishMode;
   delay_hours: number;
   is_default: boolean;
+  timeline_override?: TimelineOverride | null;
   created_at: string;
   updated_at: string;
 }
@@ -373,6 +511,7 @@ export interface SystemStatus {
   timeouts?: TimeoutSettings;
   retry?: RetrySettings;
   auto_upload_all?: boolean;
+  timeline?: TimelineSystemSummary;
   auto_update?: AutoUpdateConfig;
   update_state?: AppUpdateState;
   ai_engine_profiles?: Record<string, AiEngineProfile>;
@@ -474,6 +613,13 @@ export interface VideoRecord {
   retry_count?: number;
   next_retry_at?: string;
   error_msg: string;
+  timeline_comment_status?: string;
+  timeline_comment_rpid?: string;
+  timeline_comment_reply_rpid?: string;
+  timeline_comment_error?: string;
+  timeline_chapters_status?: string;
+  timeline_chapters_error?: string;
+  timeline_queued_at?: string;
   has_local_dir?: boolean;
   has_video_file?: boolean;
   created_at: string;

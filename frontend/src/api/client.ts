@@ -20,6 +20,11 @@ import type {
   SubtitlePreset,
   SubtitleStyleConfig,
   SystemStatus,
+  TimelineChapter,
+  TimelineItem,
+  TimelineMode,
+  TimelinePublishOptions,
+  TimelineResponse,
   ToolCatalogItem,
   UpdateCheckResult,
   VideoDetailResponse,
@@ -72,7 +77,12 @@ const LONG_TIMEOUT_PREFIXES = [
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const skipTimeout = Boolean(init?.signal) || NO_TIMEOUT_PREFIXES.some((p) => path.startsWith(p));
-  const timeoutMs = LONG_TIMEOUT_PREFIXES.some((p) => path.startsWith(p)) ? 120000 : 45000;
+  const isTimelineGen = path.includes("/timeline/generate");
+  const timeoutMs = isTimelineGen
+    ? 240000
+    : LONG_TIMEOUT_PREFIXES.some((p) => path.startsWith(p))
+      ? 120000
+      : 45000;
   const controller = skipTimeout ? null : new AbortController();
   const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : undefined;
   let resp: Response;
@@ -303,6 +313,48 @@ export const api = {
       section_id: number | null;
       message: string;
     }>(`/api/videos/${id}/season`, { method: "POST", body: JSON.stringify(payload) }),
+  getVideoTimeline: (id: number) => req<TimelineResponse>(`/api/videos/${id}/timeline`),
+  generateVideoTimeline: (
+    id: number,
+    payload?: { mode?: TimelineMode; custom_prompt?: string; enable_chapters?: boolean }
+  ) =>
+    req<TimelineResponse>(`/api/videos/${id}/timeline/generate`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  updateVideoTimeline: (
+    id: number,
+    payload: {
+      items?: TimelineItem[];
+      chapters?: TimelineChapter[];
+      publish_options?: TimelinePublishOptions;
+      renormalize_chapters?: boolean;
+    }
+  ) =>
+    req<TimelineResponse>(`/api/videos/${id}/timeline`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  publishVideoTimelineComment: (id: number) =>
+    req<{ ok: boolean; result: Record<string, unknown>; timeline: TimelineResponse }>(
+      `/api/videos/${id}/timeline/publish-comment`,
+      { method: "POST" }
+    ),
+  publishVideoTimelineChapters: (id: number) =>
+    req<{ ok: boolean; result: Record<string, unknown>; timeline: TimelineResponse }>(
+      `/api/videos/${id}/timeline/publish-chapters`,
+      { method: "POST" }
+    ),
+  testTimelineCustomLlm: (payload: {
+    base_url?: string;
+    api_key?: string;
+    model?: string;
+    timeout_sec?: number;
+  }) =>
+    req<{ ok: boolean; model: string; latency_ms: number; reply: string }>(
+      "/api/settings/timeline/test-llm",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   estimateRenderSize: (payload: {
     duration_sec?: number;
     video_row_id?: number | null;

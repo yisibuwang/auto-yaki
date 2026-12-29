@@ -1,0 +1,251 @@
+"""YouTube Netscape cookies parsing, validation, and per-invocation isolated copy helpers.
+
+`yt-dlp --cookies FILE` dumps its mutated cookie jar back into `FILE` upon exit. Passing the
+master `data/cookies/youtube_cookies.txt` directly across download, URL probe, batch probe,
+and background polling causes `yt-dlp` to erase `LOGIN_INFO` (when YouTube returns a clearing
+`Set-Cookie` header) or corrupt the file under concurrent writes.
+
+This module keeps the master `youtube_cookies.txt` strictly immutable for `yt-dlp` by giving
+each invocation its own writable disposable copy that is removed when the process finishes.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+_YT_AUTH_COOKIE_NAMES = {
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "LOGIN_INFO",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+}
+_YT_SAPISID_NAMES = {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"}
+_HTTPONLY_PREFIX = "#httponly_"
+_NETSCAPE_HEADER_PREFIXES = ("# netscape http cookie file", "# http cookie file")
+
+
+def resolve_youtube_cookies_file(cookies_dir: Path, dl_cfg: Mapping[str, Any] | None = None) -> str:
+    """Resolve active YouTube cookies file, falling back to in-app `youtube_cookies.txt` if moved."""
+    configured = str((dl_cfg or {}).get("cookies_file") or "").strip()
+    if configured and Path(configured).is_file():
+        return configured
+    in_app = cookies_dir / "youtube_cookies.txt"
+    if in_app.is_file():
+        return str(in_app)
+    return ""
+
+
+def parse_netscape_cookie_line(line: str) -> tuple[str, str, int, str, str] | None:
+    """Parse one Netscape cookie line (including `#HttpOnly_` entries).
+
+    Returns `(domain, path, expiry_ts, name, value)` or `None` for comments/invalid lines.
+    """
+    raw = (line or "").strip()
+    if not raw:
+        return None
+    if raw.lower().startswith(_HTTPONLY_PREFIX):
+        raw = raw[len(_HTTPONLY_PREFIX) :]
+    elif raw.startswith("#"):
+        return None
+    parts = raw.split("\t")
+    if len(parts) < 7:
+        return None
+    domain = parts[0].strip().lower()
+    path = parts[2].strip()
+    name = parts[5].strip()
+    value = parts[6].strip()
+    if not domain or not name:
+        return None
+    try:
+        expiry_ts = int(float(parts[4].strip()))
+    except (TypeError, ValueError):
+        expiry_ts = 0
+    return domain, path, expiry_ts, name, value
+
+
+def normalize_youtube_cookies_text(raw_content: str) -> tuple[str, int]:
+    """Strip BOM, validate Netscape lines (including `#HttpOnly_`), and ensure a valid Netscape header."""
+    content = (raw_content or "").lstrip("\ufeff").strip()
+    if not content:
+        raise ValueError("Cookies 内容不能为空")
+
+    valid_count = 0
+    for ln in content.splitlines():
+        if parse_netscape_cookie_line(ln) is not None:
+            valid_count += 1
+    if valid_count == 0:
+        raise ValueError("未检测到有效的 Netscape cookies.txt 制表符行（请使用浏览器插件导出 Netscape 格式）")
+
+    first_line = content.splitlines()[0].strip().lower()
+    has_header = any(first_line.startswith(pfx) for pfx in _NETSCAPE_HEADER_PREFIXES)
+    normalized = content if has_header else f"# Netscape HTTP Cookie File\n{content}"
+    return normalized + "\n", valid_count
+
+
+def atomic_write_text(dest: Path, text: str) -> None:
+    """Atomically persist a text file via a sibling temporary file and replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def inspect_youtube_cookies(path: Path) -> dict[str, Any]:
+    """Inspect Netscape `youtube_cookies.txt`, including `#HttpOnly_` entries and `LOGIN_INFO` health."""
+    empty: dict[str, Any] = {
+        "configured": False,
+        "line_count": 0,
+        "path": str(path),
+        "updated_at": "",
+        "mid": 0,
+        "expires_at": "",
+        "expired": False,
+        "expiring_soon": False,
+        "has_login_info": False,
+        "warning": "",
+    }
+    if not path.is_file():
+        return empty
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        now_ts = time.time()
+
+        count = 0
+        auth_expiries: list[int] = []
+        all_expiries: list[int] = []
+        has_any_auth_cookie = False
+        has_login_info = False
+        login_info_expired = False
+        has_sapisid = False
+        ytdlp_rewritten = "generated by yt-dlp" in text.lower()
+
+        for ln in text.splitlines():
+            parsed = parse_netscape_cookie_line(ln)
+            if parsed is None:
+                continue
+            domain, _path, exp_ts, name, value = parsed
+            count += 1
+            is_yt_or_google = "youtube.com" in domain or "google.com" in domain
+            if name in _YT_AUTH_COOKIE_NAMES and is_yt_or_google and value:
+                has_any_auth_cookie = True
+            if exp_ts > 0:
+                all_expiries.append(exp_ts)
+                if name in _YT_AUTH_COOKIE_NAMES and is_yt_or_google:
+                    auth_expiries.append(exp_ts)
+            if name == "LOGIN_INFO" and "youtube.com" in domain and value:
+                if exp_ts <= 0 or exp_ts > now_ts:
+                    has_login_info = True
+                else:
+                    login_info_expired = True
+            if name in _YT_SAPISID_NAMES and is_yt_or_google and value:
+                if exp_ts <= 0 or exp_ts > now_ts:
+                    has_sapisid = True
+
+        expires_at = ""
+        expired = False
+        expiring_soon = False
+        warning = ""
+        chosen = auth_expiries or all_expiries
+        if chosen:
+            earliest = min(chosen)
+            expires_at = datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            if earliest <= now_ts:
+                expired = True
+                warning = "部分关键 YouTube 登录 Cookie 已过期，建议重新导出并保存"
+            elif earliest - now_ts <= 7 * 86400:
+                expiring_soon = True
+                days_left = max(1, int((earliest - now_ts) // 86400))
+                warning = f"部分关键 YouTube Cookie 将在约 {days_left} 天内过期"
+
+        if count > 0 and not has_login_info:
+            if login_info_expired:
+                expired = True
+                warning = "YouTube 登录凭据（LOGIN_INFO）已过期，请用无痕模式重新导出并保存"
+            elif not warning and (ytdlp_rewritten or count >= 2 or not has_any_auth_cookie):
+                warning = "未检测到有效的 YouTube 登录凭据（缺少 LOGIN_INFO），下载易触发风控，请确认已登录 YouTube 后重新导出"
+        elif count > 0 and has_login_info and not has_sapisid and not warning:
+            warning = "YouTube Cookie 缺少 SAPISID 校验项，若下载仍触发风控请重新导出完整 youtube.com Cookies"
+
+        return {
+            "configured": count > 0,
+            "line_count": count,
+            "path": str(path),
+            "updated_at": mtime,
+            "mid": 0,
+            "expires_at": expires_at,
+            "expired": expired,
+            "expiring_soon": expiring_soon,
+            "has_login_info": has_login_info,
+            "warning": warning,
+        }
+    except Exception:  # noqa: BLE001
+        return empty
+
+
+def replace_cookies_arg(cmd: list[str], cookies_path: str) -> list[str]:
+    """Return a copy of `cmd` with the value after `--cookies` swapped to `cookies_path`."""
+    if not cookies_path:
+        return list(cmd)
+    out = list(cmd)
+    i = 0
+    while i < len(out):
+        if out[i] == "--cookies" and i + 1 < len(out):
+            out[i + 1] = cookies_path
+            i += 2
+            continue
+        if out[i].startswith("--cookies="):
+            out[i] = f"--cookies={cookies_path}"
+        i += 1
+    return out
+
+
+@contextmanager
+def isolated_youtube_cookies_copy(cookies_file: str) -> Iterator[str]:
+    """Yield a writable per-invocation temp copy of `cookies_file`, leaving the master untouched."""
+    src_str = str(cookies_file or "").strip()
+    if not src_str:
+        yield ""
+        return
+    src = Path(src_str)
+    if not src.is_file():
+        yield ""
+        return
+
+    tmp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(prefix="autoyaki_yt_cookies_", suffix=".txt")
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        shutil.copyfile(src, tmp_path)
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        yield src_str
+        return
+
+    try:
+        yield str(tmp_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass

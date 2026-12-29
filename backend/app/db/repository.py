@@ -304,6 +304,13 @@ class Repository:
             retry_count=int(row["retry_count"]) if "retry_count" in keys else 0,
             next_retry_at=row["next_retry_at"] if "next_retry_at" in keys else "",
             error_msg=row["error_msg"],
+            timeline_comment_status=row["timeline_comment_status"] if "timeline_comment_status" in keys else "",
+            timeline_comment_rpid=row["timeline_comment_rpid"] if "timeline_comment_rpid" in keys else "",
+            timeline_comment_reply_rpid=row["timeline_comment_reply_rpid"] if "timeline_comment_reply_rpid" in keys else "",
+            timeline_comment_error=row["timeline_comment_error"] if "timeline_comment_error" in keys else "",
+            timeline_chapters_status=row["timeline_chapters_status"] if "timeline_chapters_status" in keys else "",
+            timeline_chapters_error=row["timeline_chapters_error"] if "timeline_chapters_error" in keys else "",
+            timeline_queued_at=row["timeline_queued_at"] if "timeline_queued_at" in keys else "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -476,6 +483,13 @@ class Repository:
             "retry_count",
             "next_retry_at",
             "error_msg",
+            "timeline_comment_status",
+            "timeline_comment_rpid",
+            "timeline_comment_reply_rpid",
+            "timeline_comment_error",
+            "timeline_chapters_status",
+            "timeline_chapters_error",
+            "timeline_queued_at",
         }
         assignments: list[str] = []
         values: list[Any] = []
@@ -520,6 +534,22 @@ class Repository:
             conn.execute(f"UPDATE videos SET {', '.join(assignments)} WHERE id = ?", tuple(values))
             row = conn.execute("SELECT * FROM videos WHERE id = ?", (row_id,)).fetchone()
         return self._row_to_video(row) if row else None
+
+    def list_pending_timeline_videos(self, limit: int = 20) -> list[VideoRecord]:
+        """List uploaded videos waiting for delayed Bilibili timeline comment or chapter publishing."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE status = ?
+                  AND bvid != ''
+                  AND (timeline_comment_status IN ('pending', 'posted') OR timeline_chapters_status = 'pending')
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (VideoStatus.UPLOADED.value, max(1, int(limit))),
+            ).fetchall()
+        return [self._row_to_video(r) for r in rows]
 
     def delete_video(self, row_id: int) -> bool:
         """Delete a video record and its associated task run history."""
@@ -711,6 +741,15 @@ class Repository:
     @staticmethod
     def _row_to_template(row: Any) -> PublishTemplateRecord:
         keys = set(row.keys())
+        raw_tl = str(row["timeline_override_json"] or "") if "timeline_override_json" in keys else ""
+        parsed_tl: dict[str, Any] | None = None
+        if raw_tl.strip():
+            try:
+                loaded_tl = json.loads(raw_tl)
+                if isinstance(loaded_tl, dict):
+                    parsed_tl = loaded_tl
+            except json.JSONDecodeError:
+                parsed_tl = None
         return PublishTemplateRecord(
             id=row["id"],
             name=row["name"],
@@ -724,6 +763,7 @@ class Repository:
             publish_mode=PublishMode(row["publish_mode"]),
             delay_hours=row["delay_hours"],
             is_default=bool(row["is_default"]),
+            timeline_override=parsed_tl,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -738,8 +778,8 @@ class Repository:
                 INSERT INTO publish_templates (
                     name, title_prefix, title_template, desc_template, bili_tid, bili_tags_json,
                     bili_season_id, bili_section_id,
-                    publish_mode, delay_hours, is_default, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    publish_mode, delay_hours, is_default, timeline_override_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.name,
@@ -753,6 +793,7 @@ class Repository:
                     data.publish_mode.value,
                     data.delay_hours,
                     int(data.is_default),
+                    json.dumps(data.timeline_override, ensure_ascii=False) if data.timeline_override is not None else "",
                     now,
                     now,
                 ),
@@ -788,12 +829,14 @@ class Repository:
             "publish_mode",
             "delay_hours",
             "is_default",
+            "timeline_override",
         }
         raw_fields = patch.model_dump(exclude_unset=True)
         fields = {
             k: v
             for k, v in raw_fields.items()
-            if k in allowed_keys and (v is not None or k in {"bili_season_id", "bili_section_id"})
+            if k in allowed_keys
+            and (v is not None or k in {"bili_season_id", "bili_section_id", "timeline_override"})
         }
         if not fields:
             return self.get_publish_template(template_id)
@@ -815,6 +858,9 @@ class Repository:
                 elif key == "is_default":
                     assignments.append("is_default = ?")
                     values.append(int(bool(value)))
+                elif key == "timeline_override":
+                    assignments.append("timeline_override_json = ?")
+                    values.append("" if value is None else json.dumps(value, ensure_ascii=False))
                 else:
                     assignments.append(f"{key} = ?")
                     values.append(value)
@@ -890,6 +936,9 @@ class Repository:
                 elif key == "is_default":
                     assignments.append("is_default = ?")
                     values.append(int(bool(value)))
+                elif key == "timeline_override":
+                    assignments.append("timeline_override_json = ?")
+                    values.append("" if value is None else json.dumps(value, ensure_ascii=False))
                 else:
                     assignments.append(f"{key} = ?")
                     values.append(value)

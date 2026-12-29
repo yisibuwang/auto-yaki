@@ -10,10 +10,11 @@ from typing import Any
 
 from ..config import AppConfig
 from ..db.models import PublishMode, VideoRecord, VideoStatus
-from ..db.repository import Repository
+from ..db.repository import Repository, utc_now_iso
 from ..system.diagnostics import redact_text
 from ..system.proxy import resolve_effective_proxy
 from .bilibili_season import add_video_to_bilibili_season
+from .chapters import load_timeline_summary
 from .cleaner import CLEANUP_PROTECTED_STATUSES, DiskCleaner
 from .notifier import NotificationConfig, Notifier
 from .tool_installer import resolve_tool_executable
@@ -776,6 +777,42 @@ def start_bilibili_upload(
 
             if season_note and not season_added:
                 repo.update_video(video.id, error_msg=season_note)
+
+            # Optional post-upload delayed Bilibili timeline publishing (never affects upload outcome)
+            if resolved_bvid:
+                try:
+                    bvid_changed = bool(video.bvid and video.bvid.strip() != resolved_bvid)
+                    tl_patch: dict[str, Any] = {}
+                    if bvid_changed:
+                        tl_patch["timeline_comment_rpid"] = ""
+                        tl_patch["timeline_comment_reply_rpid"] = ""
+                        tl_patch["timeline_comment_status"] = ""
+                        tl_patch["timeline_comment_error"] = ""
+                        tl_patch["timeline_chapters_status"] = ""
+                        tl_patch["timeline_chapters_error"] = ""
+                    tl_doc = load_timeline_summary(work_dir)
+                    if tl_doc is not None:
+                        opts = tl_doc.publish_options
+                        has_sel_items = any(it.selected for it in tl_doc.items)
+                        has_sel_chapters = sum(1 for ch in tl_doc.chapters if ch.selected) >= 2
+                        queued_any = False
+                        if opts.auto_post_comment and has_sel_items:
+                            tl_patch["timeline_comment_status"] = "pending"
+                            tl_patch["timeline_comment_error"] = ""
+                            queued_any = True
+                        if opts.enable_chapters and opts.auto_submit_chapters and has_sel_chapters:
+                            tl_patch["timeline_chapters_status"] = "pending"
+                            tl_patch["timeline_chapters_error"] = ""
+                            queued_any = True
+                        if queued_any:
+                            tl_patch["timeline_queued_at"] = utc_now_iso()
+                    if tl_patch:
+                        repo.update_video(video.id, **tl_patch)
+                        if tl_patch.get("timeline_comment_status") == "pending" or tl_patch.get("timeline_chapters_status") == "pending":
+                            _on_log("已登记 B 站空降目录/看点自动发布队列（待稿件过审公开后由后台自动执行）。")
+                except Exception as tl_q_exc:  # noqa: BLE001 - never block upload completion
+                    _on_log(f"登记 B 站时间轴自动发布跳过：{redact_text(str(tl_q_exc))}")
+
             repo.finish_task_run(run.id, status="completed", progress_pct=100.0)
             # Release upload tracking BEFORE publishing completion event / notifications / disk cleanup
             # so immediate follow-up UI actions never hit a spurious 409 Conflict.

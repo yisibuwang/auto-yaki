@@ -18,6 +18,7 @@ import { Icon } from "../components/Icon";
 import { MdLinearProgress } from "../components/MdLinearProgress";
 import { MdSwitch } from "../components/MdSwitch";
 import { ReviewVideoPicker } from "../components/ReviewVideoPicker";
+import { TimelineSummaryPanel } from "../components/TimelineSummaryPanel";
 
 interface Props {
   videos: VideoRecord[];
@@ -185,11 +186,13 @@ function renderTemplateMetadata(
 
   let renderedDesc = (tpl.desc_template || "")
     .replaceAll("{summary}", summary)
+    .replaceAll("{timeline}", "")
     .replaceAll("{orig_title}", video.title_orig || "")
     .replaceAll("{author}", vtbName)
     .replaceAll("{vtuber_name}", vtbName)
     .replaceAll("{published_at}", video.published_at || "")
     .replaceAll("{source_url}", video.source_url || "")
+    .replace(/\n{3,}/g, "\n\n")
     .replace(/^\s*\n+/, "")
     .trim();
   const sourceTail = video.source_url ? `\n原链接：${video.source_url}` : "";
@@ -769,13 +772,53 @@ export const ReviewPage: React.FC<Props> = ({
     }
   };
 
-  const handleSeekToSubtitle = (rawTime: string) => {
-    const sec = parseSubtitleTimestampSec(rawTime);
+  const handleSeekToSec = (sec: number) => {
     const el = videoElRef.current;
-    if (sec == null || !el) return;
+    if (!Number.isFinite(sec) || sec < 0 || !el) return;
     el.currentTime = sec;
     el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     el.play().catch(() => {});
+  };
+
+  const getCurrentPlayerSec = (): number | null => {
+    const el = videoElRef.current;
+    if (!el || !Number.isFinite(el.currentTime)) return null;
+    return el.currentTime;
+  };
+
+  const handleInsertTimelineOutlineToDesc = (outline: string) => {
+    const clean = (outline || "").trim();
+    if (!clean) return;
+    setDescZh((prev) => {
+      const cur = (prev || "").trim();
+      const marker = "──────── 原视频信息 ────────";
+      let next = cur;
+      if (cur.includes(marker)) {
+        const idx = cur.indexOf(marker);
+        const before = cur.slice(0, idx).trimEnd();
+        const after = cur.slice(idx);
+        next = before ? `${before}\n\n${clean}\n\n${after}` : `${clean}\n\n${after}`;
+      } else {
+        next = cur ? `${cur}\n\n${clean}` : clean;
+      }
+      if (next.length > 2000 && bundle?.video.source_url) {
+        const tail = `\n原链接：${bundle.video.source_url}`;
+        if (!next.slice(0, 2000).includes(bundle.video.source_url)) {
+          return `${next.slice(0, Math.max(0, 2000 - tail.length)).trimEnd()}${tail}`;
+        }
+      }
+      return next.slice(0, 2000);
+    });
+    userTouchedFormRef.current = true;
+    userEditedDescRef.current = true;
+    setHasUnsavedChanges(true);
+    onToast("已将精简时间轴大纲插入视频简介（记得点击「保存修改」或直接投稿）");
+  };
+
+  const handleSeekToSubtitle = (rawTime: string) => {
+    const sec = parseSubtitleTimestampSec(rawTime);
+    if (sec == null) return;
+    handleSeekToSec(sec);
   };
 
   const applyCoverResult = (targetId: number, res: { cover_settings: CoverSettings; updated_at: string }) => {
@@ -1573,6 +1616,18 @@ export const ReviewPage: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            <TimelineSummaryPanel
+              videoId={bundle.video.id}
+              bvid={effectiveBvid}
+              hasVideoPlayer={Boolean(bundle.files["output.mp4"])}
+              hasSubtitles={Boolean(bundle.files["final.srt"] || bundle.files["final.ass"])}
+              globalTimelineEnabled={Boolean(system?.timeline?.enabled)}
+              onSeekToSec={handleSeekToSec}
+              getCurrentPlayerSec={getCurrentPlayerSec}
+              onInsertOutlineToDesc={handleInsertTimelineOutlineToDesc}
+              onToast={onToast}
+            />
           </div>
 
           {/* Right: Metadata, Publish Template & Upload Controls */}

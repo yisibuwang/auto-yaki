@@ -51,9 +51,9 @@ def _make_app(tmp_path: Path):
 
 def test_v13_version_reporting(tmp_path: Path) -> None:
     _, app, client = _make_app(tmp_path)
-    assert APP_VERSION == "V1.3"
-    assert app.version == "1.3.0"
-    assert client.get("/api/system/status").json()["app_version"] == "V1.3"
+    assert APP_VERSION == "V1.4"
+    assert app.version == "1.4.0"
+    assert client.get("/api/system/status").json()["app_version"] == "V1.4"
 
 
 def test_tool_version_comparison_and_node_install_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

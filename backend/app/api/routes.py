@@ -65,8 +65,29 @@ from ..pipeline.avatar import (
 )
 from ..pipeline.bilibili_auth import inspect_biliup_cookies, poll_tv_qrcode, request_tv_qrcode
 from ..pipeline.bilibili_season import add_video_to_bilibili_season, list_bilibili_seasons
+from ..pipeline.bilibili_timeline import dispatch_pending_timeline_for_video
+from ..pipeline.chapters import (
+    TimelineChapter,
+    TimelineItem,
+    TimelinePublishOptions,
+    call_openai_compatible_llm,
+    generate_timeline_summary,
+    load_timeline_summary,
+    normalize_chapters,
+    normalize_timeline_config,
+    normalize_timeline_override,
+    resolve_effective_timeline_config,
+    save_timeline_summary,
+    serialize_timeline_response,
+)
 from ..pipeline.cleaner import ACTIVE_CLEANUP_BLOCKED_STATUSES, CLEANUP_PROTECTED_STATUSES, DiskCleaner
 from ..pipeline.downloader import normalize_rate_limit, sanitize_ytdlp_extra_args
+from ..pipeline.yt_cookies import (
+    atomic_write_text,
+    inspect_youtube_cookies,
+    normalize_youtube_cookies_text,
+    resolve_youtube_cookies_file,
+)
 from ..pipeline.metadata import load_info_json, render_cover_badge
 from ..pipeline.monitor import (
     compute_live_recheck_until,
@@ -226,6 +247,26 @@ class VideoSeasonAttachPayload(BaseModel):
     title: str = ""
 
 
+class TimelineGeneratePayload(BaseModel):
+    mode: str | None = Field(default=None, pattern="^(auto|qa_list|highlights)$")
+    custom_prompt: str = Field(default="", max_length=400)
+    enable_chapters: bool | None = None
+
+
+class TimelineUpdatePayload(BaseModel):
+    items: list[TimelineItem] | None = None
+    chapters: list[TimelineChapter] | None = None
+    publish_options: TimelinePublishOptions | None = None
+    renormalize_chapters: bool = False
+
+
+class TimelineTestLlmPayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    timeout_sec: int = Field(default=30, ge=5, le=120)
+
+
 class RenderEstimatePayload(BaseModel):
     duration_sec: float = 1800.0
     video_row_id: int | None = None
@@ -342,21 +383,9 @@ class OpenNonokaPayload(BaseModel):
     restart_if_running: bool = False
 
 
-_YT_AUTH_COOKIE_NAMES = {
-    "SID",
-    "HSID",
-    "SSID",
-    "APISID",
-    "SAPISID",
-    "LOGIN_INFO",
-    "__Secure-1PSID",
-    "__Secure-3PSID",
-    "__Secure-1PAPISID",
-    "__Secure-3PAPISID",
-}
-
-
 def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
+    if not is_json:
+        return inspect_youtube_cookies(path)
     empty: dict[str, Any] = {
         "configured": False,
         "line_count": 0,
@@ -371,68 +400,18 @@ def _cookie_file_status(path: Path, *, is_json: bool = False) -> dict[str, Any]:
     if not path.is_file():
         return empty
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
         mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        mid = 0
-        expires_at = ""
-        expired = False
-        expiring_soon = False
-        warning = ""
-        if is_json:
-            info = inspect_biliup_cookies(path)
-            return {
-                "configured": bool(info["configured"]),
-                "line_count": int(info["line_count"]),
-                "path": str(path),
-                "updated_at": mtime,
-                "mid": int(info["mid"]),
-                "expires_at": str(info["expires_at"]),
-                "expired": bool(info["expired"]),
-                "expiring_soon": bool(info["expiring_soon"]),
-                "warning": str(info["warning"]),
-            }
-        else:
-            now_ts = time.time()
-            count = 0
-            auth_expiries: list[int] = []
-            all_expiries: list[int] = []
-            for ln in text.splitlines():
-                stripped = ln.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                count += 1
-                parts = ln.split("\t")
-                if len(parts) >= 6:
-                    try:
-                        exp_ts = int(float(parts[4].strip()))
-                    except (ValueError, TypeError):
-                        exp_ts = 0
-                    name = parts[5].strip()
-                    if exp_ts > 0:
-                        all_expiries.append(exp_ts)
-                        if name in _YT_AUTH_COOKIE_NAMES:
-                            auth_expiries.append(exp_ts)
-            chosen = auth_expiries or all_expiries
-            if chosen:
-                earliest = min(chosen)
-                expires_at = datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-                if earliest <= now_ts:
-                    expired = True
-                    warning = "部分关键 YouTube 登录 Cookie 已过期，建议重新导出并保存"
-                elif earliest - now_ts <= 7 * 86400:
-                    expiring_soon = True
-                    days_left = max(1, int((earliest - now_ts) // 86400))
-                    warning = f"部分关键 YouTube Cookie 将在约 {days_left} 天内过期"
+        info = inspect_biliup_cookies(path)
         return {
-            "configured": count > 0,
-            "line_count": count,
+            "configured": bool(info["configured"]),
+            "line_count": int(info["line_count"]),
             "path": str(path),
             "updated_at": mtime,
-            "mid": mid,
-            "expires_at": expires_at,
-            "expired": expired,
-            "expiring_soon": expiring_soon,
-            "warning": warning,
+            "mid": int(info["mid"]),
+            "expires_at": str(info["expires_at"]),
+            "expired": bool(info["expired"]),
+            "expiring_soon": bool(info["expiring_soon"]),
+            "warning": str(info["warning"]),
         }
     except Exception:  # noqa: BLE001
         return empty
@@ -611,7 +590,8 @@ def create_router(
         node_path = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
         biliup_path = resolve_tool_executable("biliup", config.tools_dir, str(upload_cfg.get("biliup_bin") or ""))
 
-        yt_cookie_path = Path(str(dl_cfg.get("cookies_file") or "")) if dl_cfg.get("cookies_file") else (config.cookies_dir / "youtube_cookies.txt")
+        resolved_yt_cookie = resolve_youtube_cookies_file(config.cookies_dir, dl_cfg)
+        yt_cookie_path = Path(resolved_yt_cookie) if resolved_yt_cookie else (config.cookies_dir / "youtube_cookies.txt")
         bili_cookie_path = config.cookies_dir / "biliup_cookies.json"
         yt_cookie_st = _cookie_file_status(yt_cookie_path, is_json=False)
         bili_cookie_st = _cookie_file_status(bili_cookie_path, is_json=True)
@@ -621,6 +601,7 @@ def create_router(
         onboarding_raw = repo.get_setting("onboarding", {}) or {}
         dep_check_dismissed = bool(onboarding_raw.get("dep_check_dismissed", False)) if isinstance(onboarding_raw, dict) else False
         desktop_running = is_nonoka_desktop_running(str(desktop_exe or "")) or bool(nonoka_det.desktop_running)
+        tl_cfg = resolve_effective_timeline_config(repo.get_setting("timeline", {}))
 
         return {
             "app_version": APP_VERSION,
@@ -652,6 +633,14 @@ def create_router(
             "timeouts": resolve_timeout_config(repo),
             "retry": resolve_retry_config(repo),
             "auto_upload_all": bool(upload_cfg.get("auto_upload_all", False)),
+            "timeline": {
+                "enabled": tl_cfg.enabled,
+                "enable_chapters": tl_cfg.enable_chapters,
+                "auto_post_comment": tl_cfg.auto_post_comment,
+                "auto_submit_chapters": tl_cfg.auto_submit_chapters,
+                "llm_provider_mode": tl_cfg.llm_provider_mode,
+                "custom_llm_configured": bool(tl_cfg.custom_llm_base_url.strip() and tl_cfg.custom_llm_model.strip()),
+            },
             "auto_update": resolve_auto_update_config(repo.get_setting("auto_update")),
             "update_state": update_mgr.get_status(),
             "ai_engine_profiles": ENGINE_LIMIT_PROFILES,
@@ -886,7 +875,7 @@ def create_router(
             kwargs: dict[str, Any] = {
                 "timeout": 8.0,
                 "follow_redirects": True,
-                "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Auto-Yaki/1.3"},
+                "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Auto-Yaki/1.4"},
             }
             apply_httpx_proxy_kwargs(kwargs, eff_proxy)
             try:
@@ -1035,7 +1024,8 @@ def create_router(
     @router.get("/api/settings/cookies/status")
     def cookies_status() -> dict[str, Any]:
         dl_cfg = repo.get_setting("download", {}) or {}
-        yt_path = Path(str(dl_cfg.get("cookies_file") or "")) if dl_cfg.get("cookies_file") else (config.cookies_dir / "youtube_cookies.txt")
+        resolved_yt = resolve_youtube_cookies_file(config.cookies_dir, dl_cfg)
+        yt_path = Path(resolved_yt) if resolved_yt else (config.cookies_dir / "youtube_cookies.txt")
         bili_path = config.cookies_dir / "biliup_cookies.json"
         return {
             "youtube": _cookie_file_status(yt_path, is_json=False),
@@ -1044,22 +1034,13 @@ def create_router(
 
     @router.put("/api/settings/cookies/youtube")
     def save_youtube_cookies(payload: CookieTextPayload) -> dict[str, Any]:
-        content = payload.content.lstrip("\ufeff").strip()
-        if not content:
-            raise HTTPException(status_code=400, detail="Cookies 内容不能为空")
-        valid_lines = [
-            ln for ln in content.splitlines()
-            if ln.strip() and not ln.lstrip().startswith("#") and "\t" in ln
-        ]
-        if not valid_lines:
-            raise HTTPException(
-                status_code=400,
-                detail="未检测到有效的 Netscape cookies.txt 制表符行（请使用浏览器插件导出 Netscape 格式）",
-            )
+        try:
+            normalized_text, _ = normalize_youtube_cookies_text(payload.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         config.cookies_dir.mkdir(parents=True, exist_ok=True)
         dest = config.cookies_dir / "youtube_cookies.txt"
-        header = "" if content.startswith("#") else "# Netscape HTTP Cookie File\n"
-        dest.write_text(header + content + "\n", encoding="utf-8")
+        atomic_write_text(dest, normalized_text)
         dl_cfg = dict(repo.get_setting("download", {}) or {})
         dl_cfg["cookies_file"] = str(dest)
         repo.set_setting("download", dl_cfg)
@@ -1176,15 +1157,24 @@ def create_router(
 
     @router.post("/api/publish-templates", status_code=201)
     def create_publish_template(payload: PublishTemplateCreate) -> dict[str, Any]:
+        clean_payload = payload.model_copy(
+            update={"timeline_override": normalize_timeline_override(payload.timeline_override)}
+        )
         try:
-            return repo.create_publish_template(payload).model_dump()
+            return repo.create_publish_template(clean_payload).model_dump()
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="模板名称已存在") from exc
 
     @router.patch("/api/publish-templates/{template_id}")
     def update_publish_template(template_id: int, payload: PublishTemplateUpdate) -> dict[str, Any]:
+        fields_set = payload.model_fields_set
+        clean_payload = payload
+        if "timeline_override" in fields_set:
+            clean_payload = payload.model_copy(
+                update={"timeline_override": normalize_timeline_override(payload.timeline_override)}
+            )
         try:
-            updated = repo.update_publish_template(template_id, payload)
+            updated = repo.update_publish_template(template_id, clean_payload)
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="模板名称已存在") from exc
         if updated is None:
@@ -2273,6 +2263,335 @@ def create_router(
         )
         return res
 
+    # ------------------------------------------------------------------
+    # Optional AI Timeline / Jump-Directory & Progress-Bar Chapters
+    # ------------------------------------------------------------------
+    def _resolve_video_timeline_cfg(video: Any) -> Any:
+        vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+        tpl = (
+            (repo.get_publish_template(video.publish_template_id) if video.publish_template_id else None)
+            or (repo.get_publish_template(vtuber.publish_template_id) if vtuber and vtuber.publish_template_id else None)
+            or repo.get_default_publish_template()
+        )
+        return resolve_effective_timeline_config(
+            repo.get_setting("timeline", {}),
+            tpl.timeline_override if tpl else None,
+        )
+
+    @router.get("/api/videos/{video_row_id}/timeline")
+    def get_video_timeline(video_row_id: int) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        work_dir = _video_work_dir(video)
+        has_subtitles = (work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file()
+        cfg = _resolve_video_timeline_cfg(video)
+        doc = load_timeline_summary(work_dir)
+        return serialize_timeline_response(
+            doc,
+            work_dir=work_dir,
+            cfg=cfg,
+            has_subtitles=has_subtitles,
+            video_fields=video.model_dump(),
+        )
+
+    @router.post("/api/videos/{video_row_id}/timeline/generate")
+    def generate_video_timeline(
+        video_row_id: int,
+        payload: TimelineGeneratePayload | None = None,
+    ) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        work_dir = _video_work_dir(video)
+        has_subtitles = (work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file()
+        if not has_subtitles:
+            raise HTTPException(
+                status_code=400,
+                detail="当前视频尚未生成可用字幕（缺少 nonoka_document.json 或 final.srt），请先完成 AI 听译。",
+            )
+        cfg = _resolve_video_timeline_cfg(video)
+        vtuber = repo.get_vtuber(video.vtuber_id) if video.vtuber_id else None
+        vtb_names: list[str] = []
+        if vtuber and vtuber.name:
+            vtb_names.append(vtuber.name)
+        if video.collab_vtuber_ids:
+            for cid in video.collab_vtuber_ids:
+                cv = repo.get_vtuber(cid)
+                if cv and cv.name and cv.name not in vtb_names:
+                    vtb_names.append(cv.name)
+
+        info = load_info_json(work_dir / "source.info.json")
+        orig_desc = video.desc_orig or str(info.get("description") or "")
+        title = video.title_zh or video.title_orig or str(info.get("title") or video.video_id)
+        plan = load_render_plan(work_dir) or {}
+        eff_dur = float(plan.get("effective_duration_sec") or video.duration_sec or 0.0)
+        proxy = resolve_effective_proxy(repo)
+        engine_backend = str(repo.get_setting("engine_backend", "nonoka") or "nonoka").strip().lower()
+
+        req_mode = payload.mode if payload else None
+        req_prompt = payload.custom_prompt if payload else ""
+        req_enable_ch = payload.enable_chapters if payload else None
+
+        # Only lease Nonoka sidecar when allowed & ready; seamlessly fall back to custom OpenAI-compatible LLM
+        use_nonoka_lease = (
+            cfg.llm_provider_mode != "custom_openai"
+            and engine_backend == "nonoka"
+            and _build_detector().detect().can_run_ai
+        )
+
+        has_custom_llm = bool(cfg.custom_llm_base_url.strip() and cfg.custom_llm_model.strip())
+        try:
+            if use_nonoka_lease:
+                try:
+                    with session_mgr.lease(_build_detector(), startup_timeout_sec=25.0) as (adapter_inst, _caps):
+                        doc = generate_timeline_summary(
+                            work_dir=work_dir,
+                            cfg=cfg,
+                            title=title,
+                            orig_desc=orig_desc,
+                            vtuber_names=vtb_names,
+                            fallback_duration_sec=eff_dur,
+                            mode_override=req_mode,
+                            custom_prompt=req_prompt,
+                            enable_chapters_override=req_enable_ch,
+                            adapter=adapter_inst,
+                            proxy=proxy,
+                        )
+                except NonokaSidecarError:
+                    if cfg.llm_provider_mode == "nonoka_first" and has_custom_llm:
+                        doc = generate_timeline_summary(
+                            work_dir=work_dir,
+                            cfg=cfg,
+                            title=title,
+                            orig_desc=orig_desc,
+                            vtuber_names=vtb_names,
+                            fallback_duration_sec=eff_dur,
+                            mode_override=req_mode,
+                            custom_prompt=req_prompt,
+                            enable_chapters_override=req_enable_ch,
+                            adapter=None,
+                            proxy=proxy,
+                        )
+                    else:
+                        raise
+            else:
+                doc = generate_timeline_summary(
+                    work_dir=work_dir,
+                    cfg=cfg,
+                    title=title,
+                    orig_desc=orig_desc,
+                    vtuber_names=vtb_names,
+                    fallback_duration_sec=eff_dur,
+                    mode_override=req_mode,
+                    custom_prompt=req_prompt,
+                    enable_chapters_override=req_enable_ch,
+                    adapter=None,
+                    proxy=proxy,
+                )
+        except (ValueError, RuntimeError, NonokaSidecarError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+        events.publish(
+            "timeline.generated",
+            {
+                "video_id": video.id,
+                "item_count": len(doc.items),
+                "chapter_count": len(doc.chapters),
+                "provider": doc.provider_used,
+            },
+        )
+        return serialize_timeline_response(
+            doc,
+            work_dir=work_dir,
+            cfg=cfg,
+            has_subtitles=has_subtitles,
+            video_fields=video.model_dump(),
+        )
+
+    @router.put("/api/videos/{video_row_id}/timeline")
+    def update_video_timeline(video_row_id: int, payload: TimelineUpdatePayload) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        work_dir = _video_work_dir(video)
+        doc = load_timeline_summary(work_dir)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="当前视频尚未生成时间轴，请先点击「生成 AI 时间轴」")
+        cfg = _resolve_video_timeline_cfg(video)
+        has_subtitles = (work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file()
+
+        if payload.items is not None:
+            sorted_items = sorted(payload.items, key=lambda x: x.start_sec)
+            for idx, it in enumerate(sorted_items):
+                it.id = f"it_{idx + 1}"
+            doc.items = sorted_items
+
+        if payload.publish_options is not None:
+            opts = payload.publish_options
+            if not opts.enable_chapters:
+                opts.auto_submit_chapters = False
+            doc.publish_options = opts
+
+        if payload.chapters is not None:
+            if payload.renormalize_chapters:
+                doc.chapters = normalize_chapters(
+                    payload.chapters,
+                    fallback_items=doc.items,
+                    duration_sec=doc.effective_duration_sec or float(video.duration_sec or 0),
+                    max_count=cfg.chapters_max_count,
+                    min_gap_sec=5,
+                    max_title_len=20,
+                    resolved_mode=doc.resolved_mode,
+                    merge_qa=cfg.chapters_merge_qa,
+                )
+            else:
+                sorted_ch = sorted(payload.chapters, key=lambda c: c.from_sec)
+                dur_int = int(doc.effective_duration_sec or video.duration_sec or 0)
+                for idx, ch in enumerate(sorted_ch):
+                    ch.id = f"ch_{idx + 1}"
+                    if idx + 1 < len(sorted_ch):
+                        ch.to_sec = max(ch.from_sec + 1, sorted_ch[idx + 1].from_sec)
+                    elif dur_int > 0:
+                        ch.to_sec = max(ch.from_sec + 1, dur_int)
+                doc.chapters = sorted_ch
+        elif payload.renormalize_chapters and doc.publish_options.enable_chapters:
+            doc.chapters = normalize_chapters(
+                [],
+                fallback_items=doc.items,
+                duration_sec=doc.effective_duration_sec or float(video.duration_sec or 0),
+                max_count=cfg.chapters_max_count,
+                min_gap_sec=cfg.chapters_min_gap_sec,
+                max_title_len=cfg.chapters_max_title_len,
+                resolved_mode=doc.resolved_mode,
+                merge_qa=cfg.chapters_merge_qa,
+            )
+
+        save_timeline_summary(work_dir, doc)
+        return serialize_timeline_response(
+            doc,
+            work_dir=work_dir,
+            cfg=cfg,
+            has_subtitles=has_subtitles,
+            video_fields=video.model_dump(),
+        )
+
+    @router.post("/api/videos/{video_row_id}/timeline/publish-comment")
+    def publish_video_timeline_comment(video_row_id: int) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        if not (video.bvid or "").strip():
+            raise HTTPException(status_code=400, detail="该视频尚未投稿获得 BVID，请先投稿成功后再发布空降评论")
+        cookies_path = config.cookies_dir / "biliup_cookies.json"
+        if not cookies_path.is_file():
+            raise HTTPException(status_code=400, detail="尚未登录 B 站账号，请先前往「B 站投稿」扫码登录")
+        work_dir = _video_work_dir(video)
+        res = dispatch_pending_timeline_for_video(
+            repo=repo,
+            video=video,
+            work_dir=work_dir,
+            cookies_path=cookies_path,
+            proxy=resolve_effective_proxy(repo),
+            events=events,
+            force_comment=True,
+            force_chapters=False,
+        )
+        c_res = res.get("comment") or {}
+        if not c_res.get("ok"):
+            if c_res.get("not_ready"):
+                # Keep status pending so background scheduler automatically finishes once video goes public
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{c_res.get('message') or '稿件暂未公开'}（已自动保留待发队列，稿件公开后后台会自动补发）",
+                )
+            raise HTTPException(status_code=400, detail=str(c_res.get("message") or "发布空降评论失败"))
+        updated_video = repo.get_video(video.id) or video
+        cfg = _resolve_video_timeline_cfg(updated_video)
+        return {
+            "ok": True,
+            "result": c_res,
+            "timeline": serialize_timeline_response(
+                load_timeline_summary(work_dir),
+                work_dir=work_dir,
+                cfg=cfg,
+                has_subtitles=(work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file(),
+                video_fields=updated_video.model_dump(),
+            ),
+        }
+
+    @router.post("/api/videos/{video_row_id}/timeline/publish-chapters")
+    def publish_video_timeline_chapters(video_row_id: int) -> dict[str, Any]:
+        video = repo.get_video(video_row_id)
+        if video is None:
+            raise HTTPException(status_code=404, detail="Video not found")
+        if not (video.bvid or "").strip():
+            raise HTTPException(status_code=400, detail="该视频尚未投稿获得 BVID，请先投稿成功后再提交分段看点")
+        cookies_path = config.cookies_dir / "biliup_cookies.json"
+        if not cookies_path.is_file():
+            raise HTTPException(status_code=400, detail="尚未登录 B 站账号，请先前往「B 站投稿」扫码登录")
+        work_dir = _video_work_dir(video)
+        res = dispatch_pending_timeline_for_video(
+            repo=repo,
+            video=video,
+            work_dir=work_dir,
+            cookies_path=cookies_path,
+            proxy=resolve_effective_proxy(repo),
+            events=events,
+            force_comment=False,
+            force_chapters=True,
+        )
+        ch_res = res.get("chapters") or {}
+        if not ch_res.get("ok"):
+            if ch_res.get("not_ready"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{ch_res.get('message') or '稿件暂未过审转码'}（已保留待提交状态，过审后后台将自动提交）",
+                )
+            raise HTTPException(status_code=400, detail=str(ch_res.get("message") or "提交分段看点失败"))
+        updated_video = repo.get_video(video.id) or video
+        cfg = _resolve_video_timeline_cfg(updated_video)
+        return {
+            "ok": True,
+            "result": ch_res,
+            "timeline": serialize_timeline_response(
+                load_timeline_summary(work_dir),
+                work_dir=work_dir,
+                cfg=cfg,
+                has_subtitles=(work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file(),
+                video_fields=updated_video.model_dump(),
+            ),
+        }
+
+    @router.post("/api/settings/timeline/test-llm")
+    def test_timeline_custom_llm(payload: TimelineTestLlmPayload) -> dict[str, Any]:
+        """Connectivity check for the optional OpenAI-compatible timeline LLM endpoint."""
+        saved = repo.get_setting("timeline", {}) or {}
+        base_url = (payload.base_url or str(saved.get("custom_llm_base_url") or "")).strip()
+        api_key = (payload.api_key or str(saved.get("custom_llm_api_key") or "")).strip()
+        model = (payload.model or str(saved.get("custom_llm_model") or "")).strip()
+        t0 = time.monotonic()
+        try:
+            res = call_openai_compatible_llm(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                messages=[{"role": "user", "content": "请仅回复 OK"}],
+                max_tokens=16,
+                temperature=0.0,
+                timeout_sec=float(payload.timeout_sec),
+                proxy=resolve_effective_proxy(repo),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        latency_ms = int(round((time.monotonic() - t0) * 1000))
+        return {
+            "ok": True,
+            "model": res.get("model") or model,
+            "latency_ms": latency_ms,
+            "reply": str(res.get("content") or "")[:60],
+        }
+
     @router.post("/api/queue/pause")
     def pause_queue() -> dict[str, Any]:
         worker.pause()
@@ -2301,10 +2620,7 @@ def create_router(
 
         dl_cfg = repo.get_setting("download", {}) or {}
         proxy = resolve_effective_proxy(repo)
-        in_app_cookies = config.cookies_dir / "youtube_cookies.txt"
-        cookies_file = str(dl_cfg.get("cookies_file") or "")
-        if not cookies_file and in_app_cookies.is_file():
-            cookies_file = str(in_app_cookies)
+        cookies_file = resolve_youtube_cookies_file(config.cookies_dir, dl_cfg)
         yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
         node_bin = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
 
@@ -2448,10 +2764,7 @@ def create_router(
 
         dl_cfg = repo.get_setting("download", {}) or {}
         proxy = resolve_effective_proxy(repo)
-        in_app_cookies = config.cookies_dir / "youtube_cookies.txt"
-        cookies_file = str(dl_cfg.get("cookies_file") or "")
-        if not cookies_file and in_app_cookies.is_file():
-            cookies_file = str(in_app_cookies)
+        cookies_file = resolve_youtube_cookies_file(config.cookies_dir, dl_cfg)
         yt_dlp_bin = resolve_tool_executable("yt-dlp", config.tools_dir, str(dl_cfg.get("yt_dlp_bin") or ""))
         node_bin = resolve_tool_executable("node", config.tools_dir, str(dl_cfg.get("node_bin") or ""))
 
@@ -2835,6 +3148,7 @@ def create_router(
             "finesub",
             "subtitle_style",
             "onboarding",
+            "timeline",
         }
         for key, value in payload.values.items():
             if key in structured_dict_keys and not isinstance(value, dict):
@@ -2956,6 +3270,11 @@ def create_router(
                 staged.append(("retry", normalize_retry_config(value)))
             elif key == "auto_update":
                 staged.append(("auto_update", resolve_auto_update_config(value)))
+            elif key == "timeline":
+                try:
+                    staged.append(("timeline", normalize_timeline_config(value)))
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"AI 时间轴配置无效：{exc}") from exc
             else:
                 staged.append((key, value))
 

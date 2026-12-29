@@ -96,6 +96,7 @@ class PublishTemplateCreate(BaseModel):
     publish_mode: PublishMode = PublishMode.PRIVATE
     delay_hours: int = Field(default=8, ge=4, le=48)
     is_default: bool = Field(default=False)
+    timeline_override: dict[str, Any] | None = Field(default=None)
 
 
 class PublishTemplateUpdate(BaseModel):
@@ -110,6 +111,7 @@ class PublishTemplateUpdate(BaseModel):
     publish_mode: PublishMode | None = None
     delay_hours: int | None = Field(default=None, ge=4, le=48)
     is_default: bool | None = None
+    timeline_override: dict[str, Any] | None = None
 
 
 class PublishTemplateRecord(PublishTemplateCreate):
@@ -251,6 +253,13 @@ class VideoRecord(BaseModel):
     retry_count: int = 0
     next_retry_at: str = ""
     error_msg: str = ""
+    timeline_comment_status: str = ""
+    timeline_comment_rpid: str = ""
+    timeline_comment_reply_rpid: str = ""
+    timeline_comment_error: str = ""
+    timeline_chapters_status: str = ""
+    timeline_chapters_error: str = ""
+    timeline_queued_at: str = ""
     created_at: str
     updated_at: str
 

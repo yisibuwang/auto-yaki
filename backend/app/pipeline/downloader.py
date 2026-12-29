@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from ..system.process import hidden_subprocess_kwargs, terminate_process_tree
 from ..system.proxy import ytdlp_proxy_args
+from .yt_cookies import isolated_youtube_cookies_copy, replace_cookies_arg
 
 _PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 _FORMAT_INTERMEDIATE_RE = re.compile(r"^source\.f[A-Za-z0-9_-]+\.", re.IGNORECASE)
@@ -413,38 +414,42 @@ class YouTubeDownloader:
             raise DownloadPausedError("视频下载已暂停")
         work_dir.mkdir(parents=True, exist_ok=True)
         _cleanup_partial_merge_output(work_dir)
-        cmd, env, four_gates = self.build_command(url, work_dir)
         max_sec = max(0, int(self.config.timeout_sec))
         stall_sec = max(0, int(self.config.stall_timeout_sec))
 
-        returncode, lines, reason = self._run_download_once(
-            cmd,
-            env,
-            work_dir,
-            on_progress=on_progress,
-            cancel_event=cancel_event,
-            pause_event=pause_event,
-        )
+        with isolated_youtube_cookies_copy(self.config.cookies_file) as isolated_cookies:
+            cmd, env, four_gates = self.build_command(url, work_dir)
+            if isolated_cookies:
+                cmd = replace_cookies_arg(cmd, isolated_cookies)
 
-        # Retry once cleanly if `--continue` hits HTTP 416 Range Not Satisfiable due to a stale `.part` file
-        if (
-            returncode != 0
-            and not reason
-            and not (cancel_event is not None and cancel_event.is_set())
-            and not (pause_event is not None and pause_event.is_set())
-        ):
-            tail_low = "\n".join(lines[-20:]).lower()
-            if "http error 416" in tail_low or "requested range not satisfiable" in tail_low:
-                self._purge_part_files(work_dir)
-                _cleanup_partial_merge_output(work_dir)
-                returncode, lines, reason = self._run_download_once(
-                    cmd,
-                    env,
-                    work_dir,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                    pause_event=pause_event,
-                )
+            returncode, lines, reason = self._run_download_once(
+                cmd,
+                env,
+                work_dir,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+            )
+
+            # Retry once cleanly if `--continue` hits HTTP 416 Range Not Satisfiable due to a stale `.part` file
+            if (
+                returncode != 0
+                and not reason
+                and not (cancel_event is not None and cancel_event.is_set())
+                and not (pause_event is not None and pause_event.is_set())
+            ):
+                tail_low = "\n".join(lines[-20:]).lower()
+                if "http error 416" in tail_low or "requested range not satisfiable" in tail_low:
+                    self._purge_part_files(work_dir)
+                    _cleanup_partial_merge_output(work_dir)
+                    returncode, lines, reason = self._run_download_once(
+                        cmd,
+                        env,
+                        work_dir,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                    )
 
         if cancel_event is not None and cancel_event.is_set():
             _cleanup_partial_merge_output(work_dir)

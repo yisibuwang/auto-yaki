@@ -52,6 +52,13 @@ from ..pipeline.ass_colorizer import (
     render_document_to_srt,
     sample_subtitle_lines,
 )
+from ..pipeline.chapters import (
+    generate_timeline_summary,
+    inspect_timeline_staleness,
+    load_timeline_summary,
+    render_desc_outline,
+    resolve_effective_timeline_config,
+)
 from ..pipeline.cleaner import DiskCleaner
 from ..pipeline.downloader import (
     DownloadCancelledError,
@@ -59,7 +66,13 @@ from ..pipeline.downloader import (
     DownloadPausedError,
     YouTubeDownloader,
 )
-from ..pipeline.metadata import load_info_json, render_cover_badge, translate_metadata
+from ..pipeline.yt_cookies import resolve_youtube_cookies_file
+from ..pipeline.metadata import (
+    build_compliant_description,
+    load_info_json,
+    render_cover_badge,
+    translate_metadata,
+)
 from ..pipeline.monitor import (
     compute_live_recheck_until,
     friendly_live_wait_message,
@@ -814,12 +827,7 @@ class SerialWorker:
         )
         work_dir = self._work_dir(video)
         dl_cfg_raw = self.repo.get_setting("download", {}) or {}
-        in_app_yt_cookies = self.config.cookies_dir / "youtube_cookies.txt"
-        cookies_file = str(dl_cfg_raw.get("cookies_file") or "")
-        if cookies_file and not Path(cookies_file).is_file():
-            cookies_file = ""
-        if not cookies_file and in_app_yt_cookies.is_file():
-            cookies_file = str(in_app_yt_cookies)
+        cookies_file = resolve_youtube_cookies_file(self.config.cookies_dir, dl_cfg_raw)
         yt_dlp_bin = resolve_tool_executable(
             "yt-dlp", self.config.tools_dir, str(dl_cfg_raw.get("yt_dlp_bin") or "")
         ) or "yt-dlp"
@@ -2910,6 +2918,88 @@ class SerialWorker:
                 final_title_zh_raw = final_title_zh_raw or meta.title_zh_raw
                 final_summary_zh_raw = final_summary_zh_raw or meta.summary_zh_raw
                 used_llm = meta.used_llm
+
+            # Optional AI Timeline / Jump-Directory generation (strictly opt-in; never fails post_process)
+            tl_cfg = resolve_effective_timeline_config(
+                self.repo.get_setting("timeline", {}),
+                tpl.timeline_override if tpl else None,
+            )
+            if tl_cfg.enabled and tl_cfg.auto_generate_on_post_process:
+                try:
+                    plan_for_tl = load_render_plan(work_dir) or {}
+                    tl_eff_dur = float(plan_for_tl.get("effective_duration_sec") or video.duration_sec or 0.0)
+                    has_sub_src = (work_dir / "nonoka_document.json").is_file() or (work_dir / "final.srt").is_file()
+                    existing_tl = load_timeline_summary(work_dir)
+                    tl_stale, _ = inspect_timeline_staleness(work_dir, existing_tl)
+                    if (
+                        has_sub_src
+                        and (tl_eff_dur <= 0 or tl_eff_dur >= tl_cfg.min_duration_sec)
+                        and (existing_tl is None or tl_stale)
+                    ):
+                        vtb_names: list[str] = []
+                        if vtuber and vtuber.name:
+                            vtb_names.append(vtuber.name)
+                        if video.collab_vtuber_ids:
+                            for cid in video.collab_vtuber_ids:
+                                cv = self.repo.get_vtuber(cid)
+                                if cv and cv.name and cv.name not in vtb_names:
+                                    vtb_names.append(cv.name)
+                        tl_doc = generate_timeline_summary(
+                            work_dir=work_dir,
+                            cfg=tl_cfg,
+                            title=final_title_zh or orig_title,
+                            orig_desc=orig_desc,
+                            vtuber_names=vtb_names,
+                            fallback_duration_sec=tl_eff_dur,
+                            adapter=llm_adapter,
+                            proxy=resolve_effective_proxy(self.repo),
+                        )
+                        want_desc_tl = bool(
+                            tl_cfg.include_in_desc
+                            or (tpl is not None and "{timeline}" in (tpl.desc_template or ""))
+                        )
+                        if want_desc_tl and not existing_desc_zh:
+                            outline = render_desc_outline(tl_doc.items, tl_doc.chapters)
+                            if outline:
+                                final_desc_zh = build_compliant_description(
+                                    final_summary_zh_raw,
+                                    source_url=video.source_url,
+                                    author=author or (vtuber.name if vtuber else ""),
+                                    published_at=published,
+                                    orig_title=orig_title,
+                                    vtuber_name=vtuber.name if vtuber else "",
+                                    desc_template=tpl.desc_template if tpl else "",
+                                    timeline_outline=outline,
+                                )
+                        self.events.publish(
+                            "task.log",
+                            {
+                                "video_id": video.id,
+                                "stage": "post_process",
+                                "event": {
+                                    "type": "log",
+                                    "payload": {
+                                        "message": f"AI 时间轴目录已生成（{len(tl_doc.items)} 条空降点"
+                                        + (f"，{len(tl_doc.chapters)} 段看点" if tl_doc.chapters else "")
+                                        + "）。"
+                                    },
+                                },
+                            },
+                        )
+                except Exception as tl_exc:  # noqa: BLE001 - optional feature never stalls post-processing
+                    self.events.publish(
+                        "task.log",
+                        {
+                            "video_id": video.id,
+                            "stage": "post_process",
+                            "event": {
+                                "type": "warning",
+                                "payload": {
+                                    "message": f"AI 时间轴自动生成已跳过（不影响审片与投稿，可在审片台手动重试）：{redact_text(str(tl_exc))}"
+                                },
+                            },
+                        },
+                    )
 
             # Pillow cover processing (preserve user-customized cover_custom.jpg & cover_settings.json if present)
             custom_thumb = work_dir / "cover_custom.jpg"

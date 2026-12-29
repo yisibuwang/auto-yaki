@@ -105,7 +105,7 @@ def create_app(
             worker.stop()
             nonoka_sessions.shutdown()
 
-    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.3.0", lifespan=lifespan)
+    app = FastAPI(title="Auto-Yaki Core Daemon", version="1.4.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def _loopback_origin_guard(request: Request, call_next):
